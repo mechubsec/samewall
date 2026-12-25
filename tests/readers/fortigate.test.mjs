@@ -1557,3 +1557,17 @@ config firewall schedule onetime\nedit "once"\nset start 09:00 2026/12/24\nset e
   assert.deepEqual(real('"ALL"', '"NTP"'), [false]);
   assert.deepEqual(real('set dstaddr "all"', 'set internet-service enable\nset internet-service-name "Google-DNS"'), [true]);
 });
+
+test('C: a route, VIP or central NAT rule with an unknown option is kept and said to be unread', () => {
+  const more = `config router static\nedit 1\nset dst 10.9.0.0/16\nset device "port1"\nset x-knob 1\nnext\nend
+${VIP}`.replace('set extintf "wan1"', 'set extintf "wan1"\nset x-knob 1');
+  const vip = read(config({ more, policy: policy(base.replace('"all"\nset action', '"v1"\nset action').replace('set dstaddr "all"', 'set dstaddr "v1"').replace('"port1"', '"wan1"').replace('set dstintf "wan1"', 'set dstintf "port2"')) }));
+  assert.equal(vip.routes.length, 1);
+  assert.equal(vip.dnat.length, 1);
+  assert.ok(vip.dnat[0].unread.length);
+  assert.deepEqual(vip.notUnderstood.map((each) => each.scope).sort(), ['nat', 'routes']);
+  const central = read(config({ settings: 'set central-nat enable', policy: policy(base), more: 'config firewall central-snat-map\nedit 1\nset srcintf "port1"\nset dstintf "wan1"\nset orig-addr "all"\nset dst-addr "all"\nset x-knob 1\nnext\nend' }));
+  assert.equal(central.snat.length, 1);
+  assert.ok(central.snat[0].unread.length);
+  assert.deepEqual(central.notUnderstood.map((each) => each.scope), ['nat']);
+});
