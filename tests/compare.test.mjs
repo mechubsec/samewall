@@ -250,6 +250,31 @@ set protocols bgp group up neighbor 203.0.113.1
   assert.ok(report.unsure.some((each) => each.why.includes('the static routes below the learned ones differ')));
 });
 
+// ---- A link that does not carry an IP version ----
+
+const ports = (carries) => ({
+  rules: [rule('all')],
+  links: LINKS().map((each, i) => ({ ...each, addresses: [...each.addresses, parsePrefix(`2001:db8:${i}::1/64`)], ...(each.name === 'lan' ? { carries } : {}) })),
+});
+const sixes = (report) => report.differences.filter((each) => each.ipVersion === 6);
+
+test('a packet of a version the ingress link does not carry is dropped, before destination NAT', () => {
+  const report = compare(ports(undefined), ports({ 6: false }));
+  assert.equal(report.verdict, 'different');
+  assert.deepEqual(ipv4(report), []);
+  assert.ok(sixes(report).length > 0);
+  assert.ok(sixes(report).every((each) => each.right.result === 'dropped, the interface does not carry IPv6' && each.from.join() === 'lan'));
+  assert.equal(compare(ports({ 6: false }), ports({ 6: false })).verdict, 'same');
+});
+
+test('carries null is a condition, shared within one vendor only', () => {
+  assert.equal(compare(ports({ 6: null }), ports({ 6: null })).verdict, 'same');
+  const unsure = compare(ports({ 6: null }), { ...ports({ 6: null }), vendor: 'asa' });
+  assert.equal(unsure.verdict, 'cannot-tell');
+  assert.ok(unsure.unsure.length > 0);
+  assert.equal(compare(ports({ 6: null }), ports({ 6: true })).verdict, 'cannot-tell');
+});
+
 test('false same: routes are learned on one side only', () => {
   const report = compare({}, bgp);
   assert.notEqual(report.verdict, 'same');

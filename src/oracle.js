@@ -7,6 +7,8 @@
 // Links
 //  a. A row with no link on this side, or a disabled one, neither receives nor sends. As ingress: drop. As egress
 //     (settled, forced or taken from packet.egress): drop, checked after same-link.
+//     A packet of an IP version the ingress link does not carry is dropped before destination NAT; carries null
+//     makes that the condition carriesCondition() of model.js.
 //  b. A route (static or connected) out of a disabled link does not exist. 'drop' routes always do.
 // Route lookup
 //  c. Longest prefix, then lowest preference. If the routes left over name different links (or a link and
@@ -54,7 +56,7 @@
 //     snat: the matching snat rule, null when rule.snat was used.
 
 import { widthOf } from './ip.js';
-import { PORT_PROTOCOLS, learnedBase, sourceText, unreadVariable, variableName } from './model.js';
+import { PORT_PROTOCOLS, carriesCondition, learnedBase, sourceText, unreadVariable, variableName } from './model.js';
 
 const inList = (list, name) => list === 'any' || list.includes(name);
 
@@ -77,6 +79,8 @@ export function outcomeOf(firewall, side, linkIds, packet) {
     ...result,
   });
   if (!ingressLink?.enabled) return done('drop');
+  const carried = ingressLink.carries?.[family];
+  if (carried === false || (carried === null && !holds('rule', carriesCondition(firewall.vendor, family, packet.ingress)))) return done('drop');
 
   // The packet as dnat leaves it.
   let destination = packet.destination;

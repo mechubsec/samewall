@@ -89,6 +89,8 @@ import { formatRange, widthOf } from './ip.js';
  * @property {{family: 4|6, value: bigint, length: number}[]} addresses  first of each family is primary
  * @property {boolean} dynamicAddress  DHCP, PPPoE or negotiated
  * @property {boolean} enabled
+ * @property {{4?: boolean|null, 6?: boolean|null}} [carries]  false: packets of this IP version that arrive on the link are
+ *   dropped. null: not settled, so a condition. A missing value means true.
  * @property {number[]} lines
  *
  * @typedef {object} Route  connected routes are NOT listed; they follow from link addresses
@@ -230,6 +232,11 @@ export function learnedBase(vendor, base, best) {
   return `${base} /${best.length} ${distance === DEFAULT_STATIC[vendor] ? 'default' : `${vendor} ${distance}`}`;
 }
 
+/** The condition that a link whose `carries` is null stands for: the same question only within one vendor. */
+export const carriesCondition = (vendor, family, id, name = `link ${id}`) => ({
+  key: `${vendor}:carries ${family} ${id}`, label: `whether ${name} accepts IPv${family}`, shared: true, assumption: false,
+});
+
 /** Text for a source translation, equal exactly when the resulting addresses are equal. */
 export function sourceText(ranges) {
   const sorted = [...ranges].sort((a, b) => (a.low < b.low ? -1 : a.low > b.low ? 1 : 0));
@@ -322,6 +329,7 @@ export function checkModel(firewall) {
   for (const link of firewall.links) {
     names.add(link.name);
     need(['port', 'tunnel'].includes(link.kind) && typeof link.enabled === 'boolean' && typeof link.dynamicAddress === 'boolean', `link ${link.name}`, 'has bad fields');
+    need(link.carries === undefined || [4, 6].every((family) => [true, false, null, undefined].includes(link.carries[family])), `link ${link.name}`, 'has a bad carries');
     lines(link.lines, `link ${link.name}`);
   }
   firewall.routes.forEach((route, i) => {

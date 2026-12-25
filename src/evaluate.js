@@ -3,7 +3,7 @@
 // Everything is in original packet coordinates: what a rule says about translated fields is shifted back.
 
 import { parseIp, rangeOf, widthOf } from './ip.js';
-import { PORT_PROTOCOLS, learnedBase, outcomeKey, sourceText, unreadVariable, variableName } from './model.js';
+import { PORT_PROTOCOLS, carriesCondition, learnedBase, outcomeKey, sourceText, unreadVariable, variableName } from './model.js';
 
 const BLOCK_LIMIT = 1000;
 const ICMP = { 4: 1, 6: 58 };
@@ -107,7 +107,15 @@ export function evaluate(sets, firewall, side, linkTable, family) {
     rowSet('egress', linkTable.rows),
     anyOf([ported, and(icmp, is('sourcePort', 0)), all([portless, is('sourcePort', 0), is('destinationPort', 0)])]),
   ]);
-  const ingressLive = anyOf([...linkById].filter(([, link]) => link.enabled).map(([id]) => is('ingress', id)));
+  const enabled = [...linkById].filter(([, link]) => link.enabled);
+  const ingressUp = anyOf(enabled.map(([id]) => is('ingress', id)));
+  // Up, and taking packets of this IP version.
+  const ingressLive = anyOf(enabled.map(([id, link]) => {
+    const carried = link.carries?.[family];
+    if (carried === false) return EMPTY;
+    if (carried !== null) return is('ingress', id);
+    return and(is('ingress', id), variable('rule', carriesCondition(firewall.vendor, family, id, link.name)));
+  }));
 
   // Each distinct address or service list is built once.
   const signatures = new WeakMap();
@@ -508,8 +516,10 @@ export function evaluate(sets, firewall, side, linkTable, family) {
       outcome: { kind, egress: null, nextHop: null, destination: same, source: '', ...extra.outcome },
     });
     const inside = and(region, domain);
-    const dead = minus(inside, ingressLive);
+    const dead = minus(inside, ingressUp);
     if (dead !== EMPTY) yield leaf(dead, 'drop', 'no-route');
+    const refused = minus(and(inside, ingressUp), ingressLive);
+    if (refused !== EMPTY) yield leaf(refused, 'drop', 'not-carried');
 
     for (const [packets, branch] of dnatBranches(and(inside, ingressLive))) {
       const moved = { offset: branch.offset, portOffset: branch.portOffset };

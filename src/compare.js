@@ -353,6 +353,7 @@ function explainDifferences(context, space, part, list, isUnsure, mode = null) {
 
 const causeOf = (left, right) => {
   if ((left.outcome.kind === 'self') !== (right.outcome.kind === 'self')) return 'own-address';
+  if (left.reason === 'not-carried' || right.reason === 'not-carried') return 'policy';
   if (left.translation.offset !== right.translation.offset || left.translation.portOffset !== right.translation.portOffset) return 'destination-nat';
   if (left.via !== right.via || left.hop !== right.hop || left.reasonKey !== right.reasonKey
     || (left.reason === 'no-route') !== (right.reason === 'no-route') || left.outcome.kind === 'same-link' || right.outcome.kind === 'same-link') return 'route';
@@ -390,7 +391,8 @@ const translated = ({ sets, family }, set, { offset, portOffset }) => {
   return `, ${parts.join(', ')}`;
 };
 
-const baseResult = (leaf) => {
+const baseResult = (leaf, family) => {
+  if (leaf.reason === 'not-carried') return `dropped, the interface does not carry IPv${family}`;
   if (leaf.outcome.kind === 'self') return 'delivered to the firewall itself';
   if (leaf.outcome.kind === 'same-link') return 'sent back out of the link it came in on';
   if (leaf.reason === 'no-route') return 'dropped, there is no route or the link is off';
@@ -406,7 +408,7 @@ function addPair(context, space, groups, pair) {
   const why = isUnsure ? reasonsFor(context, space, pair) : [];
   const sides = {};
   for (const [side, leaf] of [['left', left], ['right', right]]) {
-    sides[side] = { result: baseResult(leaf) + detailOf(context, space, leaf, cause), rule: leaf.rule, ruleIndex: leaf.ruleIndex };
+    sides[side] = { result: baseResult(leaf, space.family) + detailOf(context, space, leaf, cause), rule: leaf.rule, ruleIndex: leaf.ruleIndex };
     if (cause === 'destination-nat') sides[side].translation = leaf.translation;
     if (isUnsure) sides[side] = dependsOn(context, space, pair, side) ?? sides[side];
   }
@@ -887,7 +889,7 @@ function structureOf(firewall, ids) {
   const row = (name) => (name === 'drop' ? name : ids.get(name) ?? null);
   const parts = {
     links: firewall.links.filter((link) => ids.has(link.name))
-      .map(({ name, kind, enabled, addresses, dynamicAddress }) => ({ id: ids.get(name), kind, enabled, addresses, dynamicAddress }))
+      .map(({ name, kind, enabled, addresses, dynamicAddress, carries }) => ({ id: ids.get(name), kind, enabled, addresses, dynamicAddress, carries }))
       .sort((one, other) => one.id - other.id),
     routes: firewall.routes.map(({ family, prefix, out, nextHop, preference }) => ({ family, prefix, to: row(out), nextHop, preference })),
     learns: [firewall.learnsRoutes.yes, firewall.learnsRoutes.key],
