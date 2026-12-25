@@ -14,7 +14,9 @@ What the reader does not judge, or judges on weaker evidence. None of it has bee
 - Firewall filters on transit interfaces. Each is an unread rule; a filter that redirects (`routing-instance`, `next-ip`) also makes the egress unknown.
 - IPv6 when `security forwarding-options family inet6 mode` is not set. The default differs between platforms.
 - `source-address-excluded` or `destination-address-excluded` with addresses of one IP version only, when IPv6 is forwarded.
-- `apply-groups` with a group that holds more than system, SNMP, chassis or management port settings. Paste the output with `| display inheritance` instead.
+- `apply-groups` or `interface-range` where the result is not certain: a second value for a setting that takes one, the other of
+  two choices, a new policy or NAT rule (its place in the order), an unknown group or `${node}`, patterns beyond `*` and `?`.
+  Export with `show configuration | display inheritance | no-more` instead.
 - `next-table`, several next hops of equal preference, and a next hop that is not on a connected network.
 
 ## Routing instances

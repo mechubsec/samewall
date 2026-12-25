@@ -239,7 +239,8 @@ test('statements outside rules that are not understood are listed with their sco
   assert.deepEqual(scopes('set security forwarding-options family inet6 mode shiny'), ['policy']);
   assert.deepEqual(scopes('set interfaces ge-0/0/1 unit 0 family shiny'), ['links']);
   assert.deepEqual(scopes('set security nat source rule-set r from zone trust shiny'), ['nat', 'nat']);
-  assert.deepEqual(scopes('set apply-groups extra\nset groups extra security policies default-policy permit-all'), ['policy']);
+  assert.deepEqual(scopes('set apply-groups extra\nset groups extra security policies default-policy permit-all'), []);
+  assert.deepEqual(scopes('set apply-groups extra'), ['policy']);
   assert.deepEqual(scopes('set apply-groups node0\nset groups node0 system host-name a'), []);
   assert.deepEqual(scopes(policy('p', '', undefined, 'trust', 'nowhere')), ['policy']);
 });
@@ -582,4 +583,80 @@ set security nat source rule-set own rule r then source-nat interface
 `);
   assert.deepEqual(firewall.snat, []);
   assert.deepEqual(firewall.notCompared, [{ what: 'traffic from the firewall itself (source NAT from junos-host)', lines: [6, 7, 8, 9] }]);
+});
+
+const ADVICE = /show configuration \| display inheritance \| no-more/;
+const GROUPS = `set groups apps applications application web protocol tcp
+set groups apps applications application web destination-port 8080
+set groups logs security policies from-zone <*> to-zone <*> policy <*> then log session-close
+set apply-groups [ apps logs ]
+`;
+const WEB = policy('p', '', 'source-address lan destination-address any application web');
+
+test('apply-groups: what a group adds is read, at the line of the group statement', () => {
+  const firewall = small(GROUPS + WEB);
+  assert.deepEqual(firewall.notUnderstood, []);
+  const [rule] = rulesOf(firewall);
+  assert.deepEqual([rule.unread, services(rule.match.services), rule.lines.includes(8)], [[], '6/8080-8080', true]);
+  assert.deepEqual(firewall.notCompared.map((each) => each.what), ['logging']);
+  // A config printed with its inheritance reads the same before and after.
+  const printed = `${GROUPS}set applications application web protocol tcp\nset applications application web destination-port 8080\n${WEB}set security policies from-zone trust to-zone untrust policy p then log session-close\n`;
+  assert.equal(linesLess(small(printed).stages), linesLess(firewall.stages));
+  assert.deepEqual(small(printed).notUnderstood, []);
+  const curly = `interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } }
+security { zones { security-zone trust { interfaces { ge-0/0/1.0; } } }
+## 'web' was inherited from group 'apps'
+}`;
+  assert.deepEqual(read(curly).notUnderstood, []);
+});
+
+test('apply-groups: wildcards, nesting, precedence and except', () => {
+  const nested = `set groups outer apply-groups inner
+set groups inner applications application web destination-port 8080
+set groups outer applications application web protocol tcp
+set apply-groups outer
+`;
+  assert.equal(services(rulesOf(small(nested + WEB))[0].match.services), '6/8080-8080');
+  const except = `${GROUPS}set security policies from-zone trust to-zone untrust apply-groups-except logs\n`;
+  assert.deepEqual(small(except + WEB).notCompared, []);
+  // A group applied where it is named, not above.
+  const local = `set groups d security policies from-zone trust to-zone untrust policy p then deny
+set security policies from-zone trust to-zone untrust policy p apply-groups d
+set security policies from-zone trust to-zone untrust policy p match source-address any destination-address any application any
+`;
+  assert.deepEqual([only(local).action, only(local).unread], ['drop', []]);
+});
+
+test('apply-groups: what is not certain is reported with advice, not guessed', () => {
+  const cases = [
+    // another value for a leaf that takes one
+    `set groups g applications application web destination-port 9090\nset applications application web protocol tcp\nset applications application web destination-port 8080\nset apply-groups g\n`,
+    // the other choice
+    `set groups g security policies from-zone trust to-zone untrust policy p then deny\nset apply-groups g\n`,
+    // a policy the config does not have: where it goes in the order is not known
+    `set groups g security policies from-zone trust to-zone untrust policy new then deny\nset apply-groups g\n`,
+    `set apply-groups nowhere\n`,
+    'set apply-groups "${node}"\n',
+    `set groups g applications application "<ap[0-9]>" destination-port 1\nset apply-groups g\n`,
+  ];
+  for (const text of cases) {
+    const found = small(text + WEB).notUnderstood;
+    assert.ok(found.length > 0, text);
+    assert.match(found[0].text, ADVICE, text);
+  }
+  const rule = rulesOf(small(`${cases[1]}${WEB}`)).at(-1);
+  assert.equal(rule.action, 'permit');
+});
+
+test('a simple interface-range is expanded', () => {
+  const range = `set interfaces interface-range lan member ge-0/0/5
+set interfaces interface-range lan member-range ge-0/0/6 to ge-0/0/7
+set interfaces interface-range lan unit 0 family inet filter input f
+set security zones security-zone trust interfaces ge-0/0/6.0
+`;
+  const firewall = small(range);
+  assert.deepEqual(firewall.notUnderstood, []);
+  assert.deepEqual(firewall.stages[1].rules.map((rule) => rule.in[0]).sort(), ['ge-0/0/5.0', 'ge-0/0/6.0', 'ge-0/0/7.0']);
+  const odd = small('set interfaces interface-range lan member "ge-0/0/[1-3]"\nset interfaces interface-range lan unit 0 family inet mtu 1500\n');
+  assert.match(odd.notUnderstood[0].text, ADVICE);
 });

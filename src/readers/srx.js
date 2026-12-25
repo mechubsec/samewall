@@ -310,7 +310,9 @@ const newModel = () => ({
 });
 
 // The place is the whole statement path: in curly form the line alone does not say which rule it sits in.
-const lost = (context, scope) => context.model.outside.push({ line: context.line, text: context.text, place: context.tokens.join(' '), scope });
+const lost = (context, scope) => context.model.outside.push({
+  line: context.line, text: context.unexpanded ? `${context.text} ${ADVICE}` : context.text, place: context.tokens.join(' '), scope,
+});
 const spoil = (context, object) => object.broken.push({ line: context.line, text: context.text });
 const note = (context, what) => entry(context.model.notCompared, what, () => new Set()).add(context.line);
 
@@ -318,7 +320,8 @@ function addInterface(context, tokens) {
   const { model, line } = context;
   const [rawName, ...rest] = tokens;
   if (rawName === 'traceoptions') return;
-  if (rawName === 'interface-range') return lost(context, 'links');
+  // inherit() has already copied a simple range to its ports.
+  if (rawName === 'interface-range') return context.unexpanded ? lost(context, 'links') : undefined;
   const unit = rest[0] === 'unit' ? rest[1] : null;
   const name = unit === null ? rawName : `${rawName}.${unit}`;
   const [key, ...args] = unit === null ? rest : rest.slice(2);
@@ -812,15 +815,13 @@ const harmlessGroup = (groups, name) => {
 /** Statements that carry routes from one routing table to another. */
 const LEAKS = words('next-table rib-group rib-groups instance-import instance-export import-rib');
 
-function addStatement(context, tokens, groups) {
+function addStatement(context, tokens) {
   const { model, line } = context;
   const [top, ...rest] = tokens;
   if (top === 'groups') return;
   if (['routing-options', 'routing-instances', 'protocols'].includes(top) && tokens.some((word) => LEAKS.has(word))) lost(context, 'routes');
-  if (directive(tokens, 'apply-groups') || directive(tokens, 'apply-groups-except')) {
-    if (!harmlessGroup(groups, tokens.at(-1))) lost(context, 'policy');
-    return;
-  }
+  // inherit() has already applied the group.
+  if (isDirective(tokens)) return context.unexpanded ? lost(context, 'policy') : undefined;
   if (tokens.includes('apply-macro')) return;
   if (top === 'security') return addSecurity(context, rest);
   if (top === 'interfaces') return rest.length ? addInterface(context, rest) : undefined;
@@ -897,6 +898,175 @@ function scheduleCondition(state, name, body, lines) {
   // Clocks and time zones may differ between two firewalls, so sharing across vendors is an assumption.
   if (form !== null) return condition(`schedule:${form}`, `schedule ${name}`, lines, { assumption: true });
   return condition(`srx:schedule:${state.model.timeZone} ${[...body].sort().join('; ')}`, `schedule ${name}`, lines);
+}
+
+// ---------------------------------------------------------------- inheritance
+
+/** Choices of which a statement holds one. */
+const EXCLUSIVE = [words('permit deny reject'), words('next-hop discard reject next-table qualified-next-hop receive'),
+  words('off pool interface prefix prefix-name nptv6-prefix inet'), words('permit-all deny-all')];
+
+/** True when the token at `at` stands where one of several choices goes. */
+const choiceAt = (tokens, at) => ['then', 'source-nat', 'destination-nat', 'static-nat', 'default-policy'].includes(tokens[at - 1]) || tokens[at - 2] === 'route';
+
+const ADVICE = '-- export with "show configuration | display inheritance | no-more"';
+
+const prefixKey = (tokens, length) => tokens.slice(0, length).join('\u0000');
+
+/** What the config holds: for every path, which words follow it and who put them there. */
+function newTree() {
+  const next = new Map();
+  const whole = new Set();
+  return {
+    next,
+    has: (tokens) => whole.has(prefixKey(tokens, tokens.length)),
+    add(tokens, origin) {
+      whole.add(prefixKey(tokens, tokens.length));
+      tokens.forEach((word, i) => entry(entry(next, prefixKey(tokens, i), () => new Map()), word, () => new Set()).add(origin));
+    },
+    /** The words after a path that someone other than `origin` put there. */
+    others(tokens, length, origin) {
+      return [...(next.get(prefixKey(tokens, length)) ?? [])].filter(([, origins]) => origins.size > 1 || !origins.has(origin)).map(([word]) => word);
+    },
+  };
+}
+
+/** Whether adding an inherited statement is certain to mean what Junos means by it. */
+function certain(tree, tokens, origin) {
+  const last = tokens.length - 1;
+  // The place a statement's own value goes must be empty, except where each word is a thing of its own.
+  const member = ['address', 'address-set', 'application', 'application-set'].includes(tokens[last - 1]) && ['address-set', 'application-set'].includes(tokens[last - 3]);
+  const flag = tokens[last] === 'count' || tokens[last - 1] === 'log';
+  if (!member && !flag && tree.others(tokens, last, origin).some((word) => word !== tokens[last])) return false;
+  if (tokens.some((word, at) => choiceAt(tokens, at) && EXCLUSIVE.some((choices) => choices.has(word)
+    && tree.others(tokens, at, origin).some((other) => other !== word && choices.has(other))))) return false;
+  // An address has one value, however it is written.
+  const address = tokens.includes('address-book') ? tokens.indexOf('address', tokens.indexOf('address-book') + 1) : -1;
+  if (address >= 0 && tree.others(tokens, address + 2, origin).length) return false;
+  // Where a new policy or NAT rule would go in the order is not known.
+  if (tokens[0] !== 'security' || (tokens[1] !== 'policies' && tokens[1] !== 'nat')) return true;
+  const rule = tokens.indexOf(tokens[1] === 'nat' ? 'rule' : 'policy', 2);
+  return rule < 0 || tree.next.has(prefixKey(tokens, rule + 2));
+}
+
+/** A name pattern such as `<*>` or `<ge-*>` as a regular expression, or null when it is more than * and ?. */
+function patternOf(word) {
+  const inner = word.slice(1, -1);
+  if (/[[\]{}]/.test(inner)) return null;
+  return new RegExp(`^${inner.replace(/[.+^$()|\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`);
+}
+
+const isPattern = (word) => word.startsWith('<') && word.endsWith('>');
+
+/** Where a group's statement lands when the group is applied at `path`: none, one or several places; null if not certain. */
+function landing(tree, path, body) {
+  if (body.length <= path.length) return [];
+  let places = [[]];
+  for (const [i, word] of body.entries()) {
+    const pattern = isPattern(word) ? patternOf(word) : undefined;
+    if (pattern === null) return null;
+    if (i < path.length) {
+      if (pattern ? !pattern.test(path[i]) : word !== path[i]) return [];
+      places = places.map((place) => [...place, path[i]]);
+      continue;
+    }
+    // A pattern beyond the apply point only fills in what is there; it creates nothing.
+    places = places.flatMap((place) => (pattern
+      ? [...(tree.next.get(prefixKey(place, place.length))?.keys() ?? [])].filter((name) => pattern.test(name)).map((name) => [...place, name])
+      : [[...place, word]]));
+  }
+  return places;
+}
+
+const isDirective = (tokens) => directive(tokens, 'apply-groups') || directive(tokens, 'apply-groups-except');
+
+/** The ports of a simple interface-range, or null. */
+function rangeMembers(statements) {
+  const members = [];
+  for (const { tokens } of statements) {
+    const [, , , key, first, to, last, extra] = tokens;
+    if (key === 'member' && first !== undefined && to === undefined && !/[[\]*?<>]/.test(first)) members.push(first);
+    else if (key === 'member-range') {
+      const from = /^(\D+-\d+\/\d+\/)(\d+)$/.exec(first ?? '');
+      const upTo = /^(\D+-\d+\/\d+\/)(\d+)$/.exec(last ?? '');
+      if (to !== 'to' || extra !== undefined || !from || !upTo || from[1] !== upTo[1] || Number(upTo[2]) < Number(from[2]) || upTo[2] - from[2] > 200) return null;
+      for (let port = Number(from[2]); port <= Number(upTo[2]); port++) members.push(`${from[1]}${port}`);
+    } else if (key === 'member') return null;
+  }
+  return members;
+}
+
+/**
+ * Add what apply-groups and interface-range put into the config, where that is certain. What the config says
+ * itself always stays. A statement that could not be applied in full is marked `unexpanded`.
+ */
+function inherit(statements) {
+  const groups = new Map();
+  const ranges = new Map();
+  const except = [];
+  const points = [];
+  const tree = newTree();
+  const own = statements.filter((each) => each.tokens[0] !== 'groups');
+  for (const each of statements) if (each.tokens[0] === 'groups') entry(groups, each.tokens[1], () => []).push(each);
+  const note = (tokens, source) => {
+    const at = tokens.length - 2;
+    if (tokens[at] === 'apply-groups-except') except.push({ path: tokens.slice(0, at), group: tokens.at(-1) });
+    else points.push({ path: tokens.slice(0, at), group: tokens.at(-1), source });
+  };
+  for (const each of own) {
+    if (isDirective(each.tokens)) note(each.tokens, each);
+    else tree.add(each.tokens, '');
+    if (each.tokens[0] === 'interfaces' && each.tokens[1] === 'interface-range' && each.tokens[2] !== undefined) entry(ranges, each.tokens[2], () => []).push(each);
+  }
+
+  const added = [];
+  const failed = new Set();
+  const harmless = [...groups.values()].flat();
+  const add = (tokens, origin, from) => {
+    if (tree.has(tokens)) return false;
+    if (!certain(tree, tokens, origin)) { failed.add(from.source); return false; }
+    tree.add(tokens, origin);
+    const statement = { tokens, line: from.line, text: from.text };
+    added.push(statement);
+    if (tokens[0] === 'interfaces' && tokens[1] === 'interface-range') entry(ranges, tokens[2], () => []).push(statement);
+    return true;
+  };
+
+  // Groups can apply groups and fill interface ranges, so go round until nothing new turns up.
+  for (let changed = true; changed;) {
+    changed = false;
+    // What is applied deeper down takes precedence.
+    for (const point of [...points].sort((a, b) => b.path.length - a.path.length)) {
+      const { path, group, source } = point;
+      if (harmlessGroup(harmless, group)) continue;
+      if (!groups.has(group) || group.includes('${')) { failed.add(source); continue; }
+      for (const each of groups.get(group)) {
+        const body = each.tokens.slice(2);
+        const places = landing(tree, path, body);
+        if (places === null || directive(body, 'apply-groups-except')) { failed.add(source); continue; }
+        for (const tokens of places) {
+          if (directive(tokens, 'apply-groups')) {
+            const nested = { path: tokens.slice(0, -2), group: tokens.at(-1), source };
+            if (points.some((known) => known.group === nested.group && known.path.join(' ') === nested.path.join(' '))) continue;
+            points.push(nested);
+            changed = true;
+          } else if (!except.some((off) => off.group === group && off.path.every((word, i) => word === tokens[i]))) {
+            changed = add(tokens, `${group} at ${path.join(' ')}`, { line: each.line, text: each.text, source }) || changed;
+          }
+        }
+      }
+    }
+    for (const [name, list] of ranges) {
+      const members = rangeMembers(list);
+      if (!members) { for (const each of list) failed.add(each); continue; }
+      for (const each of list) {
+        const rest = each.tokens.slice(3);
+        if (!rest.length || rest[0] === 'member' || rest[0] === 'member-range' || isDirective(each.tokens)) continue;
+        for (const member of members) changed = add(['interfaces', member, ...rest], `range ${name}`, { line: each.line, text: each.text, source: each }) || changed;
+      }
+    }
+  }
+  return [...statements, ...added].map((each) => (failed.has(each) ? { ...each, unexpanded: true } : each));
 }
 
 // ---------------------------------------------------------------- build
@@ -1531,10 +1701,9 @@ function selectContext(statements, context) {
 export function readSrx(text, { context } = {}) {
   const parsed = statementsOf(String(text).replace(/^\uFEFF/, ''));
   if (parsed.truncated) throw new ReaderError('This config is cut off: a { block is never closed.');
-  const { statements, instance } = selectContext(parsed.statements, context);
+  const { statements, instance } = selectContext(inherit(parsed.statements), context);
   const model = newModel();
-  const groups = statements.filter((each) => each.tokens[0] === 'groups');
-  for (const { tokens, line, text: source } of statements) addStatement({ model, line, text: source, tokens }, tokens, groups);
+  for (const { tokens, line, text: source, unexpanded } of statements) addStatement({ model, line, text: source, tokens, unexpanded }, tokens);
   if (![...model.zones.values()].some((zone) => zone.interfaces.size)) {
     throw new ReaderError('No security zone with an interface was found. Paste the whole output of "show configuration".');
   }
