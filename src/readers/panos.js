@@ -159,6 +159,8 @@ const USER_KEYWORDS = words('unknown known-user pre-logon');
 const PREDEFINED_SERVICES = new Map([['service-http', [[6, 80], [6, 8080]]], ['service-https', [[6, 443]]]]);
 // Applications that are a protocol and nothing else, so no App-ID condition is needed.
 const PROTOCOL_APPS = new Map([['ping', { protocol: 1, type: 8 }], ['ping6', { protocol: 58, type: 128 }]]);
+// Applications that live on one IP protocol but still need App-ID: they never match another protocol.
+const IP_APPS = new Map(Object.entries({ icmp: 1, igmp: 2, gre: 47, 'ipsec-esp': 50, 'ipsec-ah': 51, 'ipv6-icmp': 58, eigrp: 88, ospf: 89, ospfigp: 89, pim: 103, vrrp: 112 }));
 
 // Rule fields that nothing reads because they do not change what happens to a packet.
 const RULE_HARMLESS = words('tag group-tag log-start log-end log-setting profile-setting option icmp-unreachable disable-inspect qos target');
@@ -647,9 +649,11 @@ export function readPanos(text, { context } = {}) {
     if (filter) return out.push({ name, condition: condition(`panos:application-filter:${deep(filter)}${customApps()}`, `application filter ${name}`, line) });
     if (custom) return out.push({ name, condition: condition(`panos:custom-app:${deep(custom)}`, `custom application ${name}`, line) });
     const common = sharedAppName('panos', name);
+    const only = IP_APPS.get(name);
     return out.push({
-      name, protocol: PROTOCOL_APPS.get(name),
-      condition: condition(common ? `app:${common}` : `panos:app:${name}`, `application ${name}`, line, { assumption: Boolean(common), real: true }),
+      name, protocol: PROTOCOL_APPS.get(name), only,
+      // Whether a packet of that protocol can be anything else is not known, so it is not called real.
+      condition: condition(common ? `app:${common}` : `panos:app:${name}`, `application ${name}`, line, { assumption: Boolean(common), real: !only }),
     });
   }
 
@@ -843,25 +847,31 @@ export function readPanos(text, { context } = {}) {
     if (!appNames.includes('any')) appNames.forEach((each) => application(each, line, apps, problems));
     const services = members(child(node, 'service'));
     const byDefault = services.length === 1 && services[0] === 'application-default';
-    const protocolOnly = apps.length > 0 && apps.every((app) => app.protocol);
-    let terms = anyService().terms;
+    let listed = anyService().terms;
     if (!byDefault && !services.includes('any')) {
-      terms = [];
-      services.forEach((each) => service(each, terms, problems));
+      listed = [];
+      services.forEach((each) => service(each, listed, problems));
     }
-    if (protocolOnly) {
-      // These are never TCP or UDP, so a rule that also lists ports matches nothing.
-      const anyProtocol = terms[0]?.protocol === 'any';
-      terms = anyProtocol ? apps.map((app) => ({ protocol: app.protocol.protocol, sourcePorts: null, destinationPorts: null, icmp: { type: app.protocol.type, code: null } })) : [];
-    } else {
-      if (apps.length) match.conditions.push(apps.map((app) => app.condition));
+    // Ping and applications of one IP protocol each get a match of their own; the others share one.
+    const others = apps.filter((app) => !app.protocol && !app.only);
+    const matches = [];
+    const add = (terms, conditions) => matches.push({
+      ...match, conditions: [...match.conditions, ...conditions], services: { terms, conditions: [], negated: false },
+    });
+    // These are never TCP or UDP, so a rule that also lists ports matches nothing with them.
+    const onProtocol = (protocol, type = null) => (listed[0]?.protocol === 'any'
+      ? [{ protocol, sourcePorts: null, destinationPorts: null, icmp: type === null ? null : { type, code: null } }] : []);
+    for (const { protocol } of apps.filter((app) => app.protocol)) add(onProtocol(protocol.protocol, protocol.type), []);
+    for (const app of apps.filter((each) => each.only)) add(onProtocol(app.only), [[app.condition]]);
+    if (others.length || !apps.length) {
+      const conditions = others.length ? [others.map((app) => app.condition)] : [];
       if (byDefault) {
-        const label = apps.map((app) => app.name).sort().join(',') || 'any';
-        const defined = apps.length ? apps.map((app) => app.condition.key).sort().join(',') : `any${customApps()}`;
-        match.conditions.push([condition(`panos:application-default:${defined}`, `default ports of application ${label}`, line)]);
+        const label = others.map((app) => app.name).sort().join(',') || 'any';
+        const defined = others.length ? others.map((app) => app.condition.key).sort().join(',') : `any${customApps()}`;
+        conditions.push([condition(`panos:application-default:${defined}`, `default ports of application ${label}`, line)]);
       }
+      add(listed, conditions);
     }
-    match.services = { terms, conditions: [], negated: false };
 
     const actionText = child(node, 'action')?.text;
     if (actionText !== undefined && actionText !== 'allow' && !DROPS.has(actionText)) problems.push({ why: 'action …' });
@@ -891,7 +901,9 @@ export function readPanos(text, { context } = {}) {
     const unread = unreadList(node, `rule ${name}`, problems);
     // A rule that could not be read may match anything, so it must not be narrowed by its zones.
     if (unread.length) pairs = [[name, 'any', 'any']];
-    for (const [wanted, from, to] of pairs) rules.push({ name: claim(ruleNames, wanted), lines: [node.line, node.end], in: from, out: to, match, action, snat: null, unread });
+    for (const [wanted, from, to] of pairs) {
+      for (const each of unread.length ? matches.slice(0, 1) : matches) rules.push({ name: claim(ruleNames, wanted), lines: [node.line, node.end], in: from, out: to, match: each, action, snat: null, unread });
+    }
   }
 
   // ---- default rules: a local override wins over a pushed one

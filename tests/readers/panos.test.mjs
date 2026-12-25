@@ -861,3 +861,28 @@ test('how equal routes share traffic is in tieKey', () => {
   assert.equal(key(''), key('<ecmp><enable>no</enable></ecmp>'));
   assert.ok(key('').startsWith('panos:'));
 });
+
+const withRules = (...rules) => config({ rules: rules.map(([name, apps, service = 'any']) => rule(name, { application: m(...apps), service: m(service) })).join('') });
+const verdict = (left, right) => compareFirewalls(readConfig(left), readConfig(right), { texts: { left, right } }).verdict;
+
+test('ping beside other applications is a protocol match of its own', () => {
+  for (const service of ['any', 'application-default']) {
+    const together = withRules(['r', ['ssl', 'ping'], service]);
+    assert.equal(verdict(together, withRules(['p', ['ping'], service], ['s', ['ssl'], service])), 'same');
+    assert.equal(verdict(together, withRules(['p', ['ping']], ['r', ['ssl', 'ping'], service])), 'same');
+  }
+  const [ping, ssl] = read(withRules(['r', ['ssl', 'ping']])).stages[0].rules;
+  assert.deepEqual([ping.match.services.terms.map((term) => term.icmp.type), ping.match.conditions], [[8], []]);
+  assert.deepEqual(ssl.match.conditions.map((any) => any.map((each) => each.key)), [['app:https']]);
+  // With ports listed, ping matches nothing.
+  assert.deepEqual(read(withRules(['r', ['ping'], 'service-http'])).stages[0].rules[0].match.services.terms, []);
+});
+
+test('an application that is an IP protocol never matches another protocol', () => {
+  const rules = read(withRules(['r', ['gre', 'icmp', 'ssl']])).stages[0].rules;
+  assert.deepEqual(rules.map((each) => [each.match.services.terms.map((term) => term.protocol), each.match.conditions.flat().map((c) => Boolean(c.real))]), [
+    [[47], [false]], [[1], [false]], [['any'], [true]],
+  ]);
+  const deny = rule('d', { service: m('service-http'), action: 'deny' });
+  assert.equal(verdict(config({ rules: rule('r', { application: m('icmp') }) }), config({ rules: deny + rule('r', { application: m('icmp') }) })), 'same');
+});
