@@ -220,9 +220,9 @@ test('services: objects, groups, predefined, and any', () => {
 test('applications and application-default', () => {
   const objects = `<application-group><entry name="apps"><members>${m('ssl', 'mine')}</members></entry></application-group><application><entry name="mine"><default><port>${m('tcp/1234')}</port></default></entry></application>`;
   const plain = first({ application: m('apps') }, '', { objects }).match;
-  assert.deepEqual(plain.conditions.map((list) => list.map((each) => [each.key.split(':<')[0], each.shared])), [[['panos:app:ssl', true], ['panos:custom-app', true]]]);
+  assert.deepEqual(plain.conditions.map((list) => list.map((each) => [each.key.split(':<')[0], each.shared])), [[['app:https', true], ['panos:custom-app', true]]]);
   const byDefault = first({ application: m('ssl'), service: m('application-default') }).match;
-  assert.deepEqual(byDefault.conditions.map((list) => list.map((each) => [each.key, each.shared])), [[['panos:app:ssl', true]], [['panos:application-default:panos:app:ssl', true]]]);
+  assert.deepEqual(byDefault.conditions.map((list) => list.map((each) => [each.key, each.shared])), [[['app:https', true]], [['panos:application-default:app:https', true]]]);
   assert.equal(first({ service: m('application-default') }).match.conditions[0][0].shared, true);
   const custom = (port) => first({ application: m('mine'), service: m('application-default') }, '', { objects: `<application><entry name="mine"><default><port>${m(port)}</port></default></entry></application>` }).match.conditions[1][0].key;
   assert.notEqual(custom('tcp/1'), custom('tcp/2'));
