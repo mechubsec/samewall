@@ -636,3 +636,47 @@ test('the key of the learned routes holds the whole config but rules, NAT, objec
   assert.notEqual(key({ network: '<profiles><interface-management-profile><entry name="m"><ping>yes</ping></entry></interface-management-profile></profiles>' }), base);
   assert.equal(key({ rules: rule('r'), objects: `<address>${object('H', 'ip-netmask', '10.0.0.9')}</address>`, system: '<hostname>other</hostname>', root: '<mgt-config><users><entry name="x"/></users></mgt-config>' }, port('<comment>ospf area 9</comment>')), key({ objects: '<address/>' }));
 });
+
+// ---------------------------------------------------------------- wave 2
+
+const noticed = (text) => {
+  let firewall;
+  try { firewall = read(text); } catch (error) { if (error instanceof ReaderError) return true; throw error; }
+  return firewall.notUnderstood.length > 0 || firewall.stages[0].rules.some((each) => each.unread.length) || [...firewall.dnat, ...firewall.snat].some((each) => each.unread.length);
+};
+
+test('wave 2: an invented element next to any line of the office is noticed', () => {
+  const lines = office.split('\n');
+  const passed = [];
+  for (let i = 2; i < lines.length - 1; i++) {
+    const text = [...lines.slice(0, i), '<x-invented/>', ...lines.slice(i)].join('\n');
+    // Management settings (hostname and the like) do not touch forwarded packets.
+    const management = /<system>|<hostname>/.test(lines[i - 1]) || /<\/system>/.test(lines[i - 1]);
+    if (!management && !noticed(text)) passed.push(`${i}: after ${lines[i - 1].trim()}`);
+  }
+  assert.deepEqual(passed, []);
+});
+
+test('wave 2: unknown elements in places a single check would miss', () => {
+  for (const [from, to] of [
+    ['<entry name="ethernet1/1"><layer3>', '<entry name="ethernet1/1"><x/><layer3>'],
+    ['<interface><ethernet>', '<interface><x/><ethernet>'],
+    ['<interface><member>ethernet1/1</member>', '<interface><x/><member>ethernet1/1</member>'],
+    ['<routing-table><ip>', '<routing-table><ip><x/>'],
+    ['<vsys><entry name="vsys1">', '<vsys><entry name="vsys1"><import><x/></import>'],
+  ]) {
+    const text = config();
+    assert.ok(text.includes(from), from);
+    assert.ok(noticed(text.replace(from, to)), to);
+  }
+  const scheduled = (body) => first({}, '<schedule>s</schedule>', { objects: `<schedule><entry name="s"><schedule-type><recurring><daily><member>09:00-17:00</member></daily>${body}</recurring></schedule-type></entry></schedule>` }).unread.length;
+  assert.deepEqual([scheduled(''), scheduled('<x/>')], [0, 1]);
+  assert.equal(first({}, '<option><disable-server-response-inspection>yes</disable-server-response-inspection></option><target><negate>no</negate></target><log-setting>x</log-setting>').unread.length, 0);
+});
+
+test('wave 2: a large config still reads quickly', () => {
+  const many = Array.from({ length: 3000 }, (_, i) => rule(`r${i}`, { source: m('10.0.0.1'), destination: m('10.0.0.2') })).join('');
+  const started = Date.now();
+  assert.equal(read(config({ rules: many })).stages[0].rules.length, 3000);
+  assert.ok(Date.now() - started < 3000);
+});

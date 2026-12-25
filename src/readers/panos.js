@@ -72,10 +72,34 @@ function checkMixed(node) {
   node.children.forEach(checkMixed);
 }
 
-const child = (node, name) => node?.children.find((each) => each.name === name);
+// Every look at an element is noted, so that whatever nobody looked at can be reported at the end.
+// seen: this element was looked at, its children count one by one. whole: its whole content is dealt with.
+const see = (node) => {
+  if (node) node.seen = true;
+  return node;
+};
+const whole = (node) => {
+  if (node) node.whole = true;
+  return node;
+};
+const child = (node, name) => see(node?.children.find((each) => each.name === name));
 const at = (node, path) => path.split('/').reduce(child, node);
-const entries = (node) => node?.children.filter((each) => each.name === 'entry' && each.entry !== null) ?? [];
-const members = (node) => (node ? (node.children.length ? node.children.filter((each) => each.name === 'member').map((each) => each.text) : [node.text].filter(Boolean)) : []);
+/** Every child, for a loop that deals with each one. */
+const kids = (node) => node?.children.map(see) ?? [];
+const entries = (node) => node?.children.filter((each) => each.name === 'entry' && each.entry !== null).map(see) ?? [];
+const members = (node) => (node ? (node.children.length ? node.children.filter((each) => each.name === 'member').map((each) => see(each).text) : [node.text].filter(Boolean)) : []);
+/** Mark the named children as having no effect on forwarded packets. */
+const skip = (node, names) => {
+  for (const each of node?.children ?? []) if (names.has(each.name)) whole(each);
+};
+/** Hand over every element under node that nobody looked at. */
+function unnoticed(node, report) {
+  for (const each of node.children) {
+    if (each.whole || each.name === 'description' || each.name === 'comment') continue;
+    if (each.seen) unnoticed(each, report);
+    else report(each);
+  }
+}
 const words = (text) => new Set(text.split(' '));
 /** Canonical text of an element: the identity of a statement. */
 const canon = (node) => `<${node.name}${node.entry === null ? '' : ` ${JSON.stringify(node.entry)}`}>${JSON.stringify(node.text)}${node.children.map(canon).join('')}>`;
@@ -123,10 +147,14 @@ function claim(taken, base) {
 /** A static route kept out of the unicast table: multicast only, or not installed. */
 const notForUnicast = (route) => ['multicast', 'no-install'].includes(child(route, 'route-table')?.children[0]?.name);
 
+const OTHER_RULEBASES = words('pbf sdwan dos qos decryption application-override authentication tunnel-inspect network-packet-broker');
 const PREDEFINED_SERVICES = new Map([['service-http', [[6, 80], [6, 8080]]], ['service-https', [[6, 443]]]]);
 // Applications that are a protocol and nothing else, so no App-ID condition is needed.
 const PROTOCOL_APPS = new Map([['ping', { protocol: 1, type: 8 }], ['ping6', { protocol: 58, type: 128 }]]);
 
+// Rule fields that nothing reads because they do not change what happens to a packet.
+const RULE_HARMLESS = words('tag group-tag log-start log-end log-setting profile-setting option icmp-unreachable disable-inspect qos target');
+const NAT_HARMLESS = words('tag group-tag target active-active-device-binding');
 const RULE_FIELDS = words('from to source destination source-user category application service action disabled description tag group-tag rule-type negate-source negate-destination log-start log-end log-setting profile-setting option icmp-unreachable disable-inspect qos target schedule');
 const NARROWING = ['source-user', 'category', 'source-hip', 'destination-hip', 'hip-profiles', 'source-device', 'destination-device', 'saas-user-list', 'saas-tenant-list', 'source-imsi', 'source-imei', 'source-nw-slice'];
 const NAT_FIELDS = words('from to source destination service source-translation destination-translation to-interface disabled description tag group-tag target active-active-device-binding nat-type');
@@ -233,41 +261,44 @@ export function readPanos(text, { context } = {}) {
   const unreadEntry = (line, textValue, place, node, sharedKey = true) => ({
     line, text: textValue, key: `panos:${place}:${textValue}:${deep(node)}`, shared: sharedKey,
   });
-  const lost = (scope, node, place, why = short(node)) => firewall.notUnderstood.push({ ...unreadEntry(node.line, why, place, node), scope });
-  const onlyKnown = (node, known, scope, place) => {
-    for (const each of node?.children ?? []) if (!known.has(each.name)) lost(scope, each, place);
+  const lost = (scope, node, place, why = short(node)) => {
+    whole(node);
+    firewall.notUnderstood.push({ ...unreadEntry(node.line, why, place, node), scope });
   };
-
   // ---- sections outside the rules
-  onlyKnown(config, words('mgt-config shared devices panorama readonly'), 'policy', 'config');
-  for (const each of [shared, pushedShared]) onlyKnown(each, new Set([...NO_EFFECT_SHARED, ...OBJECT_KINDS, ...RULEBASES]), 'policy', 'shared');
-  onlyKnown(pushed, new Set([...NO_EFFECT_SHARED, ...OBJECT_KINDS, ...RULEBASES, 'vsys', 'shared']), 'policy', 'panorama');
-  for (const each of [vsys, pushedVsys]) onlyKnown(each, new Set([...NO_EFFECT_VSYS, ...OBJECT_KINDS, ...RULEBASES, 'zone', 'import']), 'policy', 'vsys');
-  for (const scope of [...scopes, pushedShared].filter(Boolean)) {
-    for (const kind of OBJECT_KINDS) onlyKnown(child(scope, kind), words('entry'), 'policy', kind);
-  }
-  onlyKnown(device, words('network deviceconfig vsys plugins platform'), 'policy', 'device');
-  onlyKnown(child(device, 'deviceconfig'), words('system setting high-availability'), 'policy', 'deviceconfig');
+  skip(config, words('mgt-config readonly'));
+  for (const each of [shared, pushed, pushedShared, vsys, pushedVsys]) skip(each, new Set([...NO_EFFECT_SHARED, ...NO_EFFECT_VSYS]));
+  // Objects are checked when something uses them; an unused one changes nothing.
+  for (const table of objects.values()) table.forEach(whole);
+  for (const scope of [...scopes, pushedShared].filter(Boolean)) for (const kind of OBJECT_KINDS) entries(child(scope, kind)).forEach(whole);
+  for (const each of [...allVsys, ...entries(child(pushed, 'vsys'))]) if (each !== vsys && each !== pushedVsys) whole(each);
+  skip(device, words('plugins platform'));
+  skip(child(device, 'deviceconfig'), words('system setting high-availability'));
   const ipv6Firewalling = at(device, 'deviceconfig/setting/session/ipv6-firewalling');
   if (ipv6Firewalling && ipv6Firewalling.text !== 'yes') lost('policy', ipv6Firewalling, 'session');
-  onlyKnown(network, new Set([...NO_EFFECT_NETWORK, 'interface', 'virtual-router', 'logical-router', 'virtual-wire']), 'policy', 'network');
+  skip(network, new Set([...NO_EFFECT_NETWORK, 'virtual-wire']));
   if (entries(child(network, 'logical-router')).length) lost('routes', child(network, 'logical-router'), 'network', 'logical router (advanced routing) is not read');
 
   for (const each of entries(at(network, 'tunnel/ipsec'))) firewall.notCompared.push({ what: `which traffic IPsec tunnel ${each.entry} encrypts`, lines: [each.line] });
 
   // ---- interfaces of this vsys
   const zoneOf = new Map();
-  onlyKnown(child(vsys, 'zone'), words('entry'), 'policy', 'zone');
   for (const [zone, node] of zoneNodes) {
-    onlyKnown(node, new Set([...ZONE_IDENTIFICATION, 'network']), 'policy', `zone ${zone}`);
+    skip(node, ZONE_IDENTIFICATION);
     for (const each of child(node, 'network')?.children ?? []) {
       if (each.name === 'zone-protection-profile') firewall.notCompared.push({ what: `zone protection on zone ${zone}`, lines: [each.line] });
-      if (NO_EFFECT_ZONE_NETWORK.has(each.name)) continue;
-      if (each.name === 'layer3') onlyKnown(each, words('member'), 'links', `zone ${zone}`);
-      if (each.name === 'layer3') members(each).forEach((name) => zoneOf.set(name, zone));
-      else if (members(each).length) lost('links', each, `zone ${zone}`, `zone ${zone} is a ${each.name} zone`);
+      if (NO_EFFECT_ZONE_NETWORK.has(each.name)) whole(each);
+      else if (each.name === 'layer3') members(see(each)).forEach((name) => zoneOf.set(name, zone));
+      else if (['virtual-wire', 'layer2', 'tap', 'tunnel', 'external'].includes(each.name)) {
+        if (members(see(each)).length) lost('links', each, `zone ${zone}`, `zone ${zone} is a ${each.name} zone`);
+      }
     }
   }
+  for (const each of entries(at(network, 'tunnel/ipsec'))) firewall.notCompared.push({ what: `which traffic IPsec tunnel ${each.entry} encrypts`, lines: [each.line] });
+
+  // ---- interfaces of this vsys
+  skip(child(vsys, 'import'), words('visible-vsys resource dns-proxy'));
+  skip(at(vsys, 'import/network'), words('virtual-wire vlan'));
   const imported = new Set([...members(at(vsys, 'import/network/interface')), ...zoneOf.keys()]);
   const routers = entries(child(network, 'virtual-router'));
   const vsysRouters = routers.filter((router) => members(child(router, 'interface')).some((name) => imported.has(name)));
@@ -295,51 +326,66 @@ export function readPanos(text, { context } = {}) {
       const prefix = parsePrefix(addressText(each.entry));
       if (prefix) link.addresses.push(prefix);
       else lost('links', each, place, `address ${each.entry} on ${name}`);
-      for (const extra of each.children) if (!['enable-on-interface', 'advertise', 'anycast'].includes(extra.name)) lost('links', extra, place);
+      skip(each, words('advertise anycast'));
       if (child(each, 'enable-on-interface')?.text === 'no') link.addresses.pop();
     };
-    for (const each of layer3?.children ?? []) {
-      if (NO_EFFECT_INTERFACE.has(each.name) || each.name === 'units') continue;
-      if (each.name === 'ip') entries(each).forEach(address);
+    for (const each of kids(layer3)) {
+      if (NO_EFFECT_INTERFACE.has(each.name)) whole(each);
+      else if (each.name === 'ip') entries(each).forEach(address);
       else if (each.name === 'ipv6') {
-        onlyKnown(each, words('enabled address interface-id neighbor-discovery'), 'links', place);
+        skip(each, words('interface-id neighbor-discovery'));
         if (child(each, 'enabled')?.text === 'yes') entries(child(each, 'address')).forEach(address);
+        else whole(child(each, 'address'));
       } else if (each.name === 'dhcp-client' || each.name === 'pppoe') {
+        whole(each);
         if (child(each, 'enable')?.text === 'no') continue;
         link.dynamicAddress = true;
         if (child(each, 'create-default-route')?.text !== 'no') {
           learned.push(`${each.name} on ${name}`);
           learnedFrom.push(each);
         }
-      } else if (each.name !== 'tag') lost('links', each, place);
+      } else if (each.name !== 'units' && each.name !== 'tag') lost('links', each, place);
     }
     if (link.enabled && !routed.has(name)) lost('links', node, 'unrouted', `interface ${name} is in no virtual router`);
   }
 
-  for (const type of child(network, 'interface')?.children ?? []) {
-    if (['ethernet', 'aggregate-ethernet'].includes(type.name)) onlyKnown(type, words('entry'), 'links', 'interface');
-    onlyKnown(child(type, 'units'), words('entry'), 'links', 'interface');
-    if (type.name === 'ethernet' || type.name === 'aggregate-ethernet') {
-      for (const port of entries(type)) {
-        const layer3 = child(port, 'layer3');
-        onlyKnown(child(layer3, 'units'), words('entry'), 'links', 'interface');
-        const down = child(port, 'link-state')?.text === 'down';
-        if (layer3) {
-          if (imported.has(port.entry)) addLink(port, layer3, 'port', down);
-          for (const unit of entries(child(layer3, 'units'))) if (imported.has(unit.entry)) addLink(unit, unit, 'port', down);
-        } else if (imported.has(port.entry)) lost('links', port, 'interface', `interface ${port.entry} is not a layer 3 interface`);
+  // A port that is not part of this vsys, or not a layer 3 one, has nothing to read.
+  const unused = (port) => {
+    for (const each of port?.children ?? []) if (each.name !== 'units') whole(each);
+  };
+  const interfaces = child(network, 'interface');
+  for (const name of ['ethernet', 'aggregate-ethernet']) {
+    for (const port of entries(child(interfaces, name))) {
+      const layer3 = child(port, 'layer3');
+      const down = child(port, 'link-state')?.text === 'down';
+      const units = entries(child(layer3, 'units'));
+      for (const unit of units) {
+        if (imported.has(unit.entry)) addLink(unit, unit, 'port', down);
+        else whole(unit);
       }
-    } else if (['tunnel', 'vlan', 'loopback'].includes(type.name)) {
-      for (const unit of entries(child(type, 'units'))) if (imported.has(unit.entry)) addLink(unit, unit, type.name === 'tunnel' ? 'tunnel' : 'port', false);
-    } else if (type.children.length) lost('links', type, 'interface');
+      if (layer3 && imported.has(port.entry)) addLink(port, layer3, 'port', down);
+      else if (layer3) unused(layer3);
+      else if (imported.has(port.entry)) lost('links', port, 'interface', `interface ${port.entry} is not a layer 3 interface`);
+      else whole(port);
+    }
+  }
+  for (const name of ['tunnel', 'vlan', 'loopback']) {
+    const type = child(interfaces, name);
+    skip(type, NO_EFFECT_INTERFACE);
+    for (const unit of entries(child(type, 'units'))) {
+      if (imported.has(unit.entry)) addLink(unit, unit, name === 'tunnel' ? 'tunnel' : 'port', false);
+      else whole(unit);
+    }
   }
   if (!firewall.links.length) throw new ReaderError('No layer 3 interface was found for this vsys, so there is nothing to compare.');
   const linkNames = new Set(firewall.links.map((link) => link.name));
   for (const name of zoneOf.keys()) if (!linkNames.has(name) && !elsewhere.has(name)) lost('links', zoneNodes.get(zoneOf.get(name)), 'zone', `interface ${name} of a zone was not read`);
 
   // ---- routes
-  onlyKnown(router, words('interface routing-table protocol ecmp admin-dists multicast'), 'routes', 'virtual-router');
-  for (const protocol of child(router, 'protocol')?.children ?? []) {
+  // Other routers are compared on their own; what reaches across is reported below.
+  for (const each of routers) if (each !== router) whole(each);
+  skip(router, words('multicast admin-dists ecmp'));
+  for (const protocol of kids(child(router, 'protocol')).map(whole)) {
     if (protocol.name === 'redist-profile' || protocol.name === 'redist-profile-ipv6') continue;
     if (child(protocol, 'enable')?.text !== 'no') learned.push(protocol.name);
   }
@@ -379,16 +425,18 @@ export function readPanos(text, { context } = {}) {
     const range = rangeOf(prefix);
     return prefix.family === ip.family && ip.value >= range.low && ip.value <= range.high;
   }))?.name;
-  onlyKnown(child(router, 'routing-table'), words('ip ipv6'), 'routes', 'routing-table');
   for (const [table, family] of [['ip', 4], ['ipv6', 6]]) {
-    onlyKnown(at(router, `routing-table/${table}/static-route`), words('entry'), 'routes', 'static-route');
     for (const each of entries(at(router, `routing-table/${table}/static-route`))) {
       const place = `route ${each.entry}`;
-      if (notForUnicast(each) || at(each, 'nexthop/next-vr')) continue;
-      onlyKnown(each, words('destination interface nexthop metric admin-dist route-table path-monitor bfd'), 'routes', place);
+      if (notForUnicast(each) || at(each, 'nexthop/next-vr')) {
+        whole(each);
+        continue;
+      }
+      skip(each, words('bfd'));
+      whole(child(each, 'path-monitor'));
       if (at(each, 'path-monitor/enable')?.text === 'yes') firewall.notCompared.push({ what: `path monitoring of route ${each.entry}`, lines: [each.line] });
       const prefix = parsePrefix(addressText(child(each, 'destination')?.text));
-      const hop = child(each, 'nexthop')?.children[0];
+      const hop = see(child(each, 'nexthop')?.children[0]);
       const nextHop = hop && ['ip-address', 'ipv6-address'].includes(hop.name) ? parseIp(addressText(hop.text).split('/')[0]) : null;
       const drop = hop?.name === 'discard';
       const out = drop ? 'drop' : child(each, 'interface')?.text ?? (nextHop ? linkFor(nextHop) : undefined);
@@ -445,6 +493,7 @@ export function readPanos(text, { context } = {}) {
       seen.add(name);
       for (const each of group.children) if (!['static', 'dynamic', 'description', 'tag'].includes(each.name)) problems.push({ why: `address group ${name} has a statement that is not understood` });
       const filter = at(group, 'dynamic/filter');
+      if (filter && group.children.some((each) => each.name === 'dynamic' && each.children.length > 1)) problems.push({ why: `address group ${name} has a statement that is not understood` });
       if (filter) {
         // Tags can also be registered at run time, so even the configured members are not the whole group.
         out.conditions.push(condition(`panos:dynamic-group:${filter.text}:${deepAll(taggedBy(filter.text))}`, `dynamic address group ${name}`, line));
@@ -454,6 +503,7 @@ export function readPanos(text, { context } = {}) {
     }
     if (feed) return out.conditions.push(condition(`panos:feed:${deep(feed)}`, `external list ${name}`, line));
     if (region) {
+      if (region.children.some((each) => !['address', 'geo-location'].includes(each.name))) problems.push({ why: `region ${name} has a statement that is not understood` });
       const listed = members(child(region, 'address'));
       if (listed.length && listed.every((each) => literal(each, out))) return null;
       return out.conditions.push(condition(`panos:region:${deep(region)}`, `region ${name}`, line));
@@ -550,6 +600,13 @@ export function readPanos(text, { context } = {}) {
     const times = (node) => members(node).sort().join(',');
     if (daily && wholeDay(members(daily))) return null;
     if (weekly && EVERY_DAY.every((day) => wholeDay(members(child(weekly, day))))) return null;
+    const shape = (node) => node.children.every((each) => each.name === 'member' && !each.children.length);
+    const timed = weekly ? weekly.children.every((day) => EVERY_DAY.includes(day.name) && shape(day)) : shape(daily ?? once ?? { children: [] });
+    const kinds = child(objects.get('schedule').get(name), 'schedule-type');
+    if (!timed || kinds?.children.length > 1 || at(type, 'recurring')?.children.length > 1
+      || objects.get('schedule').get(name)?.children.some((each) => !['schedule-type', 'description'].includes(each.name))) {
+      problems.push({ why: `schedule ${name} has a statement that is not understood` });
+    }
     let content = null;
     if (once) content = `once=${times(once)}`;
     else if (daily) content = `daily=${times(daily)}`;
@@ -571,7 +628,6 @@ export function readPanos(text, { context } = {}) {
     ];
     const found = order.flatMap(([where, list, book]) => list.flatMap((scope) => {
       const container = at(scope, `${book}/${type}/rules`);
-      onlyKnown(container, words('entry'), type === 'nat' ? 'nat' : 'policy', `${type} rules`);
       return entries(container);
     }).map((node) => ({ node, where })));
     const used = new Map();
@@ -595,7 +651,17 @@ export function readPanos(text, { context } = {}) {
     return value === 'yes';
   };
   const unknownFields = (node, known, problems) => {
-    for (const each of node.children) if (!known.has(each.name)) problems.push({ why: short(each) });
+    for (const each of node.children) {
+      if (known.has(each.name)) continue;
+      problems.push({ why: short(each) });
+      whole(each);
+    }
+  };
+  /** Whatever in a rule nothing looked at marks the rule. */
+  const unreadRest = (node, harmless, problems) => {
+    skip(node, harmless);
+    unnoticed(node, (each) => problems.push({ why: short(each) }));
+    whole(node);
   };
   // A list element holds members only; anything else in it would otherwise be skipped in silence.
   const memberLists = (node, fields, problems) => {
@@ -649,10 +715,13 @@ export function readPanos(text, { context } = {}) {
   const rules = [];
   const ruleNames = new Set();
   for (const { node, name } of collect('security')) {
-    if (child(node, 'disabled')?.text === 'yes') continue;
+    if (child(node, 'disabled')?.text === 'yes') {
+      whole(node);
+      continue;
+    }
     const problems = [];
     const { line } = node;
-    for (const each of node.children) if (!RULE_FIELDS.has(each.name) && !NARROWING.includes(each.name)) problems.push({ why: short(each) });
+    unknownFields(node, new Set([...RULE_FIELDS, ...NARROWING]), problems);
     for (const field of ['from', 'to', 'source', 'destination', 'application', 'service', 'action']) if (!child(node, field)) problems.push({ why: `${field} is missing` });
     flag(node, 'disabled', problems);
     memberLists(node, ['from', 'to', 'source', 'destination', 'application', 'service', ...NARROWING], problems);
@@ -748,6 +817,7 @@ export function readPanos(text, { context } = {}) {
     place(node, 'security', 'policy', type === 'intrazone'
       ? (fromZones.includes('any') ? zonesUsed : fromZones).map((zone) => [reach([zone]), reach([zone])])
       : [[reach(fromZones), reach(toZones)]]);
+    unreadRest(node, RULE_HARMLESS, problems);
     const unread = unreadList(node, `rule ${name}`, problems);
     // A rule that could not be read may match anything, so it must not be narrowed by its zones.
     if (unread.length) pairs = [[name, 'any', 'any']];
@@ -756,16 +826,18 @@ export function readPanos(text, { context } = {}) {
 
   // ---- default rules: a local override wins over a pushed one
   const defaultAction = (ruleName, fallback) => {
-    for (const scope of [vsys, pushedVsys, pushed, pushedShared, shared]) {
-      for (const book of ['rulebase', 'post-rulebase']) {
-        const node = entries(at(scope, `${book}/default-security-rules/rules`)).find((each) => each.entry === ruleName);
-        const value = child(node, 'action')?.text;
-        if (value === undefined) continue;
-        if (value !== 'allow' && !DROPS.has(value)) lost('policy', node, 'default-rule', `${ruleName} action ${value}`);
-        return value === 'allow' ? 'permit' : 'drop';
-      }
+    const overrides = [vsys, pushedVsys, pushed, pushedShared, shared].flatMap((scope) => ['rulebase', 'post-rulebase']
+      .flatMap((book) => entries(at(scope, `${book}/default-security-rules/rules`))))
+      .filter((each) => each.entry === ruleName);
+    let action = null;
+    for (const node of overrides) {
+      skip(node, RULE_HARMLESS);
+      const value = child(node, 'action')?.text;
+      if (value === undefined || action !== null) continue;
+      if (value !== 'allow' && !DROPS.has(value)) lost('policy', node, 'default-rule', `${ruleName} action ${value}`);
+      action = value === 'allow' ? 'permit' : 'drop';
     }
-    return fallback;
+    return action ?? fallback;
   };
   const intrazone = defaultAction('intrazone-default', 'permit');
   const otherwise = [];
@@ -786,7 +858,10 @@ export function readPanos(text, { context } = {}) {
 
   const natNames = new Set();
   for (const { node, name: wanted } of collect('nat')) {
-    if (child(node, 'disabled')?.text === 'yes') continue;
+    if (child(node, 'disabled')?.text === 'yes') {
+      whole(node);
+      continue;
+    }
     const problems = [];
     const { line } = node;
     const name = claim(natNames, wanted);
@@ -819,7 +894,7 @@ export function readPanos(text, { context } = {}) {
     const destination = child(node, 'destination-translation');
     if (destination) {
       unknownFields(destination, words('translated-address translated-port dns-rewrite'), problems);
-      if (child(destination, 'dns-rewrite')) firewall.notCompared.push({ what: `DNS rewrite on NAT rule ${name}`, lines: [line] });
+      if (whole(child(destination, 'dns-rewrite'))) firewall.notCompared.push({ what: `DNS rewrite on NAT rule ${name}`, lines: [line] });
       const target = child(destination, 'translated-address');
       const to = target ? oneRange(resolved([target.text], line, problems)) : null;
       const originals = match.destination.ranges;
@@ -850,11 +925,11 @@ export function readPanos(text, { context } = {}) {
     let reverse = null;
     const source = child(node, 'source-translation');
     if (source) {
-      const [kind] = source.children;
+      const [kind] = kids(source);
       if (source.children.length !== 1) problems.push({ why: 'source-translation' });
       else if (kind.name === 'dynamic-ip-and-port' || kind.name === 'dynamic-ip') {
         unknownFields(kind, words('translated-address interface-address fallback'), problems);
-        if (child(kind, 'fallback')) firewall.notCompared.push({ what: `NAT pool fallback on rule ${name}`, lines: [line] });
+        if (whole(child(kind, 'fallback'))) firewall.notCompared.push({ what: `NAT pool fallback on rule ${name}`, lines: [line] });
         const byInterface = child(kind, 'interface-address');
         const listed = child(kind, 'translated-address');
         if (byInterface && !listed && kind.name === 'dynamic-ip-and-port') {
@@ -891,6 +966,7 @@ export function readPanos(text, { context } = {}) {
       } else problems.push({ why: `source translation ${kind.name}` });
     }
 
+    unreadRest(node, NAT_HARMLESS, problems);
     const unread = unreadList(node, `nat ${name}`, problems);
     const lines = [node.line, node.end];
     const add = (ruleName, ruleIn, ruleMatch, ruleMap, rulePorts, ruleTo) => {
@@ -924,18 +1000,21 @@ export function readPanos(text, { context } = {}) {
   const steering = [];
   for (const scope of [vsys, pushedVsys, pushed, shared, pushedShared].filter(Boolean)) {
     for (const book of RULEBASES) {
-      for (const each of child(scope, book)?.children ?? []) {
+      for (const each of kids(child(scope, book))) {
         const active = entries(child(each, 'rules')).filter((entry) => child(entry, 'disabled')?.text !== 'yes');
         const read = ['security', 'nat', 'default-security-rules'].includes(each.name);
-        if (each.name !== 'security' && each.name !== 'nat') onlyKnown(child(each, 'rules'), words('entry'), 'policy', `${each.name} rules`);
         // A local (not pre or post) rulebase outside a vsys has no known place in the order, so it is not read.
         const unplaced = book === 'rulebase' && scope !== vsys && scope !== pushedVsys && (each.name === 'security' || each.name === 'nat');
-        if (unplaced) onlyKnown(child(each, 'rules'), words('entry'), 'policy', `shared ${each.name} rules`);
         for (const entry of active) if (child(entry, 'schedule')) usedSchedules.add(child(entry, 'schedule').text);
+        // Disabled rules, and unplaced ones without an active one, have no effect.
+        if (read) for (const entry of entries(child(each, 'rules'))) if (child(entry, 'disabled')?.text === 'yes') whole(entry);
         if (unplaced && active.length) lost('policy', each, book, `shared ${each.name} rules`);
-        else if (read) onlyKnown(each, words('rules'), 'policy', each.name);
-        else if (!each.children.length || (!active.length && child(each, 'rules'))) continue;
+        else if (read) child(each, 'rules');
+        else if ((!each.children.length && OTHER_RULEBASES.has(each.name)) || (!active.length && child(each, 'rules'))) {
+          for (const entry of entries(child(each, 'rules'))) whole(entry);
+        }
         else if (each.name === 'sdwan') {
+          whole(each);
           for (const entry of active) {
             const from = members(child(entry, 'from'));
             const to = members(child(entry, 'to'));
@@ -944,6 +1023,7 @@ export function readPanos(text, { context } = {}) {
             if (!allElsewhere(from, zoneElsewhere)) steering.push(entry);
           }
         } else if (each.name === 'pbf') {
+          whole(each);
           for (const entry of active) {
             const zones = members(at(entry, 'from/zone'));
             const interfaces = members(at(entry, 'from/interface'));
@@ -962,7 +1042,7 @@ export function readPanos(text, { context } = {}) {
             if (!elsewhereOnly) steering.push(entry);
           }
         }
-        else if (each.name === 'dos') firewall.notCompared.push(...active.map((entry) => ({ what: `DoS rule ${entry.entry}`, lines: [entry.line, entry.end] })));
+        else if (whole(each).name === 'dos') firewall.notCompared.push(...active.map((entry) => ({ what: `DoS rule ${entry.entry}`, lines: [entry.line, entry.end] })));
         else if (['qos', 'decryption'].includes(each.name)) firewall.notCompared.push({ what: `${each.name} rules`, lines: [each.line] });
         else lost('policy', each, book, `${each.name} rules`);
       }
@@ -1006,6 +1086,22 @@ export function readPanos(text, { context } = {}) {
     });
   }
   for (const [name, lines] of awayLines) firewall.notCompared.push({ what: `${name}, compare it on its own`, lines });
+
+  // ---- whatever nothing above looked at
+  const scopeOf = (path) => {
+    if (path.includes('/virtual-router')) return 'routes';
+    if (path.includes('/interface') || path.includes('/zone')) return 'links';
+    return path.includes('/nat') ? 'nat' : 'policy';
+  };
+  const sweep = (node, path) => {
+    for (const each of node.children) {
+      if (each.whole || each.name === 'description' || each.name === 'comment') continue;
+      const where = `${path}/${each.name}`;
+      if (each.seen) sweep(each, where);
+      else lost(scopeOf(where), each, path);
+    }
+  };
+  sweep(config, 'config');
 
   // ---- Panorama
   const server = (node) => node && (node.name.startsWith('panorama-server') || node.children.some(server));
