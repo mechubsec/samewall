@@ -67,7 +67,7 @@ function differenceEntry(difference, index) {
       ['sources', list(difference.sources)],
       ['destinations', list(difference.destinations)],
       ['services', list(difference.services)],
-      ...(difference.when?.length ? [['when', difference.when.join(' or ')]] : []),
+      ...(difference.when?.length ? [['when', difference.when.join(' and ')]] : []),
       ['example', examplePacket(difference.example)],
       ['old', decided(left)],
       ['new', decided(right)],
@@ -79,7 +79,11 @@ function differenceEntry(difference, index) {
 /** What the text and Markdown forms both show, in reading order. */
 function outline(report) {
   const sides = { left: 'old', right: 'new' };
-  const side = ({ name, vendor, rules }) => `${name || '(no name)'} (${vendor}, ${rules.length} rules)`;
+  const side = ({ name, vendor, rules }) => {
+    const not = rules.filter((rule) => rule.compared === false).length;
+    const count = rules.length - not;
+    return `${name || '(no name)'} (${vendor}, ${count} rule${count === 1 ? '' : 's'}${not ? `, ${not} more not compared` : ''})`;
+  };
   const link = ({ left, right, how }) => {
     if (how === 'gone') return ['gone', `${left ?? right}, marked gone in the map`];
     if (!how) return ['not mapped', `${left ?? right}`];

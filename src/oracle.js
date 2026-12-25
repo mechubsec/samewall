@@ -19,7 +19,8 @@
 //     steersTraffic: unknown for every destination. forcesOut beats both.
 //  e. Every unknown lookup has a reason key, `${why} over ${base}`.
 //     why: every cause that applies, joined by ' ', in this order: `steering ${steersTraffic.key}` if it steers
-//     (with an empty key `steering ${side}!`); 'learned' if rule d applies to learnsRoutes; 'tie'.
+//     (with an empty key `steering ${side}!`); 'learned' if rule d applies to learnsRoutes; 'tie',
+//     with the firewall's tieKey (JSON text, spaces escaped) behind it when there is one.
 //     base: the same lookup with steering and learning off: 'drop' (a drop route or no route);
 //     `${row id} ${nextHop ?? '-'}` for one link, with nextHop as in rule c; or for a tie the distinct
 //     `${row id} ${nextHop ?? '-'}` and 'drop' of the tied routes, one per route, sorted as strings, joined by ','.
@@ -156,8 +157,8 @@ export function outcomeOf(firewall, side, linkIds, packet) {
     const why = [];
     if (steersTraffic.yes) why.push(`steering ${steersTraffic.key || `${side}!`}`);
     if (learned) why.push('learned');
-    if (tie) why.push('tie');
-    if (learned) base = learnedBase(firewall, base, best[0] ?? null);
+    if (tie) why.push(firewall.tieKey ? `tie ${JSON.stringify(firewall.tieKey).split(' ').join('\\u0020')}` : 'tie');
+    if (learned) base = learnedBase(firewall, base, best[0] ? { ...best[0], family } : null);
     if (why.length) return { reason: `${why.join(' ')} over ${base}` };
     return { out, nextHop: out === 'drop' || hops === '-' ? null : hops };
   };
