@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -104,9 +104,10 @@ const map = args.find((arg) => arg.startsWith('--map='));
 const text = readFileSync(newFile, 'utf8');
 if (text.startsWith('crash')) throw new Error('boom');
 if (text.startsWith('silent')) process.exit(0);
+if (text.startsWith('long')) { console.error('samewall: ' + 'y'.repeat(9000)); process.exit(3); }
 const code = { same: 0, different: 1, unsure: 2 }[text.split(/\\s/)[0]] ?? 3;
 if (code === 3) console.error('samewall: cannot read this');
-else console.log('REPORT old=' + readFileSync(oldFile, 'utf8').trim() + ' new=' + text.trim() + (map ? ' map=' + readFileSync(map.slice(6), 'utf8').trim() : ''));
+else console.log('## samewall: X\\n\\n\\x60\\x60 100% sure::not \\x60 here \\x60\\x60\\nREPORT old=' + readFileSync(oldFile, 'utf8').trim() + ' new=' + text.trim() + (map ? ' map=' + readFileSync(map.slice(6), 'utf8').trim() : ''));
 process.exitCode = code;
 `;
 
@@ -121,8 +122,11 @@ case "$*" in *--paginate*) [ -z "\${GH_EXISTING:-}" ] || echo "$GH_EXISTING" ;; 
 const PATH_IN_REPO = '-n my configs/fire wall.conf';
 let repos = 0;
 
-/** Commit `base` then `head` as the config, and run the action script over them. null: no file. */
-function runAction(base, head, env = {}, { symlinkHead = false, shallow = false } = {}) {
+/**
+ * Commit `base` then `head` as the config, and run the action script over them. null: no file.
+ * headLink: the head file, or its folder, is a symlink.
+ */
+function runAction(base, head, env = {}, { headLink, shallow = false, baseMap = 'mapped-base', headMap = 'mapped-head' } = {}) {
   const dir = join(root, `case${repos++}`);
   const repo = join(dir, 'repo');
   for (const each of ['repo/-n my configs', 'action/bin', 'tools']) mkdirSync(join(dir, each), { recursive: true });
@@ -132,18 +136,25 @@ function runAction(base, head, env = {}, { symlinkHead = false, shallow = false 
   chmodSync(join(dir, 'tools/gh'), 0o755);
   const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' }).trim();
   git(repo, 'init', '-q');
-  const commit = (text, link) => {
+  const commit = (text, map, link) => {
+    const folder = join(repo, '-n my configs');
+    rmSync(folder, { recursive: true, force: true });
+    mkdirSync(folder);
     const file = join(repo, PATH_IN_REPO);
-    rmSync(file, { force: true });
-    if (link) symlinkSync(text, file);
+    if (link === 'file') symlinkSync(text, file);
     else if (text !== null) writeFileSync(file, `${text}\n`);
-    writeFileSync(join(repo, 'map file'), 'mapped\n');
+    if (link === 'folder') {
+      renameSync(folder, join(repo, 'real'));
+      symlinkSync('real', folder);
+    }
+    rmSync(join(repo, 'map file'), { force: true });
+    if (map !== null) writeFileSync(join(repo, 'map file'), `${map}\n`);
     git(repo, 'add', '-A');
     git(repo, 'commit', '-q', '--allow-empty', '-m', 'c');
     return git(repo, 'rev-parse', 'HEAD');
   };
-  const baseSha = commit(base);
-  const headSha = commit(head, symlinkHead);
+  const baseSha = commit(base, baseMap);
+  const headSha = commit(head, headMap, headLink);
   let cwd = repo;
   if (shallow) {
     cwd = join(dir, 'clone');
@@ -172,13 +183,13 @@ function runAction(base, head, env = {}, { symlinkHead = false, shallow = false 
       ...env,
     },
   });
-  return { status: result.status, output: result.stdout + result.stderr, summary: readFileSync(join(dir, 'summary'), 'utf8'), gh: readFileSync(join(dir, 'gh.log'), 'utf8') };
+  return { headSha, status: result.status, output: result.stdout + result.stderr, summary: readFileSync(join(dir, 'summary'), 'utf8'), gh: readFileSync(join(dir, 'gh.log'), 'utf8') };
 }
 
 test('action: compares base with head, paths with spaces and a leading dash', () => {
-  const result = runAction('before', 'same after', { INPUT_MAP: 'map file' });
+  const result = runAction('before', 'same after');
   assert.equal(result.status, 0, result.output);
-  assert.match(result.summary, /REPORT old=before new=same after map=mapped/);
+  assert.match(result.summary, /REPORT old=before new=same after$/m);
   assert.equal(result.gh, '');
 });
 
@@ -205,21 +216,64 @@ test('action: an error always fails, even with fail-on never', () => {
   assert.equal(runAction('x', 'same', { INPUT_FAIL_ON: 'sometimes' }).status, 1);
   assert.equal(runAction('x', 'same', { BASE_SHA: '' }).status, 1);
   assert.equal(runAction('x', 'same', { BASE_SHA: '0'.repeat(40) }).status, 1);
-  assert.equal(runAction('x', 'same', { INPUT_MAP: 'no map' }).status, 1);
 });
 
-test('action: a file missing at the base or the head passes with a note', () => {
-  for (const [base, head] of [[null, 'different'], ['x', null]]) {
-    const result = runAction(base, head);
-    assert.equal(result.status, 0, result.output);
-    assert.match(result.summary, /Nothing to compare/);
+test('action: only a file that is new in the pull request passes without a comparison', () => {
+  const result = runAction(null, 'different');
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.summary, /new in this pull request/);
+  assert.match(result.output, /::warning::/);
+});
+
+test('action: a head without a regular file at the path fails and says why', () => {
+  for (const [base, head, options, why] of [
+    ['x', null, {}, /not in the head commit: deleted or renamed/],
+    [null, null, {}, /in neither commit/],
+    ['x', '/etc/hostname', { headLink: 'file' }, /head commit the path is a symlink/],
+    [null, '/etc/hostname', { headLink: 'file' }, /head commit the path is a symlink/],
+    ['x', 'same', { headLink: 'folder' }, /head commit the path is inside a symlinked folder/],
+  ]) {
+    const result = runAction(base, head, { INPUT_FAIL_ON: 'never' }, options);
+    assert.equal(result.status, 1, `${why}\n${result.output}`);
+    assert.match(result.summary, why);
+    assert.equal(result.summary.match(/^ {4}\S.*$/gm).length, 1);
   }
 });
 
-test('action: a symlink in the pull request is not followed', () => {
-  const result = runAction('x', '/etc/hostname', {}, { symlinkHead: true });
-  assert.equal(result.status, 1);
-  assert.match(result.summary, /not a regular file/);
+test('action: the link map comes from the base commit', () => {
+  const result = runAction('x', 'same', { INPUT_MAP: 'map file' });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.summary, /map=mapped-base/);
+  assert.doesNotMatch(result.summary, /mapped-head|next pull request/);
+  assert.match(runAction('x', 'same', { INPUT_MAP: 'map file' }, { headMap: null }).summary, /map=mapped-base/);
+});
+
+test('action: a map added by the pull request is not used yet', () => {
+  const result = runAction('x', 'same', { INPUT_MAP: 'map file' }, { baseMap: null });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.summary, /counts from the next pull request on/);
+  assert.doesNotMatch(result.summary, /map=/);
+  assert.equal(runAction('x', 'same', { INPUT_MAP: 'no map' }).status, 1);
+});
+
+test("action: a can't tell that passes is annotated and said in the summary", () => {
+  for (const failOn of ['different', 'never']) {
+    const result = runAction('x', 'unsure', { INPUT_FAIL_ON: failOn });
+    assert.equal(result.status, 0, result.output);
+    assert.match(result.output, /^::warning::samewall can't tell: 100%25 sure::not ` here$/m);
+    assert.match(result.summary, /could not prove the configs equal/);
+  }
+  for (const [head, failOn] of [['same', 'different'], ['unsure', 'cannot-tell']]) {
+    const result = runAction('x', head, { INPUT_FAIL_ON: failOn });
+    assert.doesNotMatch(result.output + result.summary, /can't tell:|could not prove/);
+  }
+});
+
+test('action: the comment names the commit, and a long error is cut', () => {
+  const result = runAction('x', 'same', { INPUT_COMMENT: 'true' });
+  assert.ok(result.gh.includes(`At commit ${result.headSha.slice(0, 12)}.`), result.gh);
+  const long = runAction('x', 'long');
+  assert.ok(long.summary.length < 2500);
 });
 
 test('action: the comment is created, then updated', () => {

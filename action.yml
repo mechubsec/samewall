@@ -2,10 +2,10 @@ name: samewall
 description: Do the old and new firewall config treat every packet the same?
 inputs:
   path:
-    description: Config file, relative to the repository root. Compared at the base and at the head of the pull request.
+    description: Config file, relative to the repository root. Compared at the base and at the head of the pull request. Only a file new in the pull request passes uncompared.
     required: true
   map:
-    description: Link map file, relative to the repository root, read at the head of the pull request.
+    description: Link map file, relative to the repository root, read at the base of the pull request, so a change counts from the next one on.
     default: ''
   comment:
     description: "'true' keeps one comment on the pull request up to date. Needs pull-requests: write."
@@ -37,7 +37,7 @@ runs:
         # Comment failures, such as a read-only token on a fork, never change the result.
         post_comment() {
           local found
-          { printf '%s\n' "$marker"; cat "$body"; } > "$work/comment.md" &&
+          { printf '%s\nAt commit %s.\n\n' "$marker" "${HEAD_SHA:0:12}"; cat "$body"; } > "$work/comment.md" &&
           found=$(MARKER="$marker" gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
             --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith(env.MARKER))) | .id') &&
           if [ -n "$found" ]; then
@@ -59,7 +59,7 @@ runs:
         # The reason is shown as an indented code block: it may quote the config.
         fail() {
           printf '## samewall could not compare `%s`\n\n' "$shown" > "$body"
-          printf '    %s\n' "$1" >> "$body"
+          printf '    %s\n' "${1:0:2000}" >> "$body"
           echo '::error::samewall could not compare the configs; see the job summary.'
           finish 1
         }
@@ -78,33 +78,71 @@ runs:
         done
 
         # Read from git, never from the checkout: a symlink in a pull request could point anywhere.
-        # Returns 1 when the commit has no such path.
-        take() {
-          local entry
-          entry=$(git --literal-pathspecs ls-tree --full-tree "$1" -- "$2") || fail 'git could not list the commit.'
-          [ -n "$entry" ] || return 1
+        entry_of() {
+          git --literal-pathspecs ls-tree --full-tree "$1" -- "$2"
+        }
+
+        # Prints why commit $1 has no regular file at $2, or nothing when it has one.
+        problem() {
+          local entry parent='' rest=$2
+          entry=$(entry_of "$1" "$2") || return
           case "$entry" in
-            *$'\n'*) fail 'The path names more than one file.' ;;
+            *$'\n'*) echo 'names more than one file' ;;
             100*) ;;
-            *) fail 'The path is not a regular file.' ;;
+            120000*) echo 'is a symlink' ;;
+            ?*) echo 'is not a regular file' ;;
+            *)
+              while [[ $rest == */* ]]; do
+                parent+=${rest%%/*}
+                rest=${rest#*/}
+                entry=$(entry_of "$1" "$parent") || return
+                case "$entry" in 120000*) echo 'is inside a symlinked folder'; return ;; esac
+                parent+=/
+              done
+              echo 'is missing' ;;
           esac
+        }
+
+        take() {
           git cat-file blob "$1:$2" > "$3" || fail 'git could not read the file.'
         }
 
         path=${INPUT_PATH#./}
-        for side in base head; do
-          sha=$BASE_SHA
-          [ "$side" = base ] || sha=$HEAD_SHA
-          if ! take "$sha" "$path" "$work/$side"; then
-            printf '## samewall\n\nNothing to compare: `%s` is not in the %s commit.\n' "$shown" "$side" > "$body"
-            echo "::warning::samewall had nothing to compare: the file is not in the $side commit."
-            finish 0
-          fi
-        done
+        base_problem=$(problem "$BASE_SHA" "$path") || fail 'git could not list the base commit.'
+        head_problem=$(problem "$HEAD_SHA" "$path") || fail 'git could not list the head commit.'
+        case "$head_problem" in
+          '') ;;
+          'is missing')
+            [ "$base_problem" != 'is missing' ] || fail 'The file is in neither commit. Check the path input.'
+            fail 'The file is not in the head commit: deleted or renamed.' ;;
+          *) fail "In the head commit the path $head_problem." ;;
+        esac
+        # Only a file that is new in this pull request passes without a comparison.
+        if [ "$base_problem" = 'is missing' ]; then
+          printf '## samewall\n\nNothing to compare: `%s` is new in this pull request.\n' "$shown" > "$body"
+          echo '::warning::samewall compared nothing: the file is new in this pull request.'
+          finish 0
+        fi
+        [ -z "$base_problem" ] || fail "In the base commit the path $base_problem."
+        take "$BASE_SHA" "$path" "$work/base"
+        take "$HEAD_SHA" "$path" "$work/head"
+
+        # The map comes from the base, so a pull request cannot choose how it is judged.
         options=(--format=markdown)
+        map_note=''
         if [ -n "$INPUT_MAP" ]; then
-          take "$HEAD_SHA" "${INPUT_MAP#./}" "$work/map" || fail 'The map file is not in the head commit.'
-          options+=("--map=$work/map")
+          map=${INPUT_MAP#./}
+          map_problem=$(problem "$BASE_SHA" "$map") || fail 'git could not list the base commit.'
+          case "$map_problem" in
+            '')
+              take "$BASE_SHA" "$map" "$work/map"
+              options+=("--map=$work/map") ;;
+            'is missing')
+              map_problem=$(problem "$HEAD_SHA" "$map") || fail 'git could not list the head commit.'
+              [ "$map_problem" != 'is missing' ] || fail 'The map file is in neither commit. Check the map input.'
+              map_note='Compared without a link map: the base commit has none. The new map counts from the next pull request on.' ;;
+            *) fail "In the base commit the map path $map_problem." ;;
+          esac
         fi
 
         code=0
@@ -113,10 +151,23 @@ runs:
         if [ "$code" -gt 2 ] || [ ! -s "$work/report.md" ]; then
           fail "$(grep -m1 '^samewall: ' "$work/stderr" || echo "samewall stopped with exit code $code and no report.")"
         fi
-        { printf 'File: `%s`\n\n' "$shown"; cat "$work/report.md"; } > "$body"
-
         status=0
         case "$INPUT_FAIL_ON:$code" in
           different:1 | cannot-tell:1 | cannot-tell:2) status=1 ;;
         esac
+        unproven=''
+        if [ "$code:$status" = 2:0 ]; then
+          unproven="**This check could not prove the configs equal.** It passes only because fail-on is \`$INPUT_FAIL_ON\`."
+          # The third line of the Markdown report is the headline, as a code span.
+          headline=$(sed -n '3s/^`* \(.*\) `*$/\1/p' "$work/report.md")
+          headline=${headline:0:1000}
+          echo "::warning::samewall can't tell: ${headline//'%'/%25}"
+        fi
+        {
+          printf 'File: `%s`\n\n' "$shown"
+          for note in "$map_note" "$unproven"; do
+            [ -z "$note" ] || printf '%s\n\n' "$note"
+          done
+          cat "$work/report.md"
+        } > "$body"
         finish "$status"

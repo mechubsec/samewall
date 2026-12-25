@@ -1,8 +1,8 @@
 // One report object, three forms. Every string in it may come from a config or a pull request and is hostile.
 
 const VERDICTS = { same: ['SAME', 32], different: ['DIFFERENT', 31], 'cannot-tell': ["CAN'T TELL", 33] };
-const PORT_NAMES = new Set(['tcp', 'udp', 'sctp', 6, 17, 132]);
-const ICMP_NAMES = new Set(['icmp', 'icmpv6', 1, 58]);
+const PORT_NAMES = new Set(['tcp', 'udp', 'sctp']);
+const ICMP_NAMES = new Set(['icmp', 'icmp6']);
 const WIDTH = 80;
 // A GitHub comment holds 65,536 characters.
 const MARKDOWN_LIMIT = 60_000;
@@ -51,6 +51,10 @@ function differenceEntry(difference, index) {
   const { kind, cause, ipVersion, exact, truncated, count, unlikelySource, left, right } = difference;
   const list = (values) => `${exact ? '' : 'within '}${values.join(', ')}${truncated ? ', and more' : ''}`;
   const notes = [count > 1 ? `${count} cases` : '', unlikelySource ? 'unlikely source' : ''].filter(Boolean);
+  const decided = ({ result, lines, ruleIndexes }) => {
+    const rules = count > 1 && ruleIndexes?.length > 1 ? `${ruleIndexes.length} rules, for example: ` : '';
+    return `${rules}${result}${lineList(lines)}`;
+  };
   return {
     title: `${index + 1}. ${clean(kind).toUpperCase()}: ${clean(cause)}, IPv${Number(ipVersion)}${notes.length ? ` (${notes.join(', ')})` : ''}`,
     sentence: difference.text,
@@ -61,8 +65,8 @@ function differenceEntry(difference, index) {
       ['destinations', list(difference.destinations)],
       ['services', list(difference.services)],
       ['example', examplePacket(difference.example)],
-      ['old', `${left.result}${lineList(left.lines)}`],
-      ['new', `${right.result}${lineList(right.lines)}`],
+      ['old', decided(left)],
+      ['new', decided(right)],
       ...(difference.why ?? []).map((why) => ['depends on', why]),
     ],
   };
@@ -140,7 +144,8 @@ export function toText(report, { color = false } = {}) {
       lines.push('', ...wrap(entry.title, ''), ...wrap(clean(entry.sentence), '   '), ...entry.rows.flatMap((each) => row(each, '   ')));
     }
   }
-  return `${lines.join('\n')}\n`;
+  // A CI runner reads "::name::" at the start of a line, and "##[" anywhere, as a command.
+  return `${lines.join('\n')}\n`.replace(/^( *)::(?=.*::)/gm, '$1\\x3a:').replaceAll('##[', '#\\x23[');
 }
 
 /**

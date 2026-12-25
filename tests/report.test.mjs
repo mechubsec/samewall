@@ -57,9 +57,45 @@ test('text: color only when asked for', () => {
 });
 
 test('text: ICMP shows type and code, ports without ports are left out', () => {
+  for (const [protocol, destinationPort, shown] of [
+    ['icmp', 2048, 'icmp 10.1.10.7 -> 198.51.100.53 type 8 code 0,'],
+    ['icmp6', 32768, 'icmp6 10.1.10.7 -> 198.51.100.53 type 128 code 0,'],
+    ['47', 0, '47 10.1.10.7 -> 198.51.100.53,'],
+  ]) {
+    const report = fixture();
+    Object.assign(report.differences[0].example, { protocol, sourcePort: 0, destinationPort });
+    assert.ok(toText(report).replace(/\s+/g, ' ').includes(shown), shown);
+  }
+});
+
+test('a difference that touches several rules says how many', () => {
   const report = fixture();
-  Object.assign(report.differences[0].example, { protocol: 'icmp', sourcePort: 0, destinationPort: 2048 });
-  assert.ok(toText(report).includes('icmp 10.1.10.7 -> 198.51.100.53 type 8 code 0'));
+  Object.assign(report.differences[0], { count: 4 });
+  report.differences[0].left.ruleIndexes = [0, 1, 3];
+  report.differences[0].right.ruleIndexes = [];
+  for (const output of [toText(report), toMarkdown(report)]) {
+    assert.match(output, /old: (` )?3 rules, for example: allowed by 2 users-dns \(lines 70-78\)/);
+    assert.match(output, /new: (` )?dropped, no rule matches/);
+  }
+});
+
+test('text: no line can be read as a GitHub workflow command', () => {
+  const report = fixture();
+  report.headline = '::stop-commands::t';
+  report.notUnderstood = [
+    { side: 'left', line: 1, text: `${'x'.repeat(62)} ::stop-commands::t` },
+    { side: 'left', line: 2, text: `${'x'.repeat(57)}::error::${'y'.repeat(90)}` },
+    { side: 'left', line: 3, text: 'say ##[error]boom' },
+  ];
+  report.assumptions = [`${'x'.repeat(75)} ::add-mask::t`];
+  for (const line of toText(report).split('\n')) {
+    assert.doesNotMatch(line, /^\s*::[^:]*::/, line);
+    assert.ok(!line.includes('##['), line);
+  }
+});
+
+test('markdown: the headline is the third line, which the action reads', () => {
+  assert.equal(toMarkdown(fixture()).split('\n')[2], `\` ${fixture().headline} \``);
 });
 
 test('text: hostile names are inert and stay within 80 columns', () => {
