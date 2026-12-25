@@ -1,9 +1,14 @@
 # Juniper SRX: limits
 
-What the reader does not judge, or judges on weaker evidence. None of it has been checked on a device.
+Checked on a vSRX running Junos 23.4R2-S5.5: 309 policy queries, all agree. Forwarding was not checked there.
+
+What the reader does not judge, or judges on weaker evidence. Unless said above, none of it has been checked on a device.
 
 ## Read as "can't tell"
 
+- A forwarding table export policy that does anything but `accept` and `load-balance`, or that is not defined: it may keep routes
+  out of forwarding.
+- A VLAN without a routed interface that joins two or more ports: what is switched between them is not compared.
 - An application that is not in the reader's table, such as `junos-snmp` (Junos has none), `junos-persistent-nat` (ports on
   protocol 255) and `junos-gprs-sctp` (port 0). A custom application matched by RPC program or UUID. The rule is unread.
 - Predefined applications matched by RPC program or UUID are a yes/no condition.
@@ -27,8 +32,22 @@ What the reader does not judge, or judges on weaker evidence. None of it has bee
 One instance is compared at a time. A policy, NAT rule set or route-sharing statement that joins it to another is listed as not
 understood, and counts only when it differs between the two configs. Policies wholly in other instances are listed as not compared.
 
+## Not compared
+
+- Interface MTU.
+- `security flow` settings, apart from `aging`, `tcp-initial-timeout` and `time-wait-state`: some decide whether a packet passes,
+  such as `allow-dns-reply` and `tcp-session no-syn-check`. They are listed, and `drop-matching-*` is not understood.
+- `security alg` settings.
+
 ## Assumptions
 
+- The port and VLAN a link hangs on are compared (for an `irb`, its VLAN, that VLAN's ports and their layer 2
+  filters; for `st0`, its VPN and IKE gateway; for `reth`, the chassis cluster). Descriptions, speed, duplex, traps and MTU are
+  left out, and a VLAN goes by its ID. A difference is an assumption that both are the same network.
+- An `irb` that no VLAN names, or whose VLAN has no port that is configured and not disabled, is down. Whether a port has a
+  signal is not in a config. Anything else that has to do with switching and is not known to this reader, such as 802.1X, a voice
+  VLAN, VXLAN, a bridge domain or an unexpanded group, leaves it up.
+- Ports of one VLAN switch to each other without policy. With a routed interface this shows only in that link's assumption.
 - The order of policies with `dynamic-application` is not settled. Juniper's CLI reference says a policy without one, or with
   `none`, ends the lookup wherever it stands; other material says policies are tried as written. It is also not said where
   `any` stands, or whether a zone pair's policy for applications comes before a global policy without one. Where an order
