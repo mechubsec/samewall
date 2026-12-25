@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { readPanos } from '../../src/readers/panos.js';
 import { ANY4, ANY6, ReaderError, checkModel } from '../../src/model.js';
-import { formatRange, formatIp, rangeOf } from '../../src/ip.js';
+import { formatRange, formatIp, parseIp, rangeOf } from '../../src/ip.js';
+import { outcomeOf } from '../../src/oracle.js';
 
 const office = readFileSync(new URL('../samples/office.panos.xml', import.meta.url), 'utf8');
 const read = (text, options) => checkModel(readPanos(text, options));
@@ -221,8 +222,12 @@ test('applications and application-default', () => {
   const plain = first({ application: m('apps') }, '', { objects }).match;
   assert.deepEqual(plain.conditions.map((list) => list.map((each) => [each.key.split(':<')[0], each.shared])), [[['panos:app:ssl', true], ['panos:custom-app', true]]]);
   const byDefault = first({ application: m('ssl'), service: m('application-default') }).match;
-  assert.deepEqual(byDefault.conditions.map((list) => list.map((each) => [each.key, each.shared])), [[['panos:app:ssl', true]], [['panos:application-default:ssl', false]]]);
-  assert.equal(first({ service: m('application-default') }).match.conditions[0][0].shared, false);
+  assert.deepEqual(byDefault.conditions.map((list) => list.map((each) => [each.key, each.shared])), [[['panos:app:ssl', true]], [['panos:application-default:panos:app:ssl', true]]]);
+  assert.equal(first({ service: m('application-default') }).match.conditions[0][0].shared, true);
+  const custom = (port) => first({ application: m('mine'), service: m('application-default') }, '', { objects: `<application><entry name="mine"><default><port>${m(port)}</port></default></entry></application>` }).match.conditions[1][0].key;
+  assert.notEqual(custom('tcp/1'), custom('tcp/2'));
+  const anyApp = (port) => first({ service: m('application-default') }, '', { objects: `<application><entry name="mine"><default><port>${m(port)}</port></default></entry></application>` }).match.conditions[0][0].key;
+  assert.notEqual(anyApp('tcp/1'), anyApp('tcp/2'));
   const ping = first({ application: m('ping'), service: m('any') }).match;
   assert.deepEqual(ping.services.terms, [{ protocol: 1, sourcePorts: null, destinationPorts: null, icmp: { type: 8, code: null } }]);
   assert.deepEqual(ping.conditions, []);
@@ -231,9 +236,14 @@ test('applications and application-default', () => {
 
 test('user, category, HIP and schedule only narrow', () => {
   const objects = '<schedule><entry name="work"><schedule-type><recurring><weekly><monday><member>09:00-17:00</member></monday></weekly></recurring></schedule-type></entry></schedule>';
-  const each = first({}, `<source-user>${m('corp\\staff')}</source-user><category>${m('gambling')}</category><source-hip>${m('patched')}</source-hip><schedule>work</schedule>`, { objects });
+  const hip = '<profiles><hip-profiles><entry name="patched"><match>"o"</match></entry></hip-profiles></profiles>';
+  const each = first({}, `<source-user>${m('corp\\staff')}</source-user><category>${m('gambling')}</category><source-hip>${m('patched')}</source-hip><schedule>work</schedule>`, { objects: objects + hip });
   assert.deepEqual(each.unread, []);
-  assert.deepEqual(each.match.conditions.map((list) => list[0].key), ['panos:user:corp\\staff', 'panos:url-category:gambling', 'panos:source-hip:patched', 'schedule:weekly monday=09:00-17:00']);
+  const keys = each.match.conditions.map((list) => list[0].key);
+  assert.equal(keys[0], 'panos:user:corp\\staff');
+  assert.equal(keys[1], 'panos:url-category:gambling');
+  assert.match(keys[2], /^panos:source-hip:patched/);
+  assert.deepEqual([keys[3], each.match.conditions[3][0].assumption], ['schedule:weekly monday=09:00-17:00', true]);
 });
 
 test('Panorama rules: pre, local, post, with unique names', () => {
@@ -324,4 +334,139 @@ test('any covers both families; security profiles are listed as not compared', (
   const firewall = read(config({ rules: rule('r', {}, '<profile-setting><group><member>g</member></group></profile-setting>') }));
   assert.deepEqual(firewall.stages[0].rules[0].match.source.ranges, [ANY4, ANY6]);
   assert.deepEqual(firewall.notCompared.map((each) => each.what), ['security profiles on rule r']);
+});
+
+// ---------------------------------------------------------------- review round 1
+
+const zoned = (settings, extra, more = {}) => read(config({ rules: rule('r', {}, extra), ...more }).replace('<entry name="b"><network>', `<entry name="b">${settings}<network>`)).stages[0].rules[0];
+
+test('C1: zone user and device identification settings are part of user and device conditions', () => {
+  const settings = ['', '<enable-user-identification>yes</enable-user-identification>', '<user-acl><include-list><member>10.0.0.0/24</member></include-list></user-acl>', '<enable-device-identification>yes</enable-device-identification>', '<device-acl><exclude-list><member>10.0.0.1</member></exclude-list></device-acl>'];
+  for (const extra of [`<source-user>${m('bob')}</source-user>`, `<source-device>${m('phone')}</source-device>`]) {
+    const keys = settings.map((each) => zoned(each, extra).match.conditions[0][0].key);
+    assert.equal(new Set(keys).size, settings.length);
+  }
+});
+
+test('C3: an unread key holds the HIP objects behind a profile', () => {
+  const key = (os) => first({}, `<frob/><source-hip>${m('h')}</source-hip>`, { objects: `<profiles><hip-profiles><entry name="h"><match>"obj"</match></entry></hip-profiles><hip-objects><entry name="obj"><os>${os}</os></entry></hip-objects></profiles>` }).unread[0].key;
+  assert.notEqual(key('linux'), key('windows'));
+  assert.equal(first({}, `<source-hip>${m('gone')}</source-hip>`).unread[0].shared, false);
+});
+
+test('C4: keys hold the interface addresses, also through an address object', () => {
+  const pat = '<frob/><source-translation><dynamic-ip-and-port><interface-address><interface>ethernet1/1</interface></interface-address></dynamic-ip-and-port></source-translation>';
+  const text = config({ nat: natRule('n', pat), objects: `<address>${object('own', 'ip-netmask', '192.0.2.2/24')}</address>` });
+  const key = (changed) => read(changed).notUnderstood[0].key;
+  assert.notEqual(key(text), key(text.replace('192.0.2.1/24', '192.0.2.5/24')));
+  const named = text.replace('192.0.2.1/24', 'own');
+  assert.notEqual(key(named), key(named.replace('192.0.2.2/24', '192.0.2.5/24')));
+});
+
+test('C2: each DoS rule is listed with its lines', () => {
+  const firewall = read(config({ rulebase: '<dos><rules><entry name="d1"><action><deny/></action></entry><entry name="d2"/></rules></dos>' }));
+  assert.deepEqual(firewall.notCompared.map((each) => [each.what, each.lines.length]), [['DoS rule d1', 2], ['DoS rule d2', 2]]);
+});
+
+test('I1: ECMP matters only when equal-cost routes tie', () => {
+  const route = (name, to, via) => `<entry name="${name}"><destination>${to}</destination><interface>${via}</interface></entry>`;
+  const tie = route('x', '10.9.0.0/16', 'ethernet1/1') + route('y', '10.9.0.0/16', 'ethernet1/2');
+  const found = (routes, ecmp) => read(config({ routes }).replace('<routing-table>', `<ecmp><enable>${ecmp}</enable></ecmp><routing-table>`)).notUnderstood;
+  assert.deepEqual(found(tie, 'yes').map((each) => each.scope), ['routes']);
+  assert.deepEqual(found(tie, 'no'), []);
+  assert.deepEqual(found(route('x', '10.9.0.0/16', 'ethernet1/1'), 'yes'), []);
+});
+
+test('I2: repeated, unnamed and stray entries are never skipped', () => {
+  for (const change of [{ rules: `${rule('r')}<entry><action>deny</action></entry>` }, { rules: `${rule('r')}<entyr/>` }, { rules: rule('r') + rule('r') },
+    { zones: '<bogus/>' }, { zones: '<entry name="a"/>' }, { objects: `<address>${object('k', 'ip-netmask', '10.0.0.1')}${object('k', 'ip-netmask', '10.0.0.2')}</address>` }]) {
+    assert.throws(() => readPanos(config(change)), ReaderError, JSON.stringify(change));
+  }
+  for (const change of [{ rules: '<entyr/>' }, { nat: '<entyr/>' }, { routes: '<entyr/>' }, { rulebase: '<pbf><rules><entyr/></rules></pbf>' }]) {
+    assert.equal(read(config(change)).notUnderstood.length, 1, JSON.stringify(change));
+  }
+});
+
+test('I3: user conditions hold the group definitions', () => {
+  for (const section of ['group-mapping', 'local-user-database']) {
+    const key = (filter) => first({}, `<source-user>${m('staff')}</source-user>`, { vsys: `<${section}><entry name="g"><filter>${filter}</filter></entry></${section}>` }).match.conditions[0][0].key;
+    assert.notEqual(key('a'), key('b'));
+  }
+});
+
+test('I4: a schedule that covers the whole week is no condition', () => {
+  const when = (body) => first({}, '<schedule>s</schedule>', { objects: `<schedule><entry name="s"><schedule-type><recurring>${body}</recurring></schedule-type></entry></schedule>` });
+  const days = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+  for (const body of [`<daily>${m('00:00-23:59')}</daily>`, `<daily>${m('12:00-23:59', '00:00-11:59')}</daily>`, `<weekly>${days.map((day) => `<${day}>${m('00:00-23:59')}</${day}>`).join('')}</weekly>`]) {
+    assert.deepEqual([when(body).match.conditions, when(body).unread], [[], []]);
+  }
+  assert.equal(when(`<daily>${m('00:00-23:58')}</daily>`).match.conditions.length, 1);
+  assert.equal(when(`<weekly>${days.slice(1).map((day) => `<${day}>${m('00:00-23:59')}</${day}>`).join('')}</weekly>`).match.conditions.length, 1);
+});
+
+test('shared keys follow references: feeds, categories, filters, steering', () => {
+  const changes = (build) => assert.notEqual(build('1'), build('2'));
+  changes((v) => first({ destination: m('f') }, '', { objects: `<external-list><entry name="f"><type><ip><certificate-profile>c</certificate-profile></ip></type></entry></external-list><certificate-profile><entry name="c"><v>${v}</v></entry></certificate-profile>` }).match.destination.conditions[0].key);
+  changes((v) => first({ application: m('flt') }, '', { objects: `<application-filter><entry name="flt"><category>${m('x')}</category></entry></application-filter><application><entry name="mine"><v>${v}</v></entry></application>` }).match.conditions[0][0].key);
+  changes((v) => read(config({ rulebase: '<pbf><rules><entry name="p"><action><forward><monitor><profile>mon</profile></monitor></forward></action></entry></rules></pbf>', network: `<profiles><monitor-profile><entry name="mon"><v>${v}</v></entry></monitor-profile></profiles>` })).steersTraffic.key);
+});
+
+test('minor findings', () => {
+  const unread = (change, extra, more) => first(change, extra, more).unread;
+  assert.ok(unread({ application: '' }).length);
+  assert.ok(unread({ application: m('any', 'ssl') }).length);
+  assert.ok(unread({ service: m('any', 'service-http') }).length);
+  assert.ok(unread({}, `<source-user>${m('any', 'bob')}</source-user>`).length);
+  assert.equal(unread({ source: m('HQ') })[0].shared, false);
+  assert.equal(unread({ source: m('panw-nonsense') })[0].shared, false);
+  assert.ok(unread({ source: m('k') }, '', { objects: `<address-group><entry name="k"><static>${m('10.0.0.1')}</static></entry></address-group>`, root: `<shared><address>${object('k', 'ip-netmask', '10.0.0.2')}</address></shared>` }).length);
+  const port = read(config({ nat: natRule('n', '<destination-translation><translated-address>10.0.0.9</translated-address><translated-port>abc</translated-port></destination-translation>', { destination: m('192.0.2.9') }) }));
+  assert.ok(port.dnat[0].unread.some((each) => each.text === 'translated-port abc'));
+  assert.deepEqual(read(config({ routes: '<entry name="x"><destination>10.9.0.0/16</destination><interface>ethernet1/1</interface><metric>x</metric></entry>' })).notUnderstood.map((each) => each.scope), ['routes']);
+  const bi = '<source-translation><static-ip><translated-address>192.0.2.10</translated-address><bi-directional>yes</bi-directional></static-ip></source-translation>';
+  assert.equal(read(config({ nat: natRule('x', bi, { source: m('10.0.0.10') }) + natRule('x (reverse)', '') })).dnat.length, 3);
+  assert.equal(read(config({ rules: rule('x', { from: m('a', 'b') }, '<rule-type>intrazone</rule-type>') + rule('x [a]') })).stages[0].rules.length, 3);
+  assert.deepEqual(read(config({ root: `<shared><rulebase><security><rules>${rule('s')}</rules></security></rulebase></shared>` })).notUnderstood.map((each) => each.scope), ['policy']);
+  assert.ok(read(config({ eth: '<entry name="ethernet1/3"><layer3><units><entry name="ethernet1/3.5"><tag>5</tag></entry></units></layer3></entry>', zones: '<entry name="c"><network><layer3><member>ethernet1/3.5</member></layer3></network></entry>' })).notCompared.some((each) => each.what === 'VLAN tag 5 of ethernet1/3.5'));
+  assert.equal(read(config({ network: '<tunnel><global-protect-satellite><entry name="s"/></global-protect-satellite></tunnel>' })).learnsRoutes.yes, true);
+  const v6route = '<virtual-router><entry name="default"><interface><member>ethernet1/1</member><member>ethernet1/2</member></interface><routing-table><ipv6><static-route><entry name="v6"><destination>2001:db8::/32</destination><interface>ethernet1/1</interface></entry></static-route></ipv6></routing-table></entry></virtual-router>';
+  const negated = config({ rules: rule('r', { source: m('10.0.0.1') }, '<negate-source>yes</negate-source>') }).replace(/<virtual-router>.*<\/virtual-router>/, v6route);
+  assert.equal(read(negated).stages[0].rules[0].unread.length, 1);
+});
+
+test('office packets: one hit and one near miss per rule, and the note 2 drop', () => {
+  const firewall = read(office);
+  const ids = new Map(firewall.links.map((link, id) => [link.name, id]));
+  const [outside, users, servers, guest, vpn] = [0, 1, 2, 3, 4];
+  const run = (ingress, source, destination, protocol, destinationPort) => {
+    const from = parseIp(source);
+    const packet = { ingress, egress: 0, family: from.family, protocol, source: from.value, sourcePort: protocol === 1 ? 0 : 40000, destination: parseIp(destination).value, destinationPort, conditions: new Map() };
+    const { outcome, rule: by } = outcomeOf(firewall, 'left', ids, packet);
+    const to = outcome.kind === 'forward' ? formatIp({ family: from.family, value: packet.destination + outcome.destination.offset }) : '';
+    return outcome.kind === 'forward' ? [by, outcome.egress, to, packet.destinationPort + outcome.destination.portOffset, outcome.source] : [by, outcome.kind];
+  };
+  const nat = '203.0.113.2';
+  const u = (destination, protocol, port, source = '10.1.10.5') => run(users, source, destination, protocol, port);
+  const out = (source, destination, port, protocol = 6) => run(outside, source, destination, protocol, port);
+  const h = (source, destination, port) => run(vpn, source, destination, 6, port);
+  const cases = [
+    [u('192.0.2.7', 6, 443, '10.1.10.200'), ['block-kiosk', 'drop']], [u('192.0.2.7', 6, 443, '10.1.10.201'), ['users-web', outside, '192.0.2.7', 443, nat]],
+    [u('192.0.2.7', 17, 443), ['users-web', outside, '192.0.2.7', 443, nat]], [u('192.0.2.7', 6, 8081), [null, 'drop']],
+    [u('192.0.2.7', 17, 123), ['users-dns-ntp', outside, '192.0.2.7', 123, nat]], [u('192.0.2.7', 17, 124), [null, 'drop']],
+    [u('192.0.2.7', 1, 8 * 256), ['users-ping', outside, '192.0.2.7', 2048, nat]], [u('192.0.2.7', 1, 0), [null, 'drop']],
+    [u('10.1.20.10', 6, 22), ['users-app', servers, '10.1.20.10', 22, '']], [u('10.1.20.10', 6, 80), [null, 'drop']],
+    [u('10.1.20.20', 6, 445), ['users-files', servers, '10.1.20.20', 445, '']], [u('10.1.20.20', 6, 446), [null, 'drop']],
+    [u('10.9.1.1', 6, 9999), ['users-hq', vpn, '10.9.1.1', 9999, '']], [u('10.10.0.1', 6, 9999), [null, 'drop']],
+    [run(users, '2001:db8:1:10::5', '2001:db8:5::1', 6, 443), ['users-v6-web', outside, '2001:db8:5::1', 443, '']], [run(users, '2001:db8:1:10::5', '2001:db8:5::1', 6, 80), [null, 'drop']],
+    [run(servers, '10.1.20.30', '198.51.100.9', 6, 443), ['servers-updates', outside, '198.51.100.9', 443, nat]], [run(servers, '10.1.20.30', '192.0.2.9', 6, 443), [null, 'drop']],
+    [run(guest, '10.1.30.5', '192.0.2.7', 17, 53), ['guest-web', outside, '192.0.2.7', 53, nat]], [run(guest, '10.1.30.5', '192.0.2.7', 17, 443), [null, 'drop']],
+    [out('192.0.2.50', '203.0.113.3', 443), ['web-in', servers, '10.1.20.10', 443, '']], [out('192.0.2.50', '203.0.113.3', 444), [null, 'same-link']],
+    [out('198.51.100.130', '203.0.113.3', 8443), ['admin-in', servers, '10.1.20.10', 22, '']], [out('198.51.100.127', '203.0.113.3', 8443), [null, 'drop']],
+    [out('198.51.100.130', '203.0.113.4', 22), ['partner-ssh', servers, '10.1.20.20', 22, '']], [out('198.51.100.130', '203.0.113.4', 23), [null, 'drop']],
+    [h('10.9.1.1', '10.1.20.10', 443), ['hq-app', servers, '10.1.20.10', 443, '']], [h('10.9.1.1', '10.1.20.10', 444), [null, 'drop']],
+    [h('10.9.5.1', '10.1.10.80', 3389), ['hq-rdp', users, '10.1.10.80', 3389, '']], [h('10.9.5.1', '10.1.10.81', 3389), [null, 'drop']],
+    // note 2: from outside only the public addresses work
+    [out('198.51.100.130', '10.1.20.10', 443), [null, 'drop']], [out('198.51.100.130', '10.1.20.20', 22), [null, 'drop']],
+  ];
+  cases.forEach(([got, wanted], i) => assert.deepEqual(got, wanted, `packet ${i}`));
 });
