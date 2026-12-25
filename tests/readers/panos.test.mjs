@@ -608,3 +608,20 @@ test('a next-vr route that is not installed for unicast is not reported', () => 
     assert.equal(keys(here(split({}, hop(table).replace('>other<', '>default<'))), 'routes').length, count, table);
   }
 });
+
+test('the key of the learned routes follows protocols and policies, not descriptions', () => {
+  const protocol = '<protocol><redist-profile><entry name="R"><filter><destination><member>10.0.0.0/8</member></destination></filter></entry></redist-profile><ospf><enable>yes</enable><area><entry name="0.0.0.0"><interface><entry name="ethernet1/2"/></interface></entry></area><export-rules><entry name="R"/></export-rules></ospf></protocol>';
+  const text = config().replace('<routing-table>', `${protocol}<routing-table>`);
+  const learns = (each) => read(each).learnsRoutes;
+  const base = learns(text);
+  assert.match(base.key, /^panos:/);
+  assert.ok(base.lines.length > 0);
+  for (const [from, to] of [['name="0.0.0.0"', 'name="0.0.0.1"'], ['10.0.0.0/8', '10.0.0.0/9'], ['<export-rules><entry name="R"/></export-rules>', '']]) {
+    assert.notEqual(learns(text.replace(from, to)).key, base.key, to);
+  }
+  const described = text.replace('<entry name="ethernet1/2"><layer3>', '<entry name="ethernet1/2"><comment>to the core</comment><layer3>').replace('<ospf>', '<ospf><comment>a &quot;quoted&quot; note</comment>');
+  assert.equal(learns(described).key, base.key);
+  assert.equal(learns(config()).key, '');
+  const dhcp = (metric) => learns(config().replace('<ip><entry name="192.0.2.1/24"/></ip>', `<dhcp-client><enable>yes</enable><default-route-metric>${metric}</default-route-metric></dhcp-client>`)).key;
+  assert.notEqual(dhcp(10), dhcp(200));
+});

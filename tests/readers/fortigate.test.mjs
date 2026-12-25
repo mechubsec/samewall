@@ -68,7 +68,7 @@ test('the office reads completely', () => {
   assert.deepEqual(firewall.stages[0].rules.flatMap((rule) => rule.unread), []);
   assert.deepEqual(firewall.dnat.flatMap((rule) => rule.unread), []);
   assert.equal(firewall.name, 'office-fgt');
-  assert.deepEqual(firewall.learnsRoutes, { yes: false, why: '' });
+  assert.deepEqual(firewall.learnsRoutes, { yes: false, why: '', key: '', lines: [] });
   assert.equal(firewall.steersTraffic.yes, false);
 });
 
@@ -1438,4 +1438,46 @@ test('R1: the 7.6 spelling of the default service protocol', () => {
   const rule = read76("set tcp-portrange 80\nset udplite-portrange ''");
   assert.deepEqual([rule.unread, svc(rule.match.services)], [[], ['6/80']]);
   assert.equal(read76('set udplite-portrange 80').unread.length, 1);
+});
+
+test('the key of the learned routes follows protocols and policies, not descriptions', () => {
+  const text = `config router prefix-list
+edit "P"
+config rule
+edit 1
+set prefix 10.0.0.0 255.0.0.0
+next
+end
+next
+end
+config router route-map
+edit "IN"
+config rule
+edit 1
+set match-ip-address "P"
+next
+end
+next
+end
+config router bgp
+set as 65000
+config neighbor
+edit "203.0.113.1"
+set remote-as 65001
+set route-map-in "IN"
+set password ENC abc
+next
+end
+end`;
+  const learns = (more) => read(config({ more })).learnsRoutes;
+  const base = learns(text);
+  assert.match(base.key, /^fortigate:/);
+  assert.ok(base.lines.length > 0);
+  for (const [from, to] of [['edit "203.0.113.1"', 'edit "203.0.113.4"'], ['set route-map-in "IN"', 'set route-map-out "IN"'], ['10.0.0.0 255.0.0.0', '10.0.0.0 255.128.0.0']]) {
+    assert.notEqual(learns(text.replace(from, to)).key, base.key, to);
+  }
+  assert.equal(learns(text.replace('set remote-as 65001', 'set remote-as 65001\nset description "the provider"').replace('ENC abc', 'ENC xyz')).key, base.key);
+  assert.equal(read(config()).learnsRoutes.key, '');
+  const dhcp = (distance) => learns(`config system interface\nedit "wan9"\nset mode dhcp\nset distance ${distance}\nnext\nend`).key;
+  assert.notEqual(dhcp(5), dhcp(200));
 });

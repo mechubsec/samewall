@@ -216,7 +216,8 @@ export function readPanos(text, { context } = {}) {
       // Quoted and bare words too: filters and HIP match expressions name things inside a sentence.
       const quoted = [...each.text.matchAll(/'([^']*)'|"([^"]*)"/g)].map((hit) => hit[1] ?? hit[2]);
       for (const name of [each.entry, each.text, ...quoted, ...each.text.split(/[\s()]+/)]) referable.get(name)?.forEach(add);
-      each.children.forEach(visit);
+      // A remark names nothing, whatever words are in it.
+      each.children.forEach((inner) => { if (inner.name !== 'comment' && inner.name !== 'description') visit(inner); });
     };
     visit(node);
     const filter = at(node, 'dynamic/filter');
@@ -277,6 +278,7 @@ export function readPanos(text, { context } = {}) {
   const routed = new Set(members(child(router, 'interface')));
 
   const learned = [];
+  const learnedFrom = []; // the elements that decide what is learned
   const addressText = (name) => at(objects.get('address').get(name), 'ip-netmask')?.text ?? name;
 
   function addLink(node, layer3, kind, down) {
@@ -303,7 +305,10 @@ export function readPanos(text, { context } = {}) {
       } else if (each.name === 'dhcp-client' || each.name === 'pppoe') {
         if (child(each, 'enable')?.text === 'no') continue;
         link.dynamicAddress = true;
-        if (child(each, 'create-default-route')?.text !== 'no') learned.push(`${each.name} on ${name}`);
+        if (child(each, 'create-default-route')?.text !== 'no') {
+          learned.push(`${each.name} on ${name}`);
+          learnedFrom.push([name, each]);
+        }
       } else if (each.name !== 'tag') lost('links', each, place);
     }
     if (link.enabled && !routed.has(name)) lost('links', node, 'unrouted', `interface ${name} is in no virtual router`);
@@ -336,8 +341,18 @@ export function readPanos(text, { context } = {}) {
     if (protocol.name === 'redist-profile' || protocol.name === 'redist-profile-ipv6') continue;
     if (child(protocol, 'enable')?.text !== 'no') learned.push(protocol.name);
   }
-  if (entries(at(network, 'tunnel/global-protect-satellite')).length) learned.push('GlobalProtect satellite');
-  firewall.learnsRoutes = { yes: learned.length > 0, why: learned.join(', ') };
+  const satellites = entries(at(network, 'tunnel/global-protect-satellite'));
+  if (satellites.length) learned.push('GlobalProtect satellite');
+  firewall.learnsRoutes = { yes: learned.length > 0, why: learned.join(', '), key: '', lines: [] };
+  if (learned.length) {
+    for (const node of [child(router, 'protocol'), child(router, 'admin-dists')]) if (node) learnedFrom.push(['', node]);
+    for (const each of satellites) learnedFrom.push(['', each]);
+    // Remarks are left out: they decide nothing about what is learned.
+    const text = learnedFrom.map(([name, node]) => `${name} ${deep(node)}`).join('').replace(/<(comment|description)>"(?:[^"\\]|\\.)*">/g, '');
+    const lines = learnedFrom.flatMap(([, node]) => Array.from({ length: node.end - node.line + 1 }, (_, i) => node.line + i));
+    firewall.learnsRoutes.key = `panos:${text}`;
+    firewall.learnsRoutes.lines = [...new Set(lines)].sort((a, b) => a - b);
+  }
 
   const linkFor = (ip) => firewall.links.find((link) => link.addresses.some((prefix) => {
     const range = rangeOf(prefix);

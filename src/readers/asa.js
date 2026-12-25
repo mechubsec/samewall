@@ -606,6 +606,20 @@ export function readAsa(text, { context } = {}) {
     else if (!NO_EFFECT.test(statement)) notUnderstood(line, blockLines(block).join('; '), 'policy', blockLines(block));
   }
 
+  // ---- what decides which routes are learned ----
+  if (firewall.learnsRoutes.yes) {
+    const protocols = blocks.filter((block) => /^((ipv6 )?router|route-map|(ipv6 )?prefix-list|as-path access-list|community-list) /.test(block.text));
+    // Per interface: where a route comes from by DHCP or PPPoE, and what the routing protocols are told there.
+    const onInterfaces = blocks.filter((block) => block.text.startsWith('interface ')).flatMap((block) => {
+      const nameif = block.children.map((child) => /^nameif (\S+)$/.exec(child.text)?.[1]).find(Boolean);
+      return block.children.filter((child) => /^(ip address (dhcp|pppoe)|ipv6 address (autoconfig|dhcp)|(dhcp|pppoe) client route|(ipv6 )?(ospf|rip|isis|router|enable)\b)/.test(child.text))
+        .map((child) => ({ line: child.line, text: `${nameif}: ${child.text}` }));
+    });
+    const lines = [...protocols.flatMap((block) => [block, ...block.children]), ...onInterfaces];
+    const parts = JSON.parse(closure(lines.map((each) => each.text))).filter((part) => !part.startsWith('description '));
+    firewall.learnsRoutes = { ...firewall.learnsRoutes, key: `asa:${JSON.stringify(parts)}`, lines: lines.map((each) => each.line).sort((a, b) => a - b) };
+  }
+
   function readRoute(rest, family, line, statement) {
     const [name, destination] = rest;
     const mask = family === 4 ? rest[2] : undefined;

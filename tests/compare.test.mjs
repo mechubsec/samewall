@@ -508,3 +508,16 @@ for (let batch = 0; batch < 4; batch++) {
     assert.ok(verdicts.same > 0 && verdicts.different > 0, JSON.stringify(verdicts));
   });
 }
+
+test('routes learned on both sides are one assumption unless the keys are equal, for one vendor too', () => {
+  const learns = (key, lines = [3, 4]) => ({ learnsRoutes: { yes: true, why: 'bgp', key, lines } });
+  assert.equal(compare(learns('srx:a'), learns('srx:a')).verdict, 'same');
+  const report = compare(learns('srx:a'), learns('srx:b', [9]));
+  assert.equal(report.verdict, 'cannot-tell');
+  assert.equal(report.headline, 'Same, if these assumptions hold.');
+  assert.deepEqual(report.assumptions, ['both firewalls learn the same routes (old lines 3-4; new line 9)']);
+  // A reader that gives no key: never equal, not even to itself.
+  const none = { learnsRoutes: { yes: true, why: 'bgp' } };
+  assert.deepEqual(compare(none, none).assumptions, ['both firewalls learn the same routes']);
+  assert.ok(!compare(learns('srx:a'), {}).assumptions.length);
+});

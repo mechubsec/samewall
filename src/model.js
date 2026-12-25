@@ -102,7 +102,8 @@ import { formatRange, widthOf } from './ip.js';
  * @property {string} name
  * @property {Link[]} links
  * @property {Route[]} routes
- * @property {{yes: boolean, why: string}} learnsRoutes
+ * @property {{yes: boolean, why: string, key?: string, lines?: number[]}} learnsRoutes  key: the text of everything
+ *   that decides what is learned, starting with the vendor; '' when nothing is. A missing key never equals another.
  * @property {{yes: boolean, why: string, key: string, lines: number[]}} steersTraffic  key: normalized text
  * @property {DestinationRule[]} dnat  first match wins
  * @property {{rules: Rule[], otherwise: {in: string[]|'any', out: string[]|'any', action: 'permit'|'drop'}[]}[]} stages
@@ -134,7 +135,7 @@ export const anyMatch = () => ({
 /** @returns {Firewall} */
 export const newFirewall = (vendor) => ({
   vendor, name: '', links: [], routes: [],
-  learnsRoutes: { yes: false, why: '' }, steersTraffic: { yes: false, why: '', key: '', lines: [] },
+  learnsRoutes: { yes: false, why: '', key: '', lines: [] }, steersTraffic: { yes: false, why: '', key: '', lines: [] },
   dnat: [], stages: [], snat: [], notUnderstood: [], notCompared: [],
 });
 

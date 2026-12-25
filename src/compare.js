@@ -6,6 +6,7 @@ import { evaluate, withinLimits } from './evaluate.js';
 import { pairLinks, parseMap } from './links.js';
 import { PORT_PROTOCOLS, outcomeKey, unreadVariable } from './model.js';
 import { outcomeOf } from './oracle.js';
+import { lineList } from './report.js';
 import { TooLarge, createSets } from './sets.js';
 
 const SIDES = ['left', 'right'];
@@ -750,7 +751,7 @@ function structureOf(firewall, ids) {
       .map(({ name, kind, enabled, addresses, dynamicAddress }) => ({ id: ids.get(name), kind, enabled, addresses, dynamicAddress }))
       .sort((one, other) => one.id - other.id),
     routes: firewall.routes.map(({ family, prefix, out, nextHop, preference }) => ({ family, prefix, to: row(out), nextHop, preference })),
-    learns: firewall.learnsRoutes.yes,
+    learns: [firewall.learnsRoutes.yes, firewall.learnsRoutes.key],
     steers: [firewall.steersTraffic.yes, firewall.steersTraffic.key],
     dnat: firewall.dnat,
     stages: firewall.stages,
@@ -868,7 +869,14 @@ function buildReport(context, left, right, map) {
   differences.sort(byUrgency);
   unsure.sort(byUrgency);
   const blockers = blockersOf(context, left, right, map);
+  // Names mean one thing within a vendor. What routing protocols deliver is only known equal when the keys are.
   const assumptions = left.vendor === right.vendor ? [] : [...context.assumptions].sort().map((label) => `${label} means the same on both sides`);
+  const learnKey = (firewall, side) => firewall.learnsRoutes.key || `${side}!`;
+  if (left.learnsRoutes.yes && right.learnsRoutes.yes && learnKey(left, 'left') !== learnKey(right, 'right')) {
+    const where = [['old', left], ['new', right]].map(([word, firewall]) => [word, lineList(firewall.learnsRoutes.lines).slice(2, -1)])
+      .filter(([, lines]) => lines).map(([word, lines]) => `${word} ${lines}`);
+    assumptions.push(`both firewalls learn the same routes${where.length ? ` (${where.join('; ')})` : ''}`);
+  }
 
   let verdict = 'same';
   if (context.different) verdict = 'different';

@@ -556,3 +556,34 @@ nat (outside,inside) source static any any unidirectional`));
   assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.8', 80, { holds }), 'inside 10.0.0.8:80');
   assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.8', 80), 'drop');
 });
+
+test('the key of the learned routes follows protocols and policies, not descriptions', () => {
+  const text = `router bgp 65000
+ address-family ipv4 unicast
+  neighbor 192.0.2.9 remote-as 65001
+  neighbor 192.0.2.9 route-map IN in
+  passive-interface inside
+router ospf 1
+ network 10.0.0.0 255.0.0.0 area 0
+route-map IN permit 10
+ match ip address prefix-list P
+prefix-list P seq 5 permit 10.0.0.0/8
+`;
+  const learns = (body, interfaces = '') => readAsa(config(body, interfaces)).learnsRoutes;
+  const base = learns(text);
+  assert.match(base.key, /^asa:/);
+  assert.ok(base.lines.length > 0);
+  for (const [from, to] of [['192.0.2.9 remote-as', '192.0.2.8 remote-as'], ['area 0', 'area 1'], ['route-map IN in', 'route-map IN out'], ['permit 10.0.0.0/8', 'permit 10.0.0.0/9']]) {
+    assert.notEqual(learns(text.replace(from, to)).key, base.key, to);
+  }
+  assert.equal(learns(text, `interface GigabitEthernet0/2
+ description uplink to the lab
+`).key, base.key);
+  assert.equal(readAsa(config()).learnsRoutes.key, '');
+  const dhcp = (distance) => readAsa(config('', `interface GigabitEthernet0/2
+ nameif dmz
+ dhcp client route distance ${distance}
+ ip address dhcp setroute
+`)).learnsRoutes.key;
+  assert.notEqual(dhcp(1), dhcp(200));
+});

@@ -24,8 +24,11 @@ export const clean = (value) => String(value).replace(UNSAFE, (char) => {
   return `\\u{${code.toString(16)}}`;
 });
 
-/** [70,71,72,90] -> " (lines 70-72, 90)". */
-function lineList(lines) {
+/**
+ * [70,71,72,90] -> " (lines 70-72, 90)".
+ * @param {number[]} [lines] @returns {string}
+ */
+export function lineList(lines) {
   if (!lines?.length) return '';
   const runs = [];
   for (const line of lines) {

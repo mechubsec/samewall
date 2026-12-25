@@ -571,6 +571,7 @@ export function readFortigate(text, { context } = {}) {
 
   const links = new Map();
   const dynamicWhy = [];
+  const learnedFrom = []; // {text, lines} for what learns routes outside the router sections
   const INTERFACE_KEYS = words(`vdom mode ip type interface vlanid vlan-protocol member alias description comment role status snmp-index
     allowaccess device-identification device-user-identification lldp-reception lldp-transmission lldp-network-policy monitor-bandwidth
     inbandwidth outbandwidth estimated-upstream-bandwidth estimated-downstream-bandwidth measured-upstream-bandwidth
@@ -615,7 +616,11 @@ export function readFortigate(text, { context } = {}) {
       if (dynamic6) link.dynamicAddress = true;
       for (const each of strangers(ipv6, IPV6_KEYS, ['ip6-extra-addr', 'ip6-prefix-list', 'ip6-delegated-prefix-list'])) notUnderstood(each, 'links', `interface ${name}`, node);
     }
-    if (link.enabled && (dynamic6 || (mode !== 'static' && value(node, 'defaultgw', 'enable') === 'enable'))) dynamicWhy.push(`${name} gets its default route by DHCP or PPPoE`);
+    if (link.enabled && (dynamic6 || (mode !== 'static' && value(node, 'defaultgw', 'enable') === 'enable'))) {
+      dynamicWhy.push(`${name} gets its default route by DHCP or PPPoE`);
+      const settings = [mode, value(node, 'defaultgw'), value(node, 'distance'), value(node, 'priority'), dynamic6 ? (ipv6.body ?? []).join('; ') : ''];
+      learnedFrom.push({ text: `${name}: ${settings.join(' ')}`, lines: span(node) });
+    }
     for (const each of strangers(node, INTERFACE_KEYS, ['ipv6', 'secondaryip', 'client-options', 'tagging'])) notUnderstood(each, 'links', `interface ${name}`, node);
     if (value(node, 'vrf', '0') !== '0') notUnderstood(node.props.get('vrf'), 'routes', `interface ${name}`, node);
     if (value(node, 'security-mode', 'none') !== 'none') notUnderstood(node.props.get('security-mode'), 'policy', `interface ${name}`, node);
@@ -627,8 +632,11 @@ export function readFortigate(text, { context } = {}) {
   for (const [name, node] of entries('vpn ipsec phase1-interface')) {
     if (!links.has(name)) addLink(name, node, 'tunnel');
     links.get(name).kind = 'tunnel';
-    if (value(node, 'type', 'static') === 'dynamic' && value(node, 'add-route', 'enable') === 'enable') dynamicWhy.push(`dial-up tunnel ${name} adds routes`);
-    if (value(node, 'mode-cfg', 'disable') === 'enable') dynamicWhy.push(`tunnel ${name} takes its settings from the peer`);
+    const adds = value(node, 'type', 'static') === 'dynamic' && value(node, 'add-route', 'enable') === 'enable';
+    const takes = value(node, 'mode-cfg', 'disable') === 'enable';
+    if (adds) dynamicWhy.push(`dial-up tunnel ${name} adds routes`);
+    if (takes) dynamicWhy.push(`tunnel ${name} takes its settings from the peer`);
+    if (adds || takes) learnedFrom.push({ text: `${name}: ${node.body.join('; ')}`, lines: span(node) });
   }
   for (const path of ['system virtual-wire-pair']) {
     for (const [name, node] of entries(path)) notUnderstood({ line: node.line, text: `${path} ${name}` }, 'links', path, node);
@@ -678,7 +686,17 @@ export function readFortigate(text, { context } = {}) {
     ['router rip', ['network', 'interface']], ['router ripng', ['interface', 'network']], ['router isis', ['isis-net', 'isis-interface']]]) {
     if (children.some((child) => section(path).children.get(child)?.entries.size)) dynamicWhy.push(`${path.split(' ')[1].toUpperCase()} is configured`);
   }
-  firewall.learnsRoutes = { yes: dynamicWhy.length > 0, why: dynamicWhy.join('; ') };
+  firewall.learnsRoutes = { yes: dynamicWhy.length > 0, why: dynamicWhy.join('; '), key: '', lines: [] };
+  if (dynamicWhy.length) {
+    // Every router section but the static and policy routes: protocols, and the lists and maps they can name.
+    const protocols = [...sections].filter(([path]) => /^router (?!static|policy)/.test(path)).sort(([one], [other]) => (one < other ? -1 : 1));
+    const all = [...protocols.map(([path, node]) => ({ text: `${path}: ${node.body.join('\n')}`, lines: span(node) })), ...learnedFrom];
+    // Secrets and remarks decide nothing about what is learned.
+    const decides = (line) => !UNKEYED.test(line) && !/^set (description|comments?|alias)\b/.test(line);
+    const text = all.map((each) => each.text.split(/\n|; /).filter(decides).join('; '));
+    firewall.learnsRoutes.key = `fortigate:${JSON.stringify(text)}`;
+    firewall.learnsRoutes.lines = [...new Set(all.flatMap((each) => each.lines))].sort((a, b) => a - b);
+  }
 
   // ---- routes ----
 
