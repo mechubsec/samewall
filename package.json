@@ -1,0 +1,12 @@
+{
+  "name": "samewall",
+  "version": "0.1.0",
+  "description": "Do these two firewalls treat every packet the same?",
+  "type": "module",
+  "license": "MIT",
+  "repository": "github:mechubsec/samewall",
+  "engines": { "node": ">=22" },
+  "bin": { "samewall": "bin/samewall.js" },
+  "files": ["bin", "src", "index.html"],
+  "scripts": { "build": "node build.mjs", "test": "node --test \"tests/**/*.test.mjs\"" }
+}
