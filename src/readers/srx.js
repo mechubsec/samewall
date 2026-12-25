@@ -2159,6 +2159,13 @@ export function readSrx(text, { context } = {}) {
     firewall.notCompared.push({ what: 'the clock and time zone, which decide when schedules apply', lines: model.timeZoneLines.length ? model.timeZoneLines : model.scheduleLines });
   }
 
+  // What shares traffic between equal routes: the forwarding table's export policy, the hash, static metrics.
+  const spread = statements.some(({ tokens }) => tokens.includes('forwarding-table') && tokens.includes('export'));
+  const sharing = statements.filter(({ tokens }) => tokens.includes('forwarding-table') || (spread && tokens[0] === 'policy-options')
+    || (tokens.includes('forwarding-options') && ['hash-key', 'enhanced-hash-key', 'load-balance'].some((word) => tokens.includes(word)))
+    || (tokens.includes('static') && tokens.includes('metric')));
+  firewall.tieKey = `srx:${hash(canonical(sharing))}`;
+
   const dynamic = [...new Set(model.dynamic)];
   const learnedKey = dynamic.length ? `srx:${hash(canonical(learningStatements(statements)))}` : '';
   const learnedLines = [...new Set(model.dynamicLines)].sort((a, b) => a - b);
