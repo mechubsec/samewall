@@ -14,4 +14,4 @@ jobs:
         with:
           persist-credentials: false
       - run: node --version
-      - run: node --test "tests/**/*.test.mjs"
+      - run: node --test --test-concurrency=4 "tests/**/*.test.mjs"
