@@ -320,6 +320,35 @@ test('false same: an equal unknown statement does not cancel once anything else 
   assert.equal(compare(whole, { ...other, rules: [{ ...half('renamed', '10.1.10.0/24'), lines: [99] }] }).verdict, 'same');
 });
 
+test('nothing passes on either side: there was nothing to compare, and that is not "same"', () => {
+  const report = compare({ rules: [] }, { rules: [] });
+  assert.equal(report.verdict, 'cannot-tell');
+  const sentence = 'No traffic passes between the links of this routing table on either side, so there was nothing to compare';
+  assert.equal(report.headline, `${sentence}.`);
+  assert.deepEqual(report.blockers, [sentence]);
+  const one = { links: [link('lan', '10.1.10.1/24')], rules: [rule('all')], routes: [] };
+  assert.equal(compare(one, one).verdict, 'cannot-tell');
+  assert.match(compare({ rules: [] }, { rules: [] }, { contexts: true }).headline, /Traffic between routing tables is not compared in this version\.$/);
+  assert.equal(compare({}, {}).verdict, 'same');
+});
+
+test('a same-vendor result that is not "different" points at the changed lines, never at their text', () => {
+  const texts = { left: 'set a\n  set secret hunter2\nset b\nset b\n', right: 'set a\r\nset b\r\n\r\nset   secret  other\r\n' };
+  const report = compare({}, {}, { texts });
+  assert.deepEqual(report.changedLines, { left: [2, 4], right: [4] });
+  assert.ok(!JSON.stringify(report).includes('hunter2'));
+  const long = { left: Array.from({ length: 80 }, (_, i) => `x${i}`).join('\n'), right: '' };
+  assert.equal(compare({}, {}, { texts: long }).changedLines.left.length, 50);
+  assert.equal(compare({}, { rules: [] }, { texts }).changedLines, null);
+  assert.equal(compare({}, { vendor: 'asa' }, { texts }).changedLines, null);
+  assert.equal(compare({}, {}).changedLines, null);
+});
+
+test('a statement with one text and two keys says that something behind it differs', () => {
+  const lines = (key) => ({ notUnderstood: [{ line: 4, text: 'set odd thing', key, shared: true, scope: 'policy' }] });
+  assert.deepEqual(compare(lines('one'), lines('two')).blockers, ['set odd thing (line 4) is on both sides, but something it depends on differs']);
+});
+
 test('an assumption across vendors is listed and is not a plain same', () => {
   const rules = [web({ conditions: [[condition('app:ssl', true, true)]] })];
   const report = compare({ rules }, { rules, vendor: 'fortigate' });

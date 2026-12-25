@@ -68,6 +68,8 @@ const comparedKey = (outcome) => (isDrop(outcome) ? 'drop' : outcomeKey(outcome)
 
 /**
  * Compare two firewalls, packet for packet.
+ * options.texts: {left, right}, the config texts, only to report which line numbers changed.
+ * options.contexts: the user picked one of several contexts of a config.
  * @returns the report described in the plan ("Shared interfaces")
  */
 export function compareFirewalls(left, right, options = {}) {
@@ -81,7 +83,7 @@ export function compareFirewalls(left, right, options = {}) {
   }
 }
 
-function compare(left, right, { mapText = '', maxNodes, onProgress = () => {} }) {
+function compare(left, right, { mapText = '', maxNodes, onProgress = () => {}, texts, contexts = false }) {
   const started = performance.now();
   const map = parseMap(mapText);
   const table = pairLinks(left, right, map.entries);
@@ -92,13 +94,14 @@ function compare(left, right, { mapText = '', maxNodes, onProgress = () => {} })
     return row.left && row.right && row.left !== row.right ? `${row.left} / ${row.right}` : row.left ?? row.right;
   };
 
-  const context = { firewalls, ids, table, rowName, assumptions: new Set(), sameLink: null, differences: [], unsure: [], checked: 0, nodes: 0, different: false, unsettled: false };
+  const context = { firewalls, ids, table, rowName, assumptions: new Set(), sameLink: null, differences: [], unsure: [], checked: 0, nodes: 0, passes: false, different: false, unsettled: false };
   for (const family of [4, 6]) {
     onProgress(`Comparing IPv${family}`);
     compareFamily(context, family, maxNodes, onProgress);
   }
 
-  const report = buildReport(context, left, right, map);
+  const report = buildReport(context, left, right, map, contexts);
+  report.changedLines = report.verdict !== 'different' && left.vendor === right.vendor && texts ? changedLines(texts) : null;
   report.stats = { nodes: context.nodes, milliseconds: Math.round(performance.now() - started) };
   return report;
 }
@@ -150,6 +153,8 @@ function compareFamily(context, family, maxNodes, onProgress) {
   const forwards = { left: where('left', (outcome) => outcome.kind === 'forward'), right: where('right', (outcome) => outcome.kind === 'forward') };
   const strays = { left: where('left', unmapped), right: where('right', unmapped) };
   const drops = { left: where('left', isDrop), right: where('right', isDrop) };
+
+  if (and(or(forwards.left, forwards.right), domain) !== EMPTY) context.passes = true;
 
   // Whose egress is unknown, and whether both sides leave it unknown for the same reason.
   const unknown = { left: new Map(a.egressUnknown.map((each) => [each.key, each.set])), right: new Map(b.egressUnknown.map((each) => [each.key, each.set])) };
@@ -759,6 +764,26 @@ function checkAnswer(context, space, { difference, maybe, together }) {
 
 // ---- The report ----
 
+const CHANGED_LIMIT = 50;
+
+/**
+ * Line numbers of the lines that one text has more often than the other, spacing aside. Numbers only:
+ * a config line can hold a password, and the report may be posted where others read it.
+ */
+function changedLines(texts) {
+  const [old, fresh] = SIDES.map((side) => {
+    const lines = new Map();
+    String(texts[side]).split(/\r\n?|\n/).forEach((raw, index) => {
+      const line = raw.trim().replace(/\s+/g, ' ');
+      if (line) lines.set(line, [...(lines.get(line) ?? []), index + 1]);
+    });
+    return lines;
+  });
+  const extra = (mine, theirs) => [...mine].flatMap(([line, numbers]) => numbers.slice(theirs.get(line)?.length ?? 0))
+    .sort((one, other) => one - other).slice(0, CHANGED_LIMIT);
+  return { left: extra(old, fresh), right: extra(fresh, old) };
+}
+
 /** Everything in a firewall that can affect an outcome, with links as row ids and without names or display text. */
 function structureOf(firewall, ids) {
   const row = (name) => (name === 'drop' ? name : ids.get(name) ?? null);
@@ -811,7 +836,11 @@ function blockersOf(context, left, right, map) {
   };
   for (const [word, mine, theirs] of [['old', left, right], ['new', right, left]]) {
     const alone = unmatched(mine.notUnderstood, theirs.notUnderstood);
-    for (const entry of alone) blockers.push(`line ${entry.line} of the ${word} config was not understood: ${entry.text}`);
+    for (const entry of alone) {
+      if (!theirs.notUnderstood.some((other) => other.text === entry.text && other.key !== entry.key)) {
+        blockers.push(`line ${entry.line} of the ${word} config was not understood: ${entry.text}`);
+      } else if (word === 'old') blockers.push(`${entry.text} (line ${entry.line}) is on both sides, but something it depends on differs`);
+    }
     if (alone.length) lonely = true;
     if (word === 'old') matched.push(...mine.notUnderstood.filter((entry) => !alone.includes(entry)));
   }
@@ -826,7 +855,9 @@ function blockersOf(context, left, right, map) {
           continue;
         }
         lonely = true;
-        blockers.push(`NAT rule ${rule.name} of the ${word} config was not fully understood (line ${rule.unread[0].line}: ${rule.unread[0].text})`);
+        const { line, text, key } = rule.unread[0];
+        if (!theirs.some((other) => other.rule.unread[0].text === text && other.rule.unread[0].key !== key)) blockers.push(`NAT rule ${rule.name} of the ${word} config was not fully understood (line ${line}: ${text})`);
+        else if (word === 'old') blockers.push(`${text} (line ${line}) is on both sides, but something it depends on differs`);
       }
     }
   }
@@ -880,7 +911,7 @@ const spread = (difference) => (difference.services[0] === 'any' ? 1e9 : differe
 const byUrgency = (one, other) => Number(one.unlikelySource) - Number(other.unlikelySource)
   || ORDER[one.kind] - ORDER[other.kind] || spread(other) - spread(one);
 
-function buildReport(context, left, right, map) {
+function buildReport(context, left, right, map, contexts) {
   const { table, differences, unsure } = context;
   differences.sort(byUrgency);
   unsure.sort(byUrgency);
@@ -894,6 +925,12 @@ function buildReport(context, left, right, map) {
     assumptions.push(`both firewalls learn the same routes${where.length ? ` (${where.join('; ')})` : ''}`);
   }
 
+  // "Same" about nothing is worthless.
+  const nothing = !context.different && !context.passes;
+  const alone = nothing && !context.unsettled && !blockers.length;
+  const sentenceOfNothing = 'No traffic passes between the links of this routing table on either side, so there was nothing to compare';
+  if (nothing) blockers.push(sentenceOfNothing);
+
   let verdict = 'same';
   if (context.different) verdict = 'different';
   else if (context.unsettled || blockers.length || assumptions.length) verdict = 'cannot-tell';
@@ -901,7 +938,8 @@ function buildReport(context, left, right, map) {
   const count = `${context.cut ? 'at least ' : ''}${plural(differences.length, 'difference')}`;
   const unsettled = unsure.length ? `${plural(unsure.length, 'thing')} the configs cannot settle` : '';
   let headline = 'These two firewalls treat every packet the same, for the traffic compared.';
-  if (verdict === 'different') headline = `These two firewalls do not treat every packet the same: ${count}${unsettled ? `, and ${unsettled}` : ''}.`;
+  if (alone) headline = `${sentenceOfNothing}.${contexts ? ' Traffic between routing tables is not compared in this version.' : ''}`;
+  else if (verdict === 'different') headline = `These two firewalls do not treat every packet the same: ${count}${unsettled ? `, and ${unsettled}` : ''}.`;
   else if (context.unsettled || blockers.length) {
     const reason = unsure.length ? `${unsure[0].why[0]} (${plural(unsure.length, 'thing')})` : '';
     const blocked = blockers.length ? `${blockers[0]}${blockers.length > 1 ? `, and ${plural(blockers.length - 1, 'more reason')}` : ''}` : '';
