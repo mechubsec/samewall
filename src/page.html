@@ -73,6 +73,11 @@
   .blame { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; font-weight: 600; }
   .blame button { font: 600 14px/1.3 var(--mono); border: 2px solid var(--bad); text-align: left; }
   .blame button.q { border-color: var(--warn); border-style: dashed; }
+  .changed { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; width: 100%; font-size: 14px; }
+  .changed:empty { display: none; }
+  .changed pre { font-size: 13px; }
+  .blame .line-number { min-width: 52px; border-color: var(--control); }
+  .verdict .note { font-size: 14px; flex: 1 1 100%; font-weight: 600; }
   #detail { scroll-margin-top: 8px; }
   .verdict.same { border-color: var(--ok); } .verdict.same .big { color: var(--ok); }
   .verdict.different { border-color: var(--bad); } .verdict.different .big { color: var(--bad); }
@@ -81,6 +86,7 @@
   .wall .brick { flex: 1 1 150px; display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 52px; border: 2px solid transparent; border-radius: 2px; padding: 6px 10px; font: 500 14px/1.3 var(--mono); background: #005B5A; color: #fff; }
   .wall .brick.d { background: #B4232C; }
   .wall .brick.q { background: #FBBF24; color: #12151C; }
+  .wall .brick.n { background: #4B5563; border: 2px dashed #fff; }
   .brick .sign { font-size: 20px; font-weight: 700; }
   .wall .brick[aria-pressed="true"] { border-color: #fff; outline: 3px solid var(--text); outline-offset: 0; }
   .wall .brick:focus-visible { outline: 3px solid var(--text); outline-offset: 3px; }
@@ -176,13 +182,16 @@
     <div id="verdict" class="verdict">
       <h2 class="big"><span id="verdict-sign" aria-hidden="true"></span> <span id="verdict-word"></span></h2>
       <p id="headline"></p>
+      <p id="cut" class="note" hidden>Not every difference is listed: there are too many. Fix these and compare again.</p>
       <div id="blame" class="blame"></div>
+      <div id="changed" class="changed"></div>
+      <div id="line-view" class="changed"></div>
     </div>
 
     <section aria-labelledby="wall-title">
       <h2 id="wall-title">The wall</h2>
       <p>One brick for each rule in the old config. Choose a brick to see what happens to its traffic.</p>
-      <ul class="key"><li><b>=</b> same</li><li><b>≠</b> different</li><li><b>?</b> can’t tell</li></ul>
+      <ul class="key"><li><b>=</b> same</li><li><b>≠</b> different</li><li><b>?</b> can’t tell</li><li id="key-n"><b>–</b> not cleared: nothing names this rule, but it cannot be called the same</li></ul>
       <div class="wall" id="wall" role="group" aria-label="Old rules"></div>
       <p class="muted" id="tally"></p>
       <div id="added-block">

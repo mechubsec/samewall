@@ -6,10 +6,11 @@ const SIDES = ['left', 'right'];
 const VENDORS = { srx: 'Juniper SRX', fortigate: 'FortiGate', panos: 'PAN-OS', asa: 'Cisco ASA' };
 const VERDICTS = { same: ['=', 'Same'], different: ['≠', 'Different'], 'cannot-tell': ['?', 'Can’t tell'] };
 const KINDS = { opened: 'now allowed', closed: 'now blocked', changed: 'handled differently' };
-const WORDS = { d: ['≠', 'different'], q: ['?', 'can’t tell'], s: ['=', 'same'] };
+const WORDS = { d: ['≠', 'different'], q: ['?', 'can’t tell'], n: ['–', 'not cleared'], s: ['=', 'same'] };
 const QUOTE_LIMIT = 40;
 const ITEM_LIMIT = 20;
 const BLAME_LIMIT = 4;
+const LINE_LIMIT = 12; // changed line numbers offered per side
 const MANY = 60; // bricks get smaller and the wall scrolls past this many
 
 const state = { worker: null, map: new Map(), texts: { left: [], right: [] }, report: null, markdown: '', refocus: undefined };
@@ -61,7 +62,7 @@ function compare() {
   const request = { mapText: [...state.map].map(([left, right]) => `${left} = ${right ?? 'none'}`).join('\n') };
   for (const side of SIDES) {
     const text = $(`${side}-text`).value;
-    state.texts[side] = text.split(/\r?\n/);
+    state.texts[side] = text.split(/\r\n?|\n/);
     request[side] = { text, context: $(`${side}-context`).value || undefined };
     $(`${side}-info`).textContent = '';
     $(`${side}-info`).className = 'info';
@@ -133,6 +134,8 @@ function show(report) {
   $('verdict-word').textContent = word;
   $('headline').textContent = report.headline;
   showLinks(report);
+  showChanged(report);
+  $('cut').hidden = !report.cut;
   showWall(report);
   showRest(report);
   $('result').hidden = false;
@@ -210,22 +213,17 @@ function bricksOf(report) {
     }
     for (const brick of named) brick.items.push(entry);
   }
-  // A brick may only say "=" when the report leaves no room for that rule to be affected.
+  // A brick that no item names may only say "=" when the report leaves no room for that rule to be affected.
+  // "?" is for rules an item names; the others are "not cleared".
   let doubt = '';
-  if (report.verdict !== 'same' && !items.length) doubt = 'The result as a whole is not "same". See the reasons below.';
+  if (report.verdict !== 'same' && !items.length && !report.assumptions.length) doubt = 'The result as a whole is not "same", so this rule cannot be cleared.';
+  if (report.cut) doubt = 'Not every difference is listed, so this rule cannot be cleared.';
   if (report.blockers.length) doubt = 'Something could not be judged (see the reasons below), so this rule cannot be cleared.';
-  if (items.some(({ item }) => item.truncated)) doubt = 'A list in the report was cut short, so this rule cannot be cleared.';
-  if (report.links.some((row) => row.how === null)) doubt = 'A link is not paired, so this rule cannot be cleared.';
-  // shortcut: an unsure item names the rule with the condition, not the later rules its traffic falls through to;
-  // drop this when compare.js lists them in ruleIndexes.
-  const conditional = Math.min(...report.unsure.filter((item) => item.left.result.startsWith('depends on')).map((item) => item.left.ruleIndex ?? Infinity));
-  const below = 'Traffic can reach this rule when a condition on a rule above it is not met, so this rule cannot be cleared.';
   for (const brick of [...old.all, ...added]) {
-    const why = doubt || (brick.side === 'left' && brick.indexes.some((index) => index > conditional) ? below : '');
     if (brick.items.some((entry) => entry.sure)) brick.state = 'd';
-    else if (brick.items.length || why) brick.state = 'q';
-    else brick.state = 's';
-    brick.doubt = brick.items.length ? '' : why;
+    else if (brick.items.length) brick.state = 'q';
+    else brick.state = doubt ? 'n' : 's';
+    brick.doubt = brick.items.length ? '' : doubt;
   }
   return { old: old.all, added: [...added] };
 }
@@ -253,17 +251,20 @@ function showWall(report) {
   $('added').replaceChildren(...added.map(draw));
   $('added-block').hidden = !added.length;
   const count = (letter) => old.filter((brick) => brick.state === letter).length;
-  $('tally').textContent = `${old.length} old rules: ${count('s')} same, ${count('d')} different, ${count('q')} can’t tell.`;
-  const first = all.find((brick) => brick.state === 'd') ?? all.find((brick) => brick.state === 'q' && brick.items.length) ?? all.find((brick) => brick.state === 'q') ?? all[0];
+  const unclear = count('n') ? `, ${count('n')} not cleared` : '';
+  const assumed = report.assumptions.length && count('s') ? ' “Same” holds only if the assumptions below do.' : '';
+  $('tally').textContent = `${old.length} old ${old.length === 1 ? 'rule' : 'rules'}: ${count('s')} same, ${count('d')} different, ${count('q')} can’t tell${unclear}.${assumed}`;
+  $('key-n').hidden = !all.some((brick) => brick.state === 'n');
+  const first = all.find((brick) => brick.state === 'd') ?? all.find((brick) => brick.state === 'q' && brick.items.length) ?? all.find((brick) => brick.state === 'n') ?? all[0];
   if (first) select(first.button, first);
   else $('detail').replaceChildren();
-  showBlame(all);
+  showBlame(report, all);
 }
 
 const nameOf = (brick) => brick.rule?.name ?? 'no rule';
 
 // Next to the verdict: which rules are behind it, so nobody has to search the wall.
-function showBlame(all) {
+function showBlame(report, all) {
   const guilty = [...all.filter((brick) => brick.state === 'd'), ...all.filter((brick) => brick.state === 'q' && brick.items.length)];
   const links = guilty.slice(0, BLAME_LIMIT).map((brick) => {
     const [sign, word] = WORDS[brick.state];
@@ -280,8 +281,36 @@ function showBlame(all) {
     return button;
   });
   const more = guilty.length - links.length;
-  $('blame').replaceChildren(element('span', 'Rules behind it:'), ...links, ...(more ? [element('span', `and ${more} more on the wall`)] : []));
+  $('blame').replaceChildren(element('span', report.verdict === 'different' ? 'Rules behind it:' : 'Look at:'), ...links, ...(more ? [element('span', `and ${more} more on the wall`)] : []));
   $('blame').hidden = !guilty.length;
+}
+
+// For "can't tell" between configs of one vendor the report lists the line numbers that changed.
+function showChanged(report) {
+  $('line-view').replaceChildren();
+  const rows = SIDES.map((side) => {
+    const lines = report.changedLines?.[side] ?? [];
+    if (!lines.length) return null;
+    const name = side === 'left' ? 'Old' : 'New';
+    const buttons = lines.slice(0, LINE_LIMIT).map((number) => {
+      const button = element('button', String(number), 'line-number');
+      button.type = 'button';
+      button.setAttribute('aria-label', `Show line ${number} of the ${name.toLowerCase()} config`);
+      button.addEventListener('click', () => showLine(side, number));
+      return button;
+    });
+    const more = lines.length - buttons.length;
+    return group('div', 'blame', element('span', `${name} config, changed lines:`), ...buttons, more ? element('span', `and ${more} more`) : null);
+  }).filter(Boolean);
+  $('changed').replaceChildren(...rows);
+}
+
+function showLine(side, number) {
+  const first = Math.max(1, number - 2);
+  const shown = state.texts[side].slice(first - 1, number + 2).map((text, i) => `${first + i === number ? '>' : ' '} ${String(first + i).padStart(4)}  ${text}`);
+  const title = `${side === 'left' ? 'Old' : 'New'} config, line ${number}`;
+  $('line-view').replaceChildren(element('p', title), element('pre', shown.join('\n')));
+  say(`${title}: ${state.texts[side][number - 1]?.trim() ?? ''}`);
 }
 
 function quote(side, lines) {
@@ -305,16 +334,17 @@ function itemBlock({ item, sure }) {
   const facts = element('dl');
   const { example } = item;
   const rows = [
+    ['Why', (item.why ?? []).join('; ')],
+    ['When', (item.when ?? []).join(' or ')],
     ['From', `${item.sources.join(', ')} on ${item.from.join(', ')}`],
     ['To', `${item.destinations.join(', ')} on ${item.to.join(', ')}`],
     ['Service', item.services.join(', ')],
     ['Example packet', `${example.protocol} from ${example.source} port ${example.sourcePort} to ${example.destination} port ${example.destinationPort}, in on ${example.from}, out on ${example.to}`],
-    ['Depends on', (item.why ?? []).join(', ')],
   ];
   for (const [name, value] of rows) if (value) facts.append(element('dt', name), element('dd', value));
   const notes = [
-    !item.exact && 'The lists above are wider than the real set. The example packet is exact.',
-    item.truncated && 'The list of differences was cut short here.',
+    !item.exact && 'The lists above, read together, name more than is affected. The example packet is exact.',
+    item.truncated && 'A list above was shortened.',
     item.count > 1 && `This stands for ${item.count} cases with the same cause.`,
     item.unlikelySource && 'Unlikely source: the routes place these addresses behind another link.',
   ].filter(Boolean);

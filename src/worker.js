@@ -18,7 +18,10 @@ self.onmessage = ({ data }) => {
     });
     side = null;
     const onProgress = (progress) => self.postMessage({ type: 'progress', text: typeof progress === 'string' ? progress : '' });
-    const report = compareFirewalls(left, right, { mapText: data.mapText, onProgress });
+    // The texts give the report its changed line numbers; contexts changes what it says about routing tables.
+    const texts = { left: data.left.text, right: data.right.text };
+    const contexts = Boolean(data.left.context || data.right.context);
+    const report = compareFirewalls(left, right, { mapText: data.mapText, onProgress, texts, contexts });
     self.postMessage({ type: 'report', report, markdown: toMarkdown(report) });
   } catch (error) {
     self.postMessage({ type: 'error', side, message: String(error?.message ?? error), contexts: error?.contexts ?? [] });
