@@ -49,6 +49,19 @@
 - `system` settings elsewhere (DNS, FortiGuard, session helpers) are not read.
 - VRRP addresses are not added to the model; the interface is listed as not understood.
 
+## Passed over, though they can matter
+
+The report does not mention these. Each one acts on something samewall does not model.
+
+- Large packets: interface `mtu`, `mtu-override`, `tcp-mss`.
+- Rates and session counts: `per-ip-shaper`, `traffic-shaper`, shaping profiles, interface bandwidths without SD-WAN.
+- Live state: `fail-detect`, `link-down-access`, `bfd`, `link-monitor-exempt`. All links that are not switched off are taken to be up.
+- Later packets and replies: `anti-replay`, `firewall-session-dirty`, `deny-tcp-with-icmp`.
+- Which source port or pool address a session gets: `fixedport`, port ranges and block sizes of IP pools.
+- Which member of an aggregate carries a packet, link speed and media, `macaddr`, `arpforward`, `stp` and `stpforward`.
+- Proxy handling: `wanopt`, `webcache`.
+- Whether a tunnel comes up: `ike-*` settings.
+
 ## Assumptions about FortiOS that were not confirmed on a device
 
 - **Predefined services.** The table (ALL, ALL_TCP, ALL_UDP, ALL_ICMP, PING, HTTP, HTTPS, DNS, SSH, TELNET, SMTP,

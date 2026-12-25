@@ -112,8 +112,15 @@ With `D` as the set where the outcomes differ, over packets and conditions:
 | Answer | Rule |
 |---|---|
 | Different | the packets that are in `D` whatever the conditions are |
-| Can't tell | the packets that are in `D` for some values of the conditions, but not all |
+| Different, when … | the packets that are in `D` when exactly one shared real condition is true and the other real ones are false |
+| Can't tell | all other packets that are in `D` for some values of the conditions |
 | Same | `D` is empty |
+
+A **real** condition is true for some traffic and false for other traffic, independent of the others: an application, user or group, FQDN address, geography, feed, URL category, or a
+recurring schedule that is neither empty nor always. A condition that stands for something samewall does not know, such as an unread statement or a vendor default, is never real.
+All other conditions, the ones that are not real or not shared, must make no difference: the packet is in `D` whether they are true or false. "When" can also name a condition that must be false.
+The report names the condition: "Hosts in 10.1.10.0/24 can no longer reach any address on outside by tcp 443, when the application is facebook-base."
+"Different, when …" counts as "different" in the overall verdict. A difference that needs two real conditions at once stays "can't tell".
 
 Treating conditions as independent can turn "same" into "can't tell". It can never do the reverse.
 

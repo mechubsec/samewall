@@ -57,3 +57,13 @@ Input is the running config as XML of one firewall. On a Panorama-managed firewa
 - Path monitoring, zone protection, security profiles, QoS, decryption, DoS rules
   (each listed, including those that deny), NAT pool fallback, DNS rewrite
   and IPsec selectors are listed as not compared.
+
+## Passed over, though they can matter
+
+The report does not mention these. Each one acts on something samewall does not model.
+
+- Replies and inspection: `icmp-unreachable`, `disable-server-response-inspection`, log settings.
+- Load and failover: packet buffer protection, `net-inspection`, resource limits. All links that are not switched off are taken to be up, LACP and LLDP included.
+- Where a named condition gets its members: User-ID agents, group mapping, `vm-info-source`, DNS servers for FQDN objects.
+- Certificates and decryption settings: they act through decryption rules, which are listed as not compared.
+- `target` in Panorama rules: the merged config is taken to hold only the rules of this firewall.
