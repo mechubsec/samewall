@@ -1,0 +1,506 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { readSrx } from '../../src/readers/srx.js';
+import { sharedAppName } from '../../src/app-names.js';
+import { ANY4, ANY6, ReaderError, checkModel } from '../../src/model.js';
+import { formatRange, parseIp } from '../../src/ip.js';
+import { outcomeOf } from '../../src/oracle.js';
+
+const sample = (name) => fs.readFileSync(new URL(`../samples/${name}`, import.meta.url), 'utf8');
+const read = (text, options) => checkModel(readSrx(text, options));
+
+const BASE = `set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.2/29
+set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24
+set security zones security-zone untrust interfaces ge-0/0/0.0
+set security zones security-zone trust interfaces ge-0/0/1.0
+set security address-book global address lan 10.0.1.0/24
+`;
+const policy = (name, extra = '', match = 'source-address lan destination-address any application any', from = 'trust', to = 'untrust') => {
+  const head = `set security policies from-zone ${from} to-zone ${to} policy ${name}`;
+  return `${head} match ${match}\n${head} then permit\n${extra ? `${head} ${extra}\n` : ''}`;
+};
+const small = (more) => read(BASE + more);
+const rulesOf = (firewall) => firewall.stages[0].rules;
+const only = (more) => rulesOf(small(more))[0];
+
+const ranges = (list) => list.ranges.map((each) => (each.low === 0n && each.high === (each.family === 4 ? ANY4 : ANY6).high ? `any${each.family}` : formatRange(each))).join(' ');
+const services = ({ terms }) => terms.map((term) => {
+  if (term.protocol === 'any') return 'any';
+  if (term.icmp) return `${term.protocol}/icmp${term.icmp.type}`;
+  return `${term.protocol}${term.destinationPorts ? `/${term.destinationPorts.join('-')}` : ''}`;
+}).join(' ');
+const linesLess = (value) => JSON.stringify(value, (key, each) => (key === 'lines' ? undefined : typeof each === 'bigint' ? String(each) : each));
+
+const OFFICE = [
+  ['trust to untrust/block-kiosk', '10.1.10.200', 'any4', 'any', 'drop'],
+  ['trust to untrust/users-web', '10.1.10.0/24', 'any4', '6/80-80 6/443-443 17/443-443', 'permit'],
+  ['trust to untrust/users-dns-ntp', '10.1.10.0/24', 'any4', '6/53-53 17/53-53 17/123-123', 'permit'],
+  ['trust to untrust/users-ping', '10.1.10.0/24', 'any4', '1/icmp8', 'permit'],
+  ['trust to untrust/users-v6-web', '2001:db8:1:10::/64', 'any6', '6/443-443', 'permit'],
+  ['trust to dmz/block-kiosk', '10.1.10.200', 'any4', 'any', 'drop'],
+  ['trust to dmz/users-app', '10.1.10.0/24', '10.1.20.10', '6/22-22 6/443-443', 'permit'],
+  ['trust to dmz/users-files', '10.1.10.0/24', '10.1.20.20', '6/445-445', 'permit'],
+  ['trust to guest/block-kiosk', '10.1.10.200', 'any4', 'any', 'drop'],
+  ['trust to vpn/block-kiosk', '10.1.10.200', 'any4', 'any', 'drop'],
+  ['trust to vpn/users-hq', '10.1.10.0/24', '10.9.0.0/16', 'any', 'permit'],
+  ['dmz to untrust/servers-updates', '10.1.20.16/28', '198.51.100.0/24', '6/443-443', 'permit'],
+  ['guest to untrust/guest-web', '10.1.30.0/24', 'any4', '6/80-80 6/443-443 6/53-53 17/53-53', 'permit'],
+  ['untrust to dmz/web-in', 'any4', '10.1.20.10', '6/443-443', 'permit'],
+  ['untrust to dmz/admin-in', '198.51.100.128/26', '10.1.20.10', '6/22-22', 'permit'],
+  ['untrust to dmz/partner-ssh', '198.51.100.128/26', '10.1.20.20', '6/22-22', 'permit'],
+  ['vpn to dmz/hq-app', '10.9.0.0/16', '10.1.20.10', '6/443-443', 'permit'],
+  ['vpn to trust/hq-rdp', '10.9.5.0/24', '10.1.10.50-10.1.10.80', '6/3389-3389', 'permit'],
+];
+
+test('the sample office reads in full', () => {
+  const firewall = read(sample('office.srx.set'));
+  assert.equal(firewall.name, 'office-srx');
+  assert.deepEqual(firewall.notUnderstood, []);
+  assert.deepEqual(rulesOf(firewall).filter((rule) => rule.unread.length), []);
+  assert.deepEqual(firewall.links.map((link) => [link.name, link.zone, link.kind, link.addresses.length]), [
+    ['ge-0/0/0.0', 'untrust', 'port', 2], ['ge-0/0/1.0', 'trust', 'port', 2], ['ge-0/0/2.0', 'dmz', 'port', 1], ['ge-0/0/3.0', 'guest', 'port', 1], ['st0.0', 'vpn', 'tunnel', 0]]);
+  assert.deepEqual(firewall.routes.map((route) => [formatRange({ family: route.family, low: route.prefix.value, high: route.prefix.value }), route.prefix.length, route.out, route.nextHop]), [
+    ['0.0.0.0', 0, 'ge-0/0/0.0', '203.0.113.1'], ['10.9.0.0', 16, 'st0.0', null], ['::', 0, 'ge-0/0/0.0', '2001:db8:ffff::1']]);
+  const rules = rulesOf(firewall).filter((rule) => !rule.name.endsWith('destination)'));
+  assert.deepEqual(rules.map((rule) => [rule.name, ranges(rule.match.source), ranges(rule.match.destination), services(rule.match.services), rule.action]), OFFICE);
+  assert.deepEqual(rulesOf(firewall).filter((rule) => rule.name.endsWith('destination)')).map((rule) => [rule.name, rule.action, rule.match.dnat]), [
+    'web-in', 'admin-in', 'partner-ssh'].map((name) => [`untrust to dmz/${name} (untranslated destination)`, 'drop', 'none']));
+  assert.deepEqual(rules.at(-1).in, ['st0.0']);
+  assert.deepEqual(rules.at(-1).out, ['ge-0/0/1.0']);
+  assert.deepEqual(firewall.stages[0].otherwise, [{ in: 'any', out: 'any', action: 'drop' }]);
+});
+
+test('the sample office NAT: static first, then destination rules; static reverse before source NAT', () => {
+  const firewall = read(sample('office.srx.set'));
+  assert.deepEqual(firewall.dnat.map((rule) => [rule.name, rule.in.join(), ranges(rule.match.destination), services(rule.match.services),
+    rule.map.map((piece) => formatRange({ family: 4, low: piece.toLow, high: piece.toLow })).join(), rule.ports.map((piece) => `${piece.low}>${piece.toLow}`).join()]), [
+    ['one-to-one/files', 'ge-0/0/0.0', '203.0.113.4', 'any', '10.1.20.20', ''],
+    ['from-outside/web', 'ge-0/0/0.0', '203.0.113.3', '6/443-443', '10.1.20.10', '443>443'],
+    ['from-outside/admin', 'ge-0/0/0.0', '203.0.113.3', '6/8443-8443', '10.1.20.10', '8443>22'],
+  ]);
+  assert.deepEqual(firewall.snat.map((rule) => [rule.name, rule.in === 'any' ? 'any' : rule.in.join(), rule.out.join(), ranges(rule.match.source), rule.to.kind]), [
+    ['one-to-one/files reverse', 'any', 'ge-0/0/0.0', '10.1.20.20', 'mapped'],
+    ['to-outside/hide', 'ge-0/0/1.0,ge-0/0/2.0,ge-0/0/3.0', 'ge-0/0/0.0', 'any4', 'egress-address'],
+  ]);
+  assert.equal(formatRange({ family: 4, low: firewall.snat[0].to.map[0].toLow, high: firewall.snat[0].to.map[0].toLow }), '203.0.113.4');
+  assert.deepEqual(firewall.notCompared, []);
+});
+
+test('curly, CRLF, a byte order mark and a CLI prompt read the same as clean set text', () => {
+  const clean = linesLess(read(sample('office.srx.set')));
+  const curly = linesLess(read(sample('office.srx.conf')));
+  assert.equal(curly, clean);
+  const dirty = `\uFEFFadmin@office-srx> show configuration | display set\r\n${sample('office.srx.set').replace(/\n/g, '\r\n')}\r\n{primary:node0}\r\nadmin@office-srx> `;
+  assert.equal(linesLess(read(dirty)), clean);
+});
+
+test('the wrong thing pasted is an error, never an empty firewall', () => {
+  const curly = sample('office.srx.conf');
+  for (const text of ['', 'Dec 24 10:00:01 host sshd[12]: session opened', 'set system host-name a', curly.slice(0, curly.length / 2)]) {
+    assert.throws(() => readSrx(text), ReaderError, text.slice(0, 40));
+  }
+  assert.throws(() => readSrx(curly.slice(0, curly.length / 2)), /cut off/);
+});
+
+test('zone pair rules come before global rules, and dynamic applications last in their context', () => {
+  const firewall = small(`set security policies global policy everyone match source-address any destination-address any application any
+set security policies global policy everyone then deny
+${policy('apps', '', 'source-address any destination-address any application any dynamic-application junos:HTTPS')}${policy('web')}set security policies default-policy permit-all
+`);
+  assert.deepEqual(rulesOf(firewall).map((rule) => rule.name), ['trust to untrust/web', 'trust to untrust/apps', 'global/everyone']);
+  assert.deepEqual(rulesOf(firewall)[1].match.conditions, [[{ key: 'app:https', label: 'application https', shared: true, assumption: true, lines: [8, 9] }]]);
+  const zoned = ['ge-0/0/0.0', 'ge-0/0/1.0'];
+  assert.deepEqual(rulesOf(firewall)[2].in.slice().sort(), zoned);
+  assert.deepEqual(firewall.stages[0].otherwise.map((each) => [each.in === 'any' ? 'any' : each.in.slice().sort(), each.action]), [[zoned, 'permit'], ['any', 'drop']]);
+});
+
+test('a routing-only interface is outside what global rules and a permit-all default cover', () => {
+  const firewall = small(`set interfaces ge-0/0/5 unit 0 family inet address 10.0.5.1/24
+set security policies global policy all match source-address any destination-address any application any
+set security policies global policy all then permit
+`);
+  assert.equal(rulesOf(firewall)[0].in.includes('ge-0/0/5.0'), false);
+});
+
+test('conditions: FQDN, unknown application name, custom dynamic application, user, URL category, schedule', () => {
+  const rule = only(`set security address-book global address site dns-name Updates.Example.com
+set schedulers scheduler night daily start-time 22:00 stop-time 23:00
+set system time-zone Europe/Oslo
+${policy('p', 'scheduler-name night', 'source-address lan destination-address site application junos-https dynamic-application my-app source-identity corp\\\\staff url-category Enhanced_Games')}`);
+  assert.deepEqual(rule.match.destination.conditions.map(({ key, shared, assumption }) => [key, shared, assumption]), [['fqdn:updates.example.com', true, true]]);
+  const [[app], [category], [user], [schedule]] = rule.match.conditions;
+  assert.match(app.key, /^srx:app:my-app:/);
+  assert.equal(app.shared, true);
+  assert.match(category.key, /^srx:url-category:Enhanced_Games:/);
+  assert.equal(user.key, 'srx:user:corp\\\\staff');
+  assert.deepEqual([schedule.key, schedule.shared, schedule.assumption], ['schedule:daily=22:00-23:00', true, true]);
+  assert.deepEqual(rule.unread, []);
+});
+
+test('schedules are written the way every reader writes them', () => {
+  const keys = (body) => {
+    const rule = only(`${body.map((each) => `set schedulers scheduler s ${each}\n`).join('')}${policy('p', 'scheduler-name s')}`);
+    assert.deepEqual(rule.unread, []);
+    return rule.match.conditions.map(([each]) => each.key);
+  };
+  assert.deepEqual(keys(['monday start-time 9:00 stop-time 17:00', 'friday start-time 13:00:00 stop-time 17:00', 'friday start-time 08:00 stop-time 12:00']),
+    ['schedule:weekly friday=08:00-12:00,13:00-17:00;monday=09:00-17:00']);
+  assert.deepEqual(keys(['daily start-time 09:00 stop-time 17:00', 'sunday exclude']),
+    ['schedule:weekly friday=09:00-17:00;monday=09:00-17:00;saturday=09:00-17:00;thursday=09:00-17:00;tuesday=09:00-17:00;wednesday=09:00-17:00']);
+  assert.deepEqual(keys(['start-date 2026-12-24.09:00 stop-date 2026-12-25.09:00']), ['schedule:once=2026/12/24@09:00-2026/12/25@09:00']);
+  assert.deepEqual(keys(['daily all-day']), []);
+  assert.match(keys(['daily start-time 22:00 stop-time 06:00'])[0], /^srx:schedule:/);
+});
+
+test('predefined applications, application sets and custom terms', () => {
+  const rule = only(`set applications application two term a protocol udp destination-port 5000-5001
+set applications application two term b protocol icmp icmp-type 8
+set applications application-set mine application two
+set applications application-set mine application junos-smb-session
+${policy('p', '', 'source-address lan destination-address any application [ mine junos-cifs junos-ping ]')}`);
+  assert.equal(services(rule.match.services), '17/5000-5001 1/icmp8 6/445-445 6/139-139 6/445-445 1');
+  assert.deepEqual(rule.unread, []);
+});
+
+test('predefined applications are those of Junos 23.4R2', () => {
+  const read = (name) => {
+    const rule = only(policy('p', '', `source-address lan destination-address any application ${name}`));
+    return [rule.unread.length ? 'unread' : services(rule.match.services), ...rule.match.services.conditions.map((each) => each.key)];
+  };
+  assert.deepEqual(read('junos-smtps'), ['6/587-587 6/465-465']);
+  assert.deepEqual(read('junos-ping'), ['1']);
+  assert.deepEqual(read('junos-pingv6'), ['58']);
+  assert.deepEqual(read('junos-icmp-ping'), ['1/icmp8']);
+  assert.deepEqual(read('junos-netbios-session'), ['6/139-139']);
+  assert.deepEqual(read('junos-smb-session'), ['6/445-445']);
+  assert.deepEqual(read('junos-vnc'), ['6/5800-5800 6/5900-5900']);
+  assert.deepEqual(read('junos-ms-rpc-tcp'), ['6/135-135']);
+  assert.deepEqual(read('junos-ms-rpc-epm'), ['', 'srx:rpc:6 uuid e1af8308-5d1f-11c9-91a4-08002b14a0fa']);
+  assert.deepEqual(read('junos-sun-rpc-nfs'), ['6/111-111 17/111-111', 'srx:rpc:6 program 100000', 'srx:rpc:17 program 100000',
+    'srx:rpc:6 program 100003', 'srx:rpc:17 program 100003']);
+  assert.deepEqual(read('any'), ['any']);
+  assert.deepEqual(read('junos-snmp'), ['unread']);
+  assert.deepEqual(read('junos-persistent-nat'), ['unread']);
+});
+
+test('app names are shared only where the table is certain', () => {
+  assert.equal(sharedAppName('srx', 'junos:HTTPS'), 'https');
+  assert.equal(sharedAppName('fortigate', 'HTTPS'), 'https');
+  assert.equal(sharedAppName('panos', 'ssl'), 'https');
+  assert.equal(sharedAppName('panos', 'web-browsing'), 'http');
+  assert.equal(sharedAppName('srx', 'constructor'), null);
+  assert.equal(sharedAppName('fortigate', 'Box'), null);
+});
+
+test('a name the config does not define, or a statement nobody knows, leaves the rule unread', () => {
+  const cases = [
+    policy('p', '', 'source-address nowhere destination-address any application any'),
+    policy('p', '', 'source-address lan destination-address any application junos-snmp'),
+    policy('p', '', 'source-address lan destination-address any application constructor'),
+    policy('p', '', 'source-address __proto__ destination-address any application any'),
+    policy('p', 'match shiny-new-criterion x'),
+    policy('p', 'then permit tunnel ipsec-vpn hq'),
+    policy('p', 'then permit application-services uac-policy'),
+    policy('p', 'scheduler-name never'),
+    `set security address-book global address odd shiny 1\n${policy('p', '', 'source-address odd destination-address any application any')}`,
+    `set applications application odd protocol tcp shiny 1\n${policy('p', '', 'source-address lan destination-address any application odd')}`,
+    'set security policies from-zone trust to-zone untrust policy p match source-address any\n',
+  ];
+  for (const text of cases) assert.ok(only(text).unread.length > 0, text);
+});
+
+test('names with Markdown or HTML stay text', () => {
+  const firewall = small(`set security address-book global address "<b>*x*</b>" 10.0.9.0/24
+set security address-book global address __proto__ 10.0.8.0/24
+${policy('"<img src=x>|@everyone"', '', 'source-address [ "<b>*x*</b>" __proto__ ] destination-address any application any')}`);
+  assert.equal(rulesOf(firewall)[0].name, 'trust to untrust/<img src=x>|@everyone');
+  assert.equal(ranges(rulesOf(firewall)[0].match.source), '10.0.9.0/24 10.0.8.0/24');
+});
+
+test('unread keys are equal only when the rule and every definition are the same', () => {
+  const unread = (more) => only(more).unread[0].key;
+  const rule = policy('p', 'match shiny x');
+  assert.equal(unread(rule), unread(rule));
+  assert.notEqual(unread(rule), unread(policy('p', 'match shiny x', 'source-address any destination-address any application any')));
+  assert.notEqual(unread(rule), unread(`set security address-book global address other 10.0.7.0/24\n${rule}`));
+  assert.equal(unread(rule), unread(`${rule}${policy('q')}`));
+});
+
+test('statements outside rules that are not understood are listed with their scope', () => {
+  const scopes = (text) => small(text).notUnderstood.map((each) => each.scope);
+  assert.deepEqual(scopes('set interfaces ge-0/0/1 unit 0 family inet shiny'), ['links']);
+  assert.deepEqual(scopes('set security zones security-zone trust shiny'), ['links']);
+  assert.deepEqual(scopes('set routing-options static route 10.5.0.0/16 next-table other.inet.0'), ['routes', 'routes']);
+  assert.deepEqual(scopes('set routing-options static route 10.5.0.0/16 next-hop 192.0.2.99'), ['routes']);
+  assert.deepEqual(scopes('set security nat shiny'), ['nat']);
+  assert.deepEqual(scopes('set security shiny on'), ['policy']);
+  assert.deepEqual(scopes('set shiny on'), ['policy']);
+  assert.deepEqual(scopes('set security forwarding-options family inet6 mode shiny'), ['policy']);
+  assert.deepEqual(scopes('set interfaces ge-0/0/1 unit 0 family shiny'), ['links']);
+  assert.deepEqual(scopes('set security nat source rule-set r from zone trust shiny'), ['nat', 'nat']);
+  assert.deepEqual(scopes('set apply-groups extra\nset groups extra security policies default-policy permit-all'), ['policy']);
+  assert.deepEqual(scopes('set apply-groups node0\nset groups node0 system host-name a'), []);
+  assert.deepEqual(scopes(policy('p', '', undefined, 'trust', 'nowhere')), ['policy']);
+});
+
+test('excluded addresses negate the list', () => {
+  const rule = only(policy('p', 'match source-address-excluded'));
+  assert.equal(rule.match.source.negated, true);
+  assert.equal(ranges(rule.match.source), '10.0.1.0/24');
+});
+
+test('source NAT: pools, off, and the more specific rule set first', () => {
+  const firewall = small(`set security nat source pool out address 203.0.113.4/32 to address 203.0.113.5/32
+set security nat source rule-set by-zone from zone trust
+set security nat source rule-set by-zone to zone untrust
+set security nat source rule-set by-zone rule all match source-address 0.0.0.0/0
+set security nat source rule-set by-zone rule all then source-nat pool out
+set security nat source rule-set by-port from interface ge-0/0/1.0
+set security nat source rule-set by-port to zone untrust
+set security nat source rule-set by-port rule skip match destination-address 192.0.2.0/24
+set security nat source rule-set by-port rule skip then source-nat off
+`);
+  assert.deepEqual(firewall.snat.map((rule) => [rule.name, rule.to.kind, rule.to.ranges.map(formatRange).join(), rule.match.destinationView]), [
+    ['by-port/skip', 'none', '', 'translated'], ['by-zone/all', 'pool', '203.0.113.4/31', 'translated']]);
+  assert.match(firewall.snat[1].match.conditions[0][0].key, /^srx:nat-fallthrough:srx:/);
+  assert.deepEqual(firewall.notCompared.map((each) => each.what.slice(0, 31)), ['proxy ARP: NAT uses 203.0.113.4']);
+});
+
+test('static NAT maps a whole prefix and its ports both ways', () => {
+  const firewall = small(`set security nat static rule-set s from zone untrust
+set security nat static rule-set s rule r match destination-address 192.0.2.0/28
+set security nat static rule-set s rule r match destination-port 8000 to 8001
+set security nat static rule-set s rule r then static-nat prefix 10.0.1.16/28
+set security nat static rule-set s rule r then static-nat prefix mapped-port 80 to 81
+`);
+  const [forward] = firewall.dnat;
+  assert.deepEqual(forward.ports, [{ low: 8000n, high: 8001n, toLow: 80n }]);
+  assert.equal(forward.map[0].high - forward.map[0].low, 15n);
+  assert.deepEqual(firewall.snat[0].match.services.terms.map((term) => [term.protocol, term.sourcePorts]), [[6, [80, 81]], [17, [80, 81]], [132, [80, 81]]]);
+  assert.deepEqual(forward.unread, []);
+});
+
+test('NAT the reader cannot express is unread', () => {
+  const firewall = small(`set security nat destination pool many address 10.0.1.10/32 to address 10.0.1.12/32
+set security nat destination rule-set d from zone untrust
+set security nat destination rule-set d rule balance match destination-address 192.0.2.1/32
+set security nat destination rule-set d rule balance then destination-nat pool many
+set security nat destination rule-set d rule missing match destination-address 192.0.2.2/32
+set security nat destination rule-set d rule missing then destination-nat pool nothing
+set security nat static rule-set s from zone untrust
+set security nat static rule-set s rule six match destination-address 192.0.2.3/32
+set security nat static rule-set s rule six then static-nat inet
+`);
+  assert.deepEqual(firewall.dnat.map((rule) => [rule.name, rule.unread.length > 0]), [['s/six', true], ['d/balance', true], ['d/missing', true]]);
+  assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.shared, each.key.startsWith('srx:')]), Array(4).fill(['nat', true, true]));
+});
+
+test('IPv6 is dropped unless in flow mode; with no statement it depends on the platform', () => {
+  const v6 = 'set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:1::1/64\n';
+  const first = (mode) => rulesOf(small(v6 + mode + policy('p')))[0];
+  assert.deepEqual([first('set security forwarding-options family inet6 mode drop\n').action, first('set security forwarding-options family inet6 mode drop\n').match.families], ['drop', [6]]);
+  assert.deepEqual(first('').match.conditions.map(([each]) => each.key), ['srx:ipv6-mode-default']);
+  assert.equal(first('set security forwarding-options family inet6 mode flow-based\n').name, 'trust to untrust/p');
+  assert.throws(() => small('set security forwarding-options family inet mode packet-based\n'), /packet mode/);
+});
+
+test('routes: discard, tunnel, preference, and what makes a route table uncertain', () => {
+  const firewall = small(`set routing-options static route 10.8.0.0/16 discard
+set routing-options static route 10.9.0.0/16 qualified-next-hop 203.0.113.1 preference 7
+set interfaces ge-0/0/2 unit 0 family inet dhcp
+set protocols ospf area 0 interface ge-0/0/1.0
+`);
+  assert.deepEqual(firewall.routes.map((route) => [route.out, route.nextHop, route.preference]), [['drop', null, 5], ['ge-0/0/0.0', '203.0.113.1', 7]]);
+  assert.deepEqual(firewall.learnsRoutes, { yes: true, why: 'DHCP or a negotiated address, OSPF' });
+  assert.equal(firewall.links.find((link) => link.name === 'ge-0/0/2.0').dynamicAddress, true);
+});
+
+test('an interface filter is a stage of its own, and filter-based forwarding steers traffic', () => {
+  const firewall = small(`set interfaces ge-0/0/1 unit 0 family inet filter input pbr
+set firewall family inet filter pbr term a then routing-instance other
+`);
+  assert.equal(firewall.stages.length, 2);
+  assert.deepEqual(firewall.stages[1].rules.map((rule) => [rule.name, rule.in, rule.unread.length]), [['filter pbr on ge-0/0/1.0 input', ['ge-0/0/1.0'], 1]]);
+  assert.equal(firewall.steersTraffic.yes, true);
+});
+
+test('routing instances and logical systems: the user picks one', () => {
+  const instances = `${BASE}set routing-instances blue instance-type virtual-router
+set routing-instances blue interface ge-0/0/1.0
+`;
+  assert.throws(() => readSrx(instances), (error) => error instanceof ReaderError && error.contexts.join() === 'default,blue');
+  assert.deepEqual(read(instances, { context: 'blue' }).links.map((link) => link.name), ['ge-0/0/1.0']);
+  assert.deepEqual(read(instances, { context: 'default' }).links.map((link) => link.name), ['ge-0/0/0.0']);
+  assert.throws(() => readSrx(instances, { context: 'red' }), /no context red/);
+  const systems = `${BASE}set logical-systems a interfaces ge-0/0/2 unit 1 family inet address 10.0.2.1/24
+set logical-systems a security zones security-zone inside interfaces ge-0/0/2.1
+`;
+  assert.throws(() => readSrx(systems), (error) => error.contexts.join() === 'default,a');
+  assert.deepEqual(read(systems, { context: 'a' }).links.map((link) => link.name), ['ge-0/0/2.1']);
+});
+
+test('what is not compared is named', () => {
+  const firewall = small(`set security zones security-zone trust host-inbound-traffic system-services ssh
+${policy('p', 'then permit application-services idp-policy strict')}${policy('q', 'then log session-init')}`);
+  assert.deepEqual(firewall.notCompared.map((each) => each.what).sort(), ['inspection profiles on rule trust to untrust/p', 'logging', 'traffic to the firewall itself (host-inbound-traffic)']);
+});
+
+// ---------------------------------------------------------------- packets
+
+const office = read(sample('office.srx.set'));
+const ids = new Map(office.links.map((link, id) => [link.name, id]));
+const PORTS = { outside: 'ge-0/0/0.0', users: 'ge-0/0/1.0', servers: 'ge-0/0/2.0', guest: 'ge-0/0/3.0', vpn: 'st0.0' };
+const send = (from, source, destination, protocol, destinationPort) => outcomeOf(office, 'left', ids, {
+  ingress: ids.get(PORTS[from]), egress: 0, family: parseIp(source).family, protocol, source: parseIp(source).value, sourcePort: protocol === 1 ? 0 : 40000,
+  destination: parseIp(destination).value, destinationPort, conditions: new Map(),
+});
+const verdict = (...packet) => {
+  const { outcome, rule } = send(...packet);
+  return [outcome.kind, rule?.split('/')[1] ?? null];
+};
+
+// Per rule: a packet it decides, and a near miss that must not be decided the same way.
+const PACKETS = [
+  ['block-kiosk', ['users', '10.1.10.200', '198.51.100.7', 6, 80], ['drop', 'block-kiosk'], ['users', '10.1.10.201', '198.51.100.7', 6, 80], ['forward', 'users-web']],
+  ['users-web', ['users', '10.1.10.5', '192.0.2.9', 17, 443], ['forward', 'users-web'], ['users', '10.1.10.5', '192.0.2.9', 17, 80], ['drop', null]],
+  ['users-dns-ntp', ['users', '10.1.10.5', '192.0.2.9', 6, 53], ['forward', 'users-dns-ntp'], ['users', '10.1.10.5', '192.0.2.9', 6, 123], ['drop', null]],
+  ['users-ping', ['users', '10.1.10.5', '192.0.2.9', 1, 8 * 256], ['forward', 'users-ping'], ['users', '10.1.10.5', '192.0.2.9', 1, 13 * 256], ['drop', null]],
+  ['users-app', ['users', '10.1.10.5', '10.1.20.10', 6, 22], ['forward', 'users-app'], ['users', '10.1.10.5', '10.1.20.11', 6, 22], ['drop', null]],
+  ['users-files', ['users', '10.1.10.5', '10.1.20.20', 6, 445], ['forward', 'users-files'], ['users', '10.1.10.5', '10.1.20.20', 6, 139], ['drop', null]],
+  ['users-hq', ['users', '10.1.10.5', '10.9.1.1', 17, 9999], ['forward', 'users-hq'], ['users', '10.1.11.5', '10.9.1.1', 17, 9999], ['drop', null]],
+  ['users-v6-web', ['users', '2001:db8:1:10::5', '2001:db8:99::1', 6, 443], ['forward', 'users-v6-web'], ['users', '2001:db8:1:10::5', '2001:db8:99::1', 6, 80], ['drop', null]],
+  ['servers-updates', ['servers', '10.1.20.20', '198.51.100.7', 6, 443], ['forward', 'servers-updates'], ['servers', '10.1.20.10', '198.51.100.7', 6, 443], ['drop', null]],
+  ['guest-web', ['guest', '10.1.30.5', '192.0.2.9', 17, 53], ['forward', 'guest-web'], ['guest', '10.1.30.5', '10.1.10.5', 17, 53], ['drop', null]],
+  ['web-in', ['outside', '192.0.2.9', '203.0.113.3', 6, 443], ['forward', 'web-in'], ['outside', '192.0.2.9', '203.0.113.3', 6, 80], ['same-link', null]],
+  ['admin-in', ['outside', '198.51.100.130', '203.0.113.3', 6, 8443], ['forward', 'admin-in'], ['outside', '198.51.100.1', '203.0.113.3', 6, 8443], ['drop', null]],
+  ['partner-ssh', ['outside', '198.51.100.130', '203.0.113.4', 6, 22], ['forward', 'partner-ssh'], ['outside', '198.51.100.130', '203.0.113.4', 6, 23], ['drop', null]],
+  ['hq-app', ['vpn', '10.9.1.1', '10.1.20.10', 6, 443], ['forward', 'hq-app'], ['vpn', '10.9.1.1', '10.1.20.10', 6, 22], ['drop', null]],
+  ['hq-rdp', ['vpn', '10.9.5.1', '10.1.10.80', 6, 3389], ['forward', 'hq-rdp'], ['vpn', '10.9.5.1', '10.1.10.81', 6, 3389], ['drop', null]],
+];
+
+test('office packets: each rule is hit, and a near miss is not', () => {
+  assert.equal(PACKETS.length, 15);
+  for (const [name, hit, expected, miss, otherwise] of PACKETS) {
+    assert.deepEqual(verdict(...hit), expected, `${name} hit`);
+    assert.deepEqual(verdict(...miss), otherwise, `${name} miss`);
+  }
+});
+
+test('office packets: an outside packet straight to a private server address is dropped', () => {
+  assert.deepEqual(verdict('outside', '192.0.2.9', '10.1.20.10', 6, 443), ['drop', 'web-in (untranslated destination)']);
+  assert.deepEqual(verdict('outside', '198.51.100.130', '10.1.20.20', 6, 22), ['drop', 'partner-ssh (untranslated destination)']);
+});
+
+// ---------------------------------------------------------------- review, fix round 1
+
+test('source NAT rule sets rank by destination context first, then source', () => {
+  const contexts = [['interface', 'ge-0/0/1.0', 'ge-0/0/0.0'], ['zone', 'trust', 'untrust'], ['routing-instance', 'default', 'default']];
+  const sets = contexts.flatMap(([fromType, from]) => contexts.map(([toType, , to]) => ({ fromType, from, toType, to })));
+  const text = [...sets].reverse().map(({ fromType, from, toType, to }) => {
+    const set = `set security nat source rule-set ${fromType}.${toType}`;
+    return `${set} from ${fromType} ${from}\n${set} to ${toType} ${to}\n${set} rule r match source-address 0.0.0.0/0\n${set} rule r then source-nat off\n`;
+  }).join('');
+  const order = [...new Set(small(text).snat.map((rule) => rule.name.split('/')[0]))];
+  assert.deepEqual(order, [
+    'interface.interface', 'zone.interface', 'routing-instance.interface',
+    'interface.zone', 'zone.zone', 'routing-instance.zone',
+    'interface.routing-instance', 'zone.routing-instance', 'routing-instance.routing-instance']);
+});
+
+test('every form of APBR steers traffic, and its key changes with what it refers to', () => {
+  const apbr = (target) => `set security advance-policy-based-routing profile p rule r then routing-instance ${target}
+set security advance-policy-based-routing from-zone trust policy a match source-address any destination-address any application any
+set security advance-policy-based-routing from-zone trust policy a then application-services advance-policy-based-routing-profile p
+`;
+  assert.equal(small(apbr('isp2')).steersTraffic.yes, true);
+  assert.notEqual(small(apbr('isp2')).steersTraffic.key, small(apbr('isp3')).steersTraffic.key);
+  assert.equal(small(policy('p', 'then permit application-services advance-policy-based-routing-profile x')).steersTraffic.yes, true);
+});
+
+test('a forwarding table filter is not understood and steers traffic', () => {
+  for (const head of ['set forwarding-options', 'set routing-instances blue forwarding-options']) {
+    const firewall = small(`${head} family inet filter input X\nset firewall family inet filter X term a then discard\n`);
+    assert.deepEqual(firewall.notUnderstood.map((each) => each.scope), ['policy'], head);
+    assert.equal(firewall.steersTraffic.yes, true, head);
+  }
+});
+
+test('a traffic selector is a route into its tunnel', () => {
+  const vpn = (remote) => `set interfaces st0 unit 0 family inet
+set security zones security-zone vpn interfaces st0.0
+set security ipsec vpn v bind-interface st0.0
+set security ipsec vpn v traffic-selector t local-ip 10.0.1.0/24
+set security ipsec vpn v traffic-selector t remote-ip ${remote}
+`;
+  assert.deepEqual(small(vpn('10.9.0.0/16')).routes.map((route) => [formatRange({ family: 4, low: route.prefix.value, high: route.prefix.value }), route.prefix.length, route.out, route.nextHop, route.preference]),
+    [['10.9.0.0', 16, 'st0.0', null, 5]]);
+  const everything = small(vpn('0.0.0.0/0'));
+  assert.deepEqual([everything.routes, everything.notUnderstood.map((each) => each.scope)], [[], ['routes']]);
+});
+
+test('members of an address set are looked up in the set own book', () => {
+  const rule = only(`set security address-book global address web 10.9.9.10/32
+set security address-book global address-set G address web
+set security address-book B address web 10.9.9.20/32
+set security address-book B attach zone untrust
+${policy('p', '', 'source-address lan destination-address G application any')}`);
+  assert.equal(ranges(rule.match.destination), '10.9.9.10');
+});
+
+test('the same statement in another place is another question', () => {
+  const curly = (first) => {
+    const body = (name, grouped) => `policy ${name} { ${grouped ? 'apply-groups G; ' : ''}match { source-address any; destination-address any; application any; } then { permit; } }`;
+    return `interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } }
+security { zones { security-zone trust { interfaces { ge-0/0/1.0; } } }
+ policies { from-zone trust to-zone trust { ${body('a', first === 'a')} ${body('b', first === 'b')} } } }`;
+  };
+  const key = (text) => read(text).notUnderstood[0].key;
+  assert.notEqual(key(curly('a')), key(curly('b')));
+});
+
+test('NAT fall-through is a condition only where both rule sets reach, keyed by both', () => {
+  const nat = (match) => `set interfaces ge-0/0/2 unit 0 family inet address 10.0.2.1/24
+set security zones security-zone trust interfaces ge-0/0/2.0
+set security nat source rule-set wide from zone trust
+set security nat source rule-set wide to zone untrust
+set security nat source rule-set wide rule all match source-address 0.0.0.0/0
+set security nat source rule-set wide rule all then source-nat interface
+set security nat source rule-set narrow from interface ge-0/0/1.0
+set security nat source rule-set narrow to zone untrust
+set security nat source rule-set narrow rule skip match destination-address ${match}
+set security nat source rule-set narrow rule skip then source-nat off
+`;
+  const wide = (match) => small(nat(match)).snat.filter((rule) => rule.name.startsWith('wide/'));
+  assert.deepEqual(wide('192.0.2.0/24').map((rule) => [rule.in.join(), rule.match.conditions.length]), [['ge-0/0/2.0', 0], ['ge-0/0/1.0', 1]]);
+  const key = (match) => wide(match)[1].match.conditions[0][0].key;
+  assert.notEqual(key('192.0.2.0/24'), key('198.51.100.0/24'));
+});
+
+test('minor review findings', () => {
+  // junos-host next to a real zone does not remove the rule.
+  assert.deepEqual(rulesOf(small('set security policies global policy g match source-address any destination-address any application any to-zone [ junos-host untrust ]\nset security policies global policy g then deny\n')).map((rule) => rule.name), ['global/g']);
+  // Edit commands are not a config.
+  assert.throws(() => small('delete security policies\n'), ReaderError);
+  // What Junos would not commit still keeps the rule in the key.
+  const ghost = (action) => small(`set security policies from-zone ghost to-zone trust policy p match source-address any destination-address any application any\nset security policies from-zone ghost to-zone trust policy p then ${action}\n`).notUnderstood[0].key;
+  assert.notEqual(ghost('permit'), ghost('deny'));
+  const loop = only(`set security address-book global address-set A address-set B
+set security address-book global address-set B address-set A
+${policy('p', '', 'source-address A destination-address any application any')}`);
+  assert.ok(loop.unread.length > 0);
+  // A policy may be called what the drop rule would be called.
+  assert.doesNotThrow(() => small(`${policy('p', 'then permit destination-address drop-untranslated')}${policy('"p (untranslated destination)"')}`));
+  for (const text of ['set security flow advanced-options drop-matching-link-local-address', 'set security softwires map-e x confidentiality',
+    'set services web-proxy secure-proxy p', 'set event-options policy p then change-configuration commands x', 'set interfaces ge-0/0/1 unit 0 family inet targeted-broadcast forward-only']) {
+    assert.ok(small(`${text}\n`).notUnderstood.length > 0, text);
+  }
+  assert.deepEqual(small('set security alg sip disable\n').notCompared.map((each) => each.what), ['ALG settings']);
+  const category = (site) => only(`set security content-security custom-objects url-pattern L value ${site}\n${policy('p', 'match url-category C')}`).match.conditions[0][0].key;
+  assert.notEqual(category('a.example'), category('b.example'));
+});
+
+test('a schedule says that the clock is not compared', () => {
+  const firewall = small(`set system time-zone Europe/Oslo\nset schedulers scheduler s daily all-day\n${policy('p', 'scheduler-name s')}`);
+  assert.deepEqual(firewall.notCompared, [{ what: 'the clock and time zone, which decide when schedules apply', lines: [6] }]);
+});
