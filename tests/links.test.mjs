@@ -13,10 +13,10 @@ const firewall = (vendor, links, rules = []) => ({
 const rows = (table) => table.rows.map(({ left, right, how }) => [left, right, how]);
 const pair = (left, right, mapText = '') => pairLinks(left, right, parseMap(mapText).entries);
 
-test('parseMap reads pairs and none, and lists bad lines', () => {
+test('parseMap reads pairs and none, and lists bad lines by number', () => {
   const { entries, problems } = parseMap('\uFEFF# old = new\r\nport1 = ge-0/0/0.0\r\n\r\nwan2=none\r\nnonsense\r\na = b = c\r\nnone = x\r\n');
   assert.deepEqual(entries, [{ left: 'port1', right: 'ge-0/0/0.0', line: 2 }, { left: 'wan2', right: null, line: 4 }]);
-  assert.deepEqual(problems, [{ line: 5, text: 'nonsense' }, { line: 6, text: 'a = b = c' }, { line: 7, text: 'none = x' }]);
+  assert.deepEqual(problems, [{ line: 5 }, { line: 6 }, { line: 7 }]);
 });
 
 test('pairs by map, then by equal connected subnet across vendors, with both id maps', () => {
@@ -74,7 +74,7 @@ test('a bad map line is a problem, and its links are not paired another way', ()
   const left = () => firewall('srx', [link('a', ['10.0.0.1/24']), link('b', ['10.1.0.1/24'])]);
   const unknown = pair(left(), left(), 'a = typo');
   assert.deepEqual(rows(unknown), [['a', null, null], ['b', 'b', 'name'], [null, 'a', null]]);
-  assert.deepEqual(unknown.problems, ['line 1 of the link map: the new config has no link typo']);
+  assert.deepEqual(unknown.problems, ['line 1 of the link map: the new config has no link of that name']);
   const twice = pair(left(), left(), 'a = a\nb = a');
   assert.deepEqual(rows(twice), [['a', null, null], ['b', null, null], [null, 'a', null], [null, 'b', null]]);
   assert.deepEqual(twice.problems, ['line 1 of the link map: a link appears on more than one line', 'line 2 of the link map: a link appears on more than one line']);

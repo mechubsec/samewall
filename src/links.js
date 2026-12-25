@@ -4,7 +4,7 @@ import { rangeOf } from './ip.js';
 
 /**
  * Read the link map: "old = new" per line, "name = none" for gone on purpose, # starts a comment line.
- * @returns {{entries: {left: string, right: string|null, line: number}[], problems: {line: number, text: string}[]}}
+ * @returns {{entries: {left: string, right: string|null, line: number}[], problems: {line: number}[]}}  a problem names no text: the map may be a config passed by mistake
  */
 export function parseMap(text) {
   const entries = [];
@@ -15,7 +15,7 @@ export function parseMap(text) {
     if (content === '' || content.startsWith('#')) return;
     const parts = content.split('=').map((part) => part.trim());
     if (parts.length !== 2 || !parts[0] || !parts[1] || parts[0] === 'none') {
-      problems.push({ line, text: content });
+      problems.push({ line });
       return;
     }
     entries.push({ left: parts[0], right: parts[1] === 'none' ? null : parts[1], line });
@@ -86,8 +86,8 @@ export function pairLinks(left, right, entries) {
     };
     if (count('left', entry.left) > 1 || count('right', entry.right) > 1) complain('a link appears on more than one line');
     else if (entry.left !== null && !old.links.has(entry.left)) {
-      complain(entry.right === null ? `neither config has a link ${entry.left}` : `the old config has no link ${entry.left}`);
-    } else if (entry.right !== null && !fresh.links.has(entry.right)) complain(`the new config has no link ${entry.right}`);
+      complain(entry.right === null ? 'neither config has a link of that name' : 'the old config has no link of that name');
+    } else if (entry.right !== null && !fresh.links.has(entry.right)) complain('the new config has no link of that name');
     else add(entry.left, entry.right, entry.left === null || entry.right === null ? 'gone' : 'map');
   }
 
