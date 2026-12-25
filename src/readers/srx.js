@@ -154,6 +154,34 @@ const NOISE = /^\s*(\{(primary|secondary|master|backup|linecard)[^}]*\}|\[edit[^
 // Applying these depends on their order; ignoring one would give a different config the same reading.
 const EDIT_VERBS = new Set(['delete', 'insert', 'rename', 'copy', 'replace', 'activate', 'wildcard', 'load']);
 
+// What is shown of a statement is its path: never a value, which may be a password.
+// After these words comes a name.
+const NAMED = new Set(('address address-book address-set application application-set apply-groups apply-groups-except area filter from-zone '
+  + 'gateway group groups interface interface-range interfaces logical-systems neighbor policy policy-statement pool prefix-list rib route '
+  + 'routing-instances rule rule-set scheduler security-zone term to-zone traffic-selector unit vlans vpn zone').split(' '));
+// After these words comes another keyword.
+const CONTAINERS = new Set(('applications default-policy destination destination-nat family firewall forwarding-options from functional-zone '
+  + 'global host-inbound-traffic ike inet inet6 ipsec match mpls nat policies protocols routing-options schedulers security services source '
+  + 'source-nat static static-nat system then to zones').split(' '));
+
+/**
+ * A statement's path as far as it is known, the first word that is not, and "…" for the rest. A first word that is
+ * not known may be a secret on a line of its own, so it is not shown.
+ */
+function shown(tokens) {
+  if (!TOP_IGNORED.has(tokens[0]) && !TOP_READ.has(tokens[0])) return 'a top-level statement that is not known';
+  let end = 0;
+  while (end < tokens.length) {
+    const word = tokens[end];
+    // Junos keywords are lower case with hyphens. Anything else standing here is somebody's value.
+    if (!/^[a-z][a-z0-9.-]*$/.test(word)) break;
+    end++;
+    if (NAMED.has(word)) end++;
+    else if (!CONTAINERS.has(word)) break;
+  }
+  return `${tokens.slice(0, end).join(' ')}${end < tokens.length ? ' …' : ''}`;
+}
+
 /** Turn [ a b ] groups into one statement per member. */
 function expandLists(words) {
   const open = words.indexOf('[');
@@ -171,22 +199,31 @@ function setStatements(lines) {
   const sets = [];
   const deactivated = [];
   const bad = [];
-  lines.forEach((raw, index) => {
+  const odd = (text) => (text.replace(/\\./g, '').split('"').length - 1) % 2 === 1;
+  for (let index = 0; index < lines.length; index++) {
     const line = index + 1;
-    const text = raw.replace(PROMPT, '').trim();
-    if (NOISE.test(text) || text.startsWith('#')) return;
+    let text = lines[index].replace(PROMPT, '').trim();
+    if (/^(set|deactivate)\s/.test(text) && odd(text)) {
+      let last = index + 1;
+      while (last < lines.length && !odd(lines[last])) last++;
+      if (last < lines.length) {
+        text = [text, ...lines.slice(index + 1, last + 1)].join('\n');
+        index = last;
+      }
+    }
+    if (NOISE.test(text) || text.startsWith('#')) continue;
     const words = text.match(/"(?:[^"\\]|\\.)*"|<[^<>\s;{}"]*>|\[|\]|[^\s[\]"]+|"/g) ?? [];
     const verb = words.shift();
     if (EDIT_VERBS.has(verb)) throw new ReaderError(`Line ${line} is a "${verb}" command. Paste the output of "show configuration", not the commands that change it.`);
     const expanded = words.includes('"') ? null : expandLists(words);
     if ((verb !== 'set' && verb !== 'deactivate') || !expanded || !words.length) {
       bad.push({ line, text });
-      return;
+      continue;
     }
     for (const tokens of expanded) {
       (verb === 'set' ? sets : deactivated).push({ tokens: tokens.map(unquote), line, text });
     }
-  });
+  }
   const used = new Set();
   const live = sets.filter(({ tokens }) => {
     const hits = deactivated.filter((off) => off.tokens.every((word, i) => tokens[i] === word));
@@ -203,7 +240,7 @@ function curlyStatements(lines) {
     const text = raw.replace(PROMPT, '');
     return NOISE.test(text) ? '' : text;
   }).join('\n');
-  const lexer = /\/\*[\s\S]*?\*\/|#[^\n]*|"(?:[^"\\\n]|\\.)*"|<[^<>\s;{}"]*>|[{}[\];]|\n|[^\s{}[\];"]+|"/g;
+  const lexer = /\/\*[\s\S]*?\*\/|#[^\n]*|"(?:[^"\\]|\\.)*"|<[^<>\s;{}"]*>|[{}[\];]|\n|[^\s{}[\];"]+|"/g;
   const statements = [];
   const bad = [];
   const stack = [];
@@ -252,6 +289,7 @@ function curlyStatements(lines) {
       if (token === '"') report(line);
       if (!words.length) startLine = line;
       words.push(token);
+      line += token.split('\n').length - 1;
     }
   }
   if (words.length) report(startLine);
@@ -270,8 +308,9 @@ function statementsOf(text) {
 const words = (text) => new Set(text.split(' '));
 
 // Top level sections with no effect on which packets are forwarded where.
-const TOP_IGNORED = words('version groups system chassis snmp forwarding-options policy-options class-of-service firewall access event-options poe vlans switch-options ethernet-switching-options virtual-chassis wlan accounting-options smtp multi-chassis bridge-domains dynamic-profiles schedulers protocols');
-const SECURITY_IGNORED = words('application-firewall application-tracking idp utm ike pki log certificates authentication-key-chains dynamic-address dynamic-application dynamic-vpn flow gprs group-vpn intelligence intrusion-prevention ssh-known-hosts tcp-encap traceoptions user-identification advanced-anti-malware metadata-streaming forwarding-process resource-manager analysis datapath-debug macsec security-intelligence anti-virus content-security web-filtering cloud ngfw remote-access packet-capture screen');
+const TOP_IGNORED = words('version groups system chassis snmp forwarding-options policy-options class-of-service firewall access event-options poe vlans switch-options ethernet-switching-options virtual-chassis wlan accounting-options smtp multi-chassis bridge-domains schedulers protocols');
+const TOP_READ = words('security interfaces applications routing-options routing-instances services logical-systems tenants apply-groups apply-groups-except apply-macro');
+const SECURITY_IGNORED = words('application-firewall application-tracking idp utm ike pki log certificates authentication-key-chains dynamic-address dynamic-application dynamic-vpn gprs intelligence intrusion-prevention ssh-known-hosts tcp-encap traceoptions user-identification advanced-anti-malware metadata-streaming forwarding-process resource-manager analysis datapath-debug macsec security-intelligence anti-virus content-security web-filtering cloud ngfw remote-access packet-capture screen');
 const INTERFACE_IGNORED = words('description mtu vlan-tagging flexible-vlan-tagging native-vlan-id encapsulation gigether-options ether-options redundant-ether-options fabric-options aggregated-ether-options optics-options serial-options t1-options dsl-options cellular-options poe speed link-mode duplex auto-negotiation no-auto-negotiation per-unit-scheduler hierarchical-scheduler traps no-traps framing hold-time');
 const UNIT_IGNORED = words('description vlan-id vlan-tags traps no-traps bandwidth encapsulation point-to-point multipoint accept-source-mac per-session-scheduler hold-time proxy-arp arp-resp inner-vlan-id vlan-id-list');
 const FAMILY_IGNORED = words('mtu sampling no-redirects tcp-mss accounting no-neighbor-learn dad-disable nd6-stale-time dad-attempts');
@@ -279,8 +318,8 @@ const NEGOTIATED = words('dhcp dhcp-client dhcpv6-client negotiate-address');
 const ROUTING_IGNORED = words('router-id autonomous-system forwarding-table graceful-restart nonstop-routing traceoptions ppm');
 const ROUTE_FLAGS = words('no-readvertise readvertise retain install passive active no-resolve');
 const ROUTE_VALUES = words('metric tag community color as-path');
-const NAT_IGNORED = words('proxy-ndp traceoptions address-persistent port-randomization interface pool-utilization-alarm pool-default-port-range pool-default-twin-port-range session-persistence-scan port-round-robin port-scaling-enlargement allow-overlapping-pools');
-const SOURCE_POOL_IGNORED = words('port overflow-pool address-pooling address-persistent address-shared description');
+const NAT_IGNORED = words('traceoptions address-persistent port-randomization interface pool-utilization-alarm pool-default-port-range pool-default-twin-port-range session-persistence-scan port-round-robin port-scaling-enlargement allow-overlapping-pools');
+const SOURCE_POOL_IGNORED = words('port address-pooling address-persistent address-shared description');
 const DYNAMIC_PROTOCOLS = words('bgp ospf ospf3 isis rip ripng');
 const INSPECTION = words('idp idp-policy utm-policy ssl-proxy security-intelligence-policy advanced-anti-malware-policy application-traffic-control');
 const MANAGEMENT_PORT = /^(fxp\d|em\d|me\d|fab\d)(\.|$)/;
@@ -311,14 +350,14 @@ const newModel = () => ({
 
 // The place is the whole statement path: in curly form the line alone does not say which rule it sits in.
 const lost = (context, scope) => context.model.outside.push({
-  line: context.line, text: context.unexpanded ? `${context.text} ${ADVICE}` : context.text, place: context.tokens.join(' '), scope,
+  line: context.line, text: context.unexpanded ? `${shown(context.tokens)} ${ADVICE}` : shown(context.tokens), place: context.tokens.join(' '), scope,
 });
 /** Something in this statement makes the firewall learn routes. */
 const learns = (context, why) => {
   context.model.dynamic.push(why);
   context.model.dynamicLines.push(context.line);
 };
-const spoil = (context, object) => object.broken.push({ line: context.line, text: context.text });
+const spoil = (context, object) => object.broken.push({ line: context.line, text: shown(context.tokens) });
 const note = (context, what) => entry(context.model.notCompared, what, () => new Set()).add(context.line);
 
 function addInterface(context, tokens) {
@@ -332,6 +371,7 @@ function addInterface(context, tokens) {
   const [key, ...args] = unit === null ? rest : rest.slice(2);
   if (key === 'disable') { model.disabled.add(name); return; }
   if (unit === null) {
+    if (key === 'mtu') note(context, 'interface MTU');
     if (key !== undefined && !INTERFACE_IGNORED.has(key)) lost(context, 'links');
     return;
   }
@@ -350,6 +390,7 @@ function addInterface(context, tokens) {
     return;
   }
   port.families.add(family);
+  if (option === 'mtu') note(context, 'interface MTU');
   if (option === undefined || FAMILY_IGNORED.has(option)) return;
   if (option === 'targeted-broadcast') return lost(context, 'links');
   if (NEGOTIATED.has(option)) { port.dynamic = true; learns(context, 'DHCP or a negotiated address'); return; }
@@ -358,7 +399,7 @@ function addInterface(context, tokens) {
   if (option === 'filter') {
     const [direction, filter] = values;
     if ((direction !== 'input' && direction !== 'output' && direction !== 'input-list' && direction !== 'output-list') || filter === undefined) return lost(context, 'links');
-    port.filters.push({ direction: direction.startsWith('input') ? 'input' : 'output', filter, line, text: context.text });
+    port.filters.push({ direction: direction.startsWith('input') ? 'input' : 'output', filter, line, text: `filter ${filter} on ${name}` });
     return;
   }
   if (option !== 'address') return lost(context, 'links');
@@ -426,7 +467,7 @@ function addZone(context, tokens) {
   if (kind !== 'security-zone' || name === undefined) return lost(context, 'links');
   const zone = entry(model.zones, name, () => ({ interfaces: new Map(), book: newBook() }));
   if (key === undefined) return;
-  if (['description', 'tcp-rst', 'application-tracking', 'source-identity-log', 'unified-access-control', 'enable-reverse-reroute'].includes(key)) return;
+  if (['description', 'tcp-rst', 'application-tracking', 'source-identity-log', 'unified-access-control'].includes(key)) return;
   if (key === 'screen') return note(context, 'screens and DoS settings');
   if (key === 'host-inbound-traffic') return note(context, 'traffic to the firewall itself (host-inbound-traffic)');
   if (key === 'address-book') return addBook(context, zone.book, args);
@@ -509,6 +550,8 @@ function addApplicationFields(context, app, fields, tokens) {
   for (let at = 0; at < tokens.length; at += 2) {
     const [key, value] = [tokens[at], tokens[at + 1]];
     if (value === undefined) return spoil(context, app);
+    // A gateway for one protocol lets further connections in; which ones is not compared.
+    if (key === 'application-protocol' || key === 'alg') note(context, 'ALG settings');
     if (['description', 'inactivity-timeout', 'application-protocol', 'alg'].includes(key)) continue;
     if (key === 'protocol') {
       const number = protocolNumber(value);
@@ -670,6 +713,7 @@ function addNat(context, tokens) {
     if (at > 0 && prefix) model.proxyArp.add(formatIp(prefix));
     return;
   }
+  if (kind === 'proxy-ndp') return note(context, 'proxy NDP');
   if (NAT_IGNORED.has(kind)) return;
   if (!Object.hasOwn(model.nat, kind)) return lost(context, 'nat');
   if (NAT_IGNORED.has(section)) return;
@@ -720,6 +764,11 @@ function addSecurity(context, tokens) {
     return;
   }
   if (section === 'flow' && rest.some((word) => word.startsWith('drop-matching-'))) return lost(context, 'policy');
+  if (section === 'flow') {
+    // Only session timeouts are known to leave packets alone (CLI reference, "aging" and "tcp-session").
+    if (rest[0] === 'aging' || (rest[0] === 'tcp-session' && (rest[1] === 'tcp-initial-timeout' || rest[1] === 'time-wait-state'))) return;
+    return note(context, 'flow settings, such as SYN checks and unrequested DNS replies');
+  }
   if (section === 'alg') return note(context, 'ALG settings');
   if (section === 'screen') return note(context, 'screens and DoS settings');
   if (section === 'log') return note(context, 'logging');
@@ -735,7 +784,7 @@ function addIpsec(context, tokens) {
   if (key === 'bind-interface' && value !== undefined) vpn.bind = unitName(value);
   if (key !== 'traffic-selector') return;
   note(context, 'which traffic an IPsec tunnel encrypts (traffic selectors)');
-  if (option === 'remote-ip') vpn.remotes.push({ prefix: parsePrefix(prefixText), line, text: context.text, place: context.tokens.join(' ') });
+  if (option === 'remote-ip') vpn.remotes.push({ prefix: parsePrefix(prefixText), line, text: shown(context.tokens), place: context.tokens.join(' ') });
 }
 
 /** A forwarding table filter acts on all traffic: it can drop it or send it elsewhere. */
@@ -751,7 +800,7 @@ function addRoute(context, instance, family, tokens) {
   const prefix = parsePrefix(destination);
   if (!prefix || (prefix.family === 4) !== (family === 'inet')) return lost(context, 'routes');
   let target = model.routes.find((known) => known.instance === instance && known.prefix.family === prefix.family && known.prefix.value === prefix.value && known.prefix.length === prefix.length);
-  if (!target) model.routes.push(target = { instance, prefix, preference: 5, hops: new Map(), drop: false, lines: [], text: context.text, said: [] });
+  if (!target) model.routes.push(target = { instance, prefix, preference: 5, hops: new Map(), drop: false, lines: [], said: [] });
   target.lines.push(line);
   target.said.push(context.tokens.join(' '));
   const hop = (name) => entry(target.hops, name, () => ({ preference: null, via: null }));
@@ -798,6 +847,8 @@ function addRouting(context, instance, tokens) {
 }
 
 function addProtocols(context, tokens) {
+  // Label-switched paths reach the main table only with these.
+  if (tokens[0] === 'mpls' && (tokens.includes('install') || tokens.includes('traffic-engineering'))) return lost(context, 'routes');
   if (!DYNAMIC_PROTOCOLS.has(tokens[0])) return;
   learns(context, tokens[0].toUpperCase());
   note(context, 'routes learned by a protocol');
@@ -849,7 +900,8 @@ function addStatement(context, tokens) {
   if (top === 'routing-instances') return addInstance(context, rest);
   if (top === 'protocols') addProtocols(context, rest);
   if (top === 'forwarding-options') return addForwardingOptions(context, rest);
-  if (top === 'event-options' && rest.includes('change-configuration')) return lost(context, 'policy');
+  // Both can rewrite the config while the firewall runs.
+  if (top === 'event-options' && (rest.includes('change-configuration') || rest.includes('event-script'))) return lost(context, 'policy');
   if (top === 'system' && rest[0] === 'host-name') model.name = rest[1] ?? '';
   if (top === 'system' && rest[0] === 'time-zone') { model.timeZone = rest[1] ?? ''; model.timeZoneLines.push(line); }
   if (top === 'chassis' && rest[0] === 'cluster') note(context, 'HA state');
@@ -1147,6 +1199,14 @@ function inherit(statements) {
   return [...statements, ...added].map((each) => (failed.has(each) ? { ...each, unexpanded: true } : each));
 }
 
+/** The statements without the groups that nothing applies, which the device ignores. */
+function appliedOnly(statements) {
+  const named = new Set(statements.filter(({ tokens }) => isDirective(tokens) && tokens.at(-2) === 'apply-groups').map(({ tokens }) => tokens.at(-1)));
+  // A group named by a variable may be any of them.
+  if ([...named].some((name) => name.includes('${') && name !== '${node}')) return statements;
+  return statements.filter(({ tokens }) => tokens[0] !== 'groups' || named.has(tokens[1]) || (named.has('${node}') && /^node[01]$/.test(tokens[1])));
+}
+
 // ---------------------------------------------------------------- build
 
 /** The routing instances that the interfaces of a list of {type, name} are in; every one of them for no list. */
@@ -1212,15 +1272,13 @@ function checkInstances(state) {
   }
 }
 
-/** Two FNV-1a lanes: a short stand-in for a long text, and it works in a browser too. */
-function hash(text) {
-  let low = 0x811c9dc5;
-  let high = 0x01000193;
-  for (let i = 0; i < text.length; i++) {
-    low = Math.imul(low ^ text.charCodeAt(i), 0x01000193);
-    high = Math.imul(high ^ text.charCodeAt(i), 0x85ebca6b);
-  }
-  return `${(high >>> 0).toString(16)}-${(low >>> 0).toString(16)}-${text.length}`;
+// Both configs are read in one process, so a running number stands for a long text exactly: no two texts share one.
+// shortcut: every text is kept for the life of the process, which suits a command or a worker that compares two
+// configs; a long-running process would need the map cleared between comparisons.
+const ids = new Map();
+function idOf(text) {
+  if (!ids.has(text)) ids.set(text, ids.size);
+  return ids.get(text);
 }
 
 const isRuleText = ({ tokens: [top, section, third, fourth] }) => top === 'security'
@@ -1315,8 +1373,8 @@ function learningStatements(statements) {
 
 /** Keys that are equal on two sides only if the statement, its rule and every definition are the same text. */
 function unreadMaker(definitionText) {
-  const definitions = hash(definitionText);
-  return ({ line, text }, place = text) => ({ line, text, shared: true, key: `srx:${hash(`${definitions}\n${place}`)}` });
+  const definitions = idOf(definitionText);
+  return ({ line, text }, place = text) => ({ line, text, shared: true, key: `srx:${definitions}:${idOf(place)}` });
 }
 
 /** Marks a condition that is true for some traffic and false for other, whatever the other conditions are. */
@@ -1833,7 +1891,7 @@ function buildLinks(state, unexpanded) {
 
 function buildRoutes(state) {
   const { model, firewall } = state;
-  const unknown = (route, text) => firewall.notUnderstood.push({ ...state.unread({ line: route.lines[0], text: `${text}: ${route.text}` }, `${text}: ${[...route.said].sort().join('\n')}`), scope: 'routes' });
+  const unknown = (route, text) => firewall.notUnderstood.push({ ...state.unread({ line: route.lines[0], text: `${text}: route ${formatIp(route.prefix)}/${route.prefix.length}` }, `${text}: ${[...route.said].sort().join('\n')}`), scope: 'routes' });
   const connected = (address) => firewall.links.find((link) => link.enabled && link.addresses.some((prefix) => inside(prefix, address.family, address.value)));
   for (const route of model.routes.filter((each) => each.instance === state.instance)) {
     const { prefix, lines } = route;
@@ -1854,6 +1912,216 @@ function buildRoutes(state) {
       used.set(preference, true);
       add(link.name, address ? formatIp(address) : null, preference);
     }
+  }
+}
+
+// Global settings that decide how frames are switched.
+const isSwitching = ([top, second]) => ['switch-options', 'ethernet-switching-options', 'bridge-domains', 'wlan'].includes(top)
+  || (top === 'protocols' && ['l2-learning', 'dot1x', 'rstp', 'mstp', 'vstp'].includes(second))
+  || (top === 'services' && second === 'captive-portal') || (top === 'forwarding-options' && second === 'storm-control-profiles');
+const FILTER_FAMILIES = new Set(['ethernet-switching', 'bridge', 'any']);
+
+/** Whether this is a description, at one of the places where one can stand. Elsewhere the word is a name. */
+const describes = ([top, , third, , fifth]) => (top === 'vlans' && third === 'description')
+  || (top === 'interfaces' && (third === 'description' || (third === 'unit' && fifth === 'description')));
+
+/** The config by what hangs on what: statements of each port and VLAN, and who belongs to whom. */
+function switching(statements) {
+  const ports = new Map();
+  const vlans = new Map();
+  const members = new Map(); // aggregate or redundant interface -> the ports in it
+  for (const each of statements) {
+    const { tokens } = each;
+    if (describes(tokens)) continue;
+    if (tokens[0] === 'interfaces' && tokens[1] !== undefined) {
+      entry(ports, tokens[1], () => []).push(each);
+      if (tokens[2]?.endsWith('-options') && (tokens[3] === '802.3ad' || tokens[3] === 'redundant-parent') && tokens[4] !== undefined) {
+        entry(members, tokens[4], () => new Set()).add(tokens[1]);
+      }
+    } else if (tokens[0] === 'vlans' && tokens[1] !== undefined) {
+      const vlan = entry(vlans, tokens[1], () => ({ name: tokens[1], id: tokens[1] === 'default' ? '1' : null, l3: null, listed: [], statements: [] }));
+      vlan.statements.push(each);
+      if (tokens[2] === 'vlan-id') vlan.id = tokens[3];
+      if (tokens[2] === 'l3-interface' && tokens[3] !== undefined) vlan.l3 = unitName(tokens[3]);
+      if (tokens[2] === 'interface' && tokens[3] !== undefined) vlan.listed.push(unitName(tokens[3]));
+    }
+  }
+  return { ports, vlans, members, global: statements.filter(({ tokens }) => isSwitching(tokens)), statements };
+}
+
+/** The statements of one unit and of its port, without what the unit does at the IP layer. */
+function wireOf(wiring, name) {
+  const [port, unit] = name.split('.');
+  const own = (wiring.ports.get(port) ?? []).filter(({ tokens }) => (tokens[2] !== 'unit' || tokens[3] === unit)
+    && (tokens[4] !== 'family' || !['inet', 'inet6'].includes(tokens[5]) || tokens[6] === 'mtu' || tokens[6] === 'no-neighbor-learn'));
+  // An aggregate or redundant interface hangs on its member ports.
+  return [...own, ...[...(wiring.members.get(port) ?? [])].flatMap((member) => wiring.ports.get(member) ?? [])];
+}
+
+/** The ports of a VLAN, as unit names. */
+function portsOf(wiring, vlan) {
+  const found = new Set(vlan.listed);
+  for (const [port, list] of wiring.ports) {
+    const units = new Map();
+    for (const { tokens } of list) {
+      if (tokens[2] !== 'unit' || tokens[5] !== 'ethernet-switching') continue;
+      const named = entry(units, tokens[3], () => []);
+      if (tokens[6] === 'vlan' && tokens[7] === 'members' && tokens[8] !== undefined) named.push(tokens[8]);
+    }
+    const native = list.some(({ tokens }) => tokens.at(-2) === 'native-vlan-id' && tokens.at(-1) === vlan.id);
+    for (const [unit, named] of units) {
+      const holds = named.some((member) => {
+        const range = /^(\d+)-(\d+)$/.exec(member);
+        return member === vlan.name || member === 'all' || member === vlan.id || (range && Number(vlan.id) >= Number(range[1]) && Number(vlan.id) <= Number(range[2]));
+      });
+      // A switching port that names no VLAN is in the default one.
+      if (holds || native || (!named.length && vlan.id === '1')) found.add(`${port}.${unit}`);
+    }
+  }
+  return [...found];
+}
+
+/** The statements that decide how a VLAN's frames get in: the VLAN, its ports, their filters. */
+function vlanStatements(wiring, vlan) {
+  const own = [...vlan.statements, ...portsOf(wiring, vlan).flatMap((name) => wireOf(wiring, name))];
+  // `filter input NAME` of a unit, a unit's family, or a VLAN's forwarding options.
+  const filters = new Set(own.flatMap(({ tokens }) => {
+    const at = (tokens[0] === 'vlans' ? [3] : [4, 6]).find((each) => tokens[each] === 'filter');
+    return at !== undefined && tokens[at + 2] !== undefined ? [tokens[at + 2]] : [];
+  }));
+  const applied = wiring.statements.filter(({ tokens }) => tokens[0] === 'firewall' && tokens[1] === 'family' && FILTER_FAMILIES.has(tokens[2])
+    && filters.has(tokens[4]));
+  return [...own, ...applied, ...wiring.global];
+}
+
+const linesOf = (statements) => [...new Set(statements.map((each) => each.line))].sort((a, b) => a - b);
+const wholeNumber = (text) => (/^\d+$/.test(text ?? '') ? Number(text) : null);
+
+// What is known to put no port into a VLAN that the port's own config does not name.
+const QUIET_PROTOCOLS = words('bgp ospf ospf3 isis rip ripng router-advertisement pim igmp mld bfd mpls ldp rsvp msdp lldp rstp mstp vstp stp igmp-snooping');
+const KNOWN_VLAN = words('vlan-id l3-interface description interface forwarding-options');
+const KNOWN_PORT = words('description disable native-vlan-id mtu speed link-mode hold-time traps no-traps vlan-tagging flexible-vlan-tagging encapsulation gigether-options ether-options redundant-ether-options aggregated-ether-options');
+const KNOWN_SWITCHING = words('interface-mode port-mode vlan filter native-vlan-id');
+
+// What cannot change which wire or VLAN a link is on. MTU is listed as not compared instead.
+const OFF_WIRE = words('description traps no-traps speed link-mode duplex mtu auto-negotiation no-auto-negotiation hold-time');
+
+/** The word of an interface statement that says what it sets. */
+function settingOf(tokens) {
+  if (tokens[2] === 'unit') return tokens[4] === 'family' ? tokens[6] : tokens[4];
+  return tokens[2]?.endsWith('-options') ? tokens[3] : tokens[2];
+}
+
+/**
+ * The statements as facts about the wire: what has no effect on it is left out, a VLAN goes by its ID where it has
+ * one, and the default mode and VLAN are written out, so that two ways of saying the same give the same text.
+ */
+function wireFacts(wiring, statements) {
+  const vlanName = (word) => wiring.vlans.get(word)?.id ?? word;
+  const facts = new Set();
+  const modes = new Map();
+  for (const { tokens } of statements) {
+    if (tokens[0] === 'interfaces' && OFF_WIRE.has(settingOf(tokens))) continue;
+    // How fast spanning tree opens a port does not change what the port is on.
+    if (tokens[0] === 'protocols' && /stp$/.test(tokens[1])
+      && ((tokens.at(-3) === 'interface' && tokens.at(-1) === 'edge') || (tokens.at(-4) === 'interface' && tokens.at(-2) === 'mode'))) continue;
+    // A VLAN's ID goes only where its name stands: after `vlans`, and after `vlan members`.
+    let words = tokens.map((word, i) => ((i === 1 && tokens[0] === 'vlans') || (tokens[i - 2] === 'vlan' && tokens[i - 1] === 'members') ? vlanName(word) : word));
+    if (words[0] === 'interfaces' && words[5] === 'ethernet-switching') {
+      const port = words.slice(0, 6).join(' ');
+      const unit = entry(modes, port, () => ({ mode: 'access', named: false }));
+      if (words[6] === 'interface-mode' || words[6] === 'port-mode') { unit.mode = words[7]; continue; }
+      if (words[6] === 'vlan' && words[7] === 'members') unit.named = true;
+      if (words.length === 6) continue;
+    }
+    facts.add(words.join(' '));
+  }
+  for (const [port, { mode, named }] of modes) {
+    facts.add(`${port} interface-mode ${mode}`);
+    if (!named) facts.add(`${port} vlan members 1`);
+  }
+  return canonical([...facts].map((fact) => ({ tokens: fact.split(' ') })));
+}
+
+/** Whether a statement might put a port into a VLAN in a way this reader does not follow. */
+function mightSupply({ tokens }, switchingPorts) {
+  const [top, second, third] = tokens;
+  if (top === 'protocols') return !QUIET_PROTOCOLS.has(second) && !(second === 'l2-learning' && third === 'global-mode');
+  if (top === 'switch-options' || top === 'ethernet-switching-options' || top === 'wlan') return true;
+  if (top === 'vlans') return third !== undefined && !KNOWN_VLAN.has(third);
+  if (top !== 'interfaces' || !switchingPorts.has(second)) return false;
+  if (third !== 'unit') return third !== undefined && !KNOWN_PORT.has(third);
+  const [, , , , part, family, option] = tokens;
+  if (part === 'family') return family === 'ethernet-switching' && option !== undefined && !KNOWN_SWITCHING.has(option);
+  return part !== undefined && !['description', 'disable', 'vlan-id', 'traps', 'no-traps'].includes(part);
+}
+
+/** What each link hangs on. An irb with no port that is up is down, where the config shows all of its ports. */
+function buildAttachments(state, wiring) {
+  const { model, firewall } = state;
+  const switchingPorts = new Set([...wiring.ports].filter(([, list]) => list.some(({ tokens }) => tokens[5] === 'ethernet-switching')).map(([name]) => name));
+  const allShown = !wiring.statements.some((each) => mightSupply(each, switchingPorts)) && !wiring.statements.some(({ tokens, unexpanded }) => unexpanded || tokens[0] === 'bridge-domains'
+    || (tokens[0] === 'vlans' && tokens[2] === 'vxlan') || (tokens[0] === 'routing-instances' && (tokens[2] === 'vlans' || tokens[2] === 'bridge-domains')));
+  const down = (name) => model.disabled.has(name) || model.disabled.has(name.split('.')[0]);
+  for (const link of firewall.links) {
+    const [port] = link.name.split('.');
+    let found = wireOf(wiring, link.name);
+    let vlan = null;
+    if (port === 'irb' || port === 'vlan') {
+      const served = [...wiring.vlans.values()].filter((each) => each.l3 === link.name);
+      if (served.length === 1) vlan = wholeNumber(served[0].id);
+      found = [...found, ...served.flatMap((each) => vlanStatements(wiring, each))];
+      if (allShown && served.every((each) => portsOf(wiring, each).every(down))) link.enabled = false;
+    } else if (port.startsWith('reth')) {
+      // How many such interfaces the cluster holds decides whether this one exists.
+      found = [...found, ...wiring.statements.filter(({ tokens }) => tokens[0] === 'chassis' && tokens[1] === 'cluster')];
+    } else if (port === 'st0') {
+      const tunnels = wiring.statements.filter(({ tokens }) => tokens[0] === 'security' && tokens[1] === 'ipsec' && tokens[2] === 'vpn' && tokens[4] === 'bind-interface' && unitName(tokens[5] ?? '') === link.name)
+        .map(({ tokens }) => tokens[3]);
+      const vpns = wiring.statements.filter(({ tokens }) => tokens[0] === 'security' && tokens[1] === 'ipsec' && tokens[2] === 'vpn' && tunnels.includes(tokens[3]));
+      const gateways = new Set(vpns.filter(({ tokens }) => tokens[4] === 'ike' && tokens[5] === 'gateway').map(({ tokens }) => tokens[6]));
+      found = [...found, ...vpns, ...wiring.statements.filter(({ tokens }) => tokens[0] === 'security' && tokens[1] === 'ike' && tokens[2] === 'gateway' && gateways.has(tokens[3]))];
+    }
+    if (port !== 'irb' && port !== 'vlan' && port !== 'st0') {
+      const tag = wholeNumber(found.find(({ tokens }) => tokens[2] === 'unit' && tokens[4] === 'vlan-id')?.tokens[5]);
+      const native = wholeNumber(found.find(({ tokens }) => tokens[2] === 'native-vlan-id')?.tokens[3]);
+      if (tag !== native) vlan = tag;
+    }
+    link.attachment = { key: `srx:${idOf(`${link.name}\n${wireFacts(wiring, found)}`)}`, vlan, lines: linesOf(found) };
+  }
+}
+
+/** A VLAN with no routed interface still joins its ports to each other, which no link pair shows. */
+function noteSwitching(state, wiring) {
+  for (const vlan of wiring.vlans.values()) {
+    if (vlan.l3 !== null || portsOf(wiring, vlan).length < 2) continue;
+    const statements = [...new Set(vlanStatements(wiring, vlan))];
+    state.firewall.notUnderstood.push({
+      line: linesOf(vlan.statements)[0], text: `VLAN ${vlan.name} switches between ports, which is not compared`,
+      shared: true, key: `srx:l2:${idOf(wireFacts(wiring, statements))}`, scope: 'links',
+    });
+  }
+}
+
+/** A statement without the routing instance it stands in. */
+const atTable = (tokens) => (tokens[0] === 'routing-instances' ? tokens.slice(2) : tokens);
+
+/**
+ * A route that a forwarding table export policy rejects stays in the routing table and is not used. Only policies
+ * that do nothing but accept and share load are passed over.
+ */
+function noteForwardingExport(state, statements) {
+  for (const { tokens, line } of statements) {
+    if (tokens[0] === 'routing-instances' && tokens[1] !== state.instance) continue;
+    const [top, table, direction, name] = atTable(tokens);
+    if (top !== 'routing-options' || table !== 'forwarding-table' || direction !== 'export' || name === undefined) continue;
+    const policy = statements.filter(({ tokens: each }) => each[0] === 'policy-options' && each[1] === 'policy-statement' && each[2] === name);
+    const changes = policy.some(({ tokens: each }) => {
+      const at = each[3] === 'term' ? 5 : 3;
+      return each[at] === 'then' && !['accept', 'load-balance'].includes(each[at + 1]);
+    });
+    if (policy.length && !changes) continue;
+    state.firewall.notUnderstood.push({ ...state.unread({ line, text: `forwarding-table export policy ${name}` }, `forwarding-table ${name}\n${canonical(policy)}`), scope: 'routes' });
   }
 }
 
@@ -1941,7 +2209,7 @@ function selectContext(statements, context) {
 export function readSrx(text, { context } = {}) {
   const parsed = statementsOf(String(text).replace(/^\uFEFF/, ''));
   if (parsed.truncated) throw new ReaderError('This config is cut off: a { block is never closed.');
-  const { statements, instance } = selectContext(inherit(parsed.statements.flatMap(oneAttributeEach)), context);
+  const { statements, instance } = selectContext(appliedOnly(inherit(parsed.statements.flatMap(oneAttributeEach))), context);
   const model = newModel();
   for (const { tokens, line, text: source, unexpanded } of statements) addStatement({ model, line, text: source, tokens, unexpanded }, tokens);
   if (![...model.zones.values()].some((zone) => zone.interfaces.size)) {
@@ -1953,7 +2221,7 @@ export function readSrx(text, { context } = {}) {
   const defining = keyed(statements);
   const definitionText = canonical(defining.filter((each) => !isRuleText(each)));
   const unread = unreadMaker(definitionText);
-  const digest = (start) => hash(canonical(defining.filter((each) => each.tokens.join(' ').startsWith(start))));
+  const digest = (start) => idOf(canonical(defining.filter((each) => each.tokens.join(' ').startsWith(start))));
   const state = {
     model, firewall, unread, instance, links: [], elsewhere: new Map(), everything: canonical(defining),
     feedDefinitions: digest('security dynamic-address'),
@@ -1963,12 +2231,17 @@ export function readSrx(text, { context } = {}) {
   };
   for (const each of model.outside) firewall.notUnderstood.push({ ...unread(each, each.place), scope: each.scope });
   // A line that could not be split into words has no path, so its line number stands for its place.
-  for (const each of parsed.bad) firewall.notUnderstood.push({ ...unread(each, `${each.line} ${each.text}`), scope: 'policy' });
+  for (const each of parsed.bad) firewall.notUnderstood.push({ ...unread(each, `${each.line} ${each.text}`), text: 'a statement that could not be read …', scope: 'policy' });
   // A deactivate that removes nothing means we did not understand what it switches off.
-  for (const each of parsed.unmatched) firewall.notUnderstood.push({ ...unread(each, each.tokens.join(' ')), scope: 'policy' });
+  for (const each of parsed.unmatched) firewall.notUnderstood.push({ ...unread(each, each.tokens.join(' ')), text: `deactivate ${shown(each.tokens)}`, scope: 'policy' });
 
   buildLinks(state, statements.some((each) => each.unexpanded));
+  const wiring = switching(statements);
+  // Before the routes: an irb that is down carries none.
+  buildAttachments(state, wiring);
+  noteSwitching(state, wiring);
   buildRoutes(state);
+  noteForwardingExport(state, statements);
   buildSelectorRoutes(state);
   checkInstances(state);
   state.forwardsV6 = model.inet6 !== 'drop' && firewall.links.some((link) => link.addresses.some((each) => each.family === 6));
@@ -2037,14 +2310,25 @@ export function readSrx(text, { context } = {}) {
     firewall.notCompared.push({ what: 'the clock and time zone, which decide when schedules apply', lines: model.timeZoneLines.length ? model.timeZoneLines : model.scheduleLines });
   }
 
+  // What shares traffic between equal routes: the forwarding table's export policy, the hash, static metrics.
+  const exports = ({ tokens }) => atTable(tokens)[0] === 'routing-options' && atTable(tokens)[1] === 'forwarding-table';
+  const spread = statements.some((each) => exports(each) && atTable(each.tokens)[2] === 'export');
+  const sharing = statements.filter((each) => {
+    const [top, ...rest] = atTable(each.tokens);
+    if (exports(each) || (spread && top === 'policy-options')) return true;
+    if (top === 'forwarding-options') return ['hash-key', 'enhanced-hash-key', 'load-balance'].some((word) => rest.includes(word));
+    return top === 'routing-options' && (rest[0] === 'static' || rest[2] === 'static') && rest.includes('metric');
+  });
+  firewall.tieKey = `srx:${idOf(canonical(sharing))}`;
+
   const dynamic = [...new Set(model.dynamic)];
-  const learnedKey = dynamic.length ? `srx:${hash(canonical(learningStatements(statements)))}` : '';
+  const learnedKey = dynamic.length ? `srx:${idOf(canonical(learningStatements(statements)))}` : '';
   const learnedLines = [...new Set(model.dynamicLines)].sort((a, b) => a - b);
   firewall.learnsRoutes = { yes: dynamic.length > 0, why: dynamic.join(', '), key: learnedKey, lines: learnedLines, byLease: dynamic.some((why) => /^(DHCP|PPPoE)/.test(why)) };
   if (model.steering.length) {
     firewall.steersTraffic = {
       yes: true, why: 'filter-based or application-based forwarding', lines: model.steering.map((each) => each.line),
-      key: `srx:${hash(definitionText)}`,
+      key: `srx:${idOf(definitionText)}`,
     };
   }
   for (const [what, lines] of model.notCompared) firewall.notCompared.push({ what, lines: [...lines] });
