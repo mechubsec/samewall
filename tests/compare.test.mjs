@@ -6,7 +6,7 @@ import { anyMatch, anyService, checkModel, newFirewall, outcomeKey } from '../sr
 
 // Traffic that leaves by the link it came in on is not compared, so against a drop it is the same.
 const compared = (outcome) => (outcome.kind === 'same-link' ? 'drop' : outcomeKey(outcome));
-import { alignSources, compareFirewalls } from '../src/compare.js';
+import { alignSources, compareFirewalls, testHooks } from '../src/compare.js';
 import { pairLinks } from '../src/links.js';
 import { readConfig } from '../src/readers/index.js';
 import { outcomeOf } from '../src/oracle.js';
@@ -289,6 +289,25 @@ test('a static route below a leased route keeps its vendor\'s own rank', () => {
   const srx = `${sample('srx.set')}set interfaces ge-0/0/0 unit 0 family inet6 dhcpv6-client client-type statefull\n`;
   const fortigate = sample('fortigate.conf').replace('set ip6-address 2001:db8:ffff::2/64', 'set ip6-address 2001:db8:ffff::2/64\n            set ip6-mode dhcp');
   assert.ok(belowDiffers(ofText(srx, fortigate)));
+});
+
+test('an internal error never shows a steering or learned-routes key', () => {
+  testHooks.answer = (answer) => ({ ...answer, unknown: { left: new Map(), right: new Map() } });
+  try {
+    assert.throws(() => compare({ ...steers('secret-in-a-key'), ...bgp }, {}), (error) => /internal error/.test(error.message)
+      && /(left|right) side/.test(error.message) && !error.message.includes('secret-in-a-key'));
+  } finally {
+    delete testHooks.answer;
+  }
+});
+
+test('the self-check catches a wrong answer where the two sides have unrelated egresses', () => {
+  testHooks.answer = (answer, sets) => ({ ...answer, maybe: sets.and(answer.maybe, answer.together) });
+  try {
+    assert.throws(() => compare({}, steers('a')), /the difference set does not match the outcomes/);
+  } finally {
+    delete testHooks.answer;
+  }
 });
 
 // ---- A link that does not carry an IP version ----

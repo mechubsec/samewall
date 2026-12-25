@@ -223,7 +223,9 @@ function compareFamily(context, family, maxNodes, onProgress) {
   explainDifferences(context, space, and(maybe, unsure), context.unsure, true);
 
   onProgress('Checking the answer');
-  checkAnswer(context, space, { difference, maybe, together });
+  const answer = { difference, maybe, together, unknown };
+  const checked = testHooks.answer?.(answer, sets) ?? answer;
+  checkAnswer(context, { ...space, unknown: checked.unknown }, checked);
   context.nodes += sets.nodeCount();
 }
 
@@ -707,6 +709,9 @@ function sentence(difference, byPacketEgress, when) {
 
 // ---- Checking the answer with the oracle ----
 
+/** Only the tests set this, to see that a wrong answer is caught. */
+export const testHooks = {};
+
 /** The set holding exactly one packet: its fields and the conditions that `within` mentions. */
 function pointOf(sets, within, packet, fields) {
   let point = within;
@@ -733,7 +738,11 @@ function checkPacket(context, space, side, packet) {
   const actual = outcomeKey(oracle.outcome);
   if (expected !== actual) throw internal(`${shown()} gives "${actual}", the sets say "${expected}"`);
   const reason = [...unknown[side]].find(([, set]) => sets.has(set, packet))?.[0] ?? null;
-  if (reason !== oracle.egressReason) throw internal(`${shown()} has egress reason "${oracle.egressReason}", the sets say "${reason}"`);
+  // A reason key holds config text, which can be a secret: name where to look instead.
+  if (reason !== oracle.egressReason) {
+    const { steersTraffic, learnsRoutes } = context.firewalls[side];
+    throw internal(`${shown()} has another egress reason than the sets say (${side} side; steering${lineList(steersTraffic.lines)}, learned routes${lineList(learnsRoutes.lines)})`);
+  }
   return comparedKey(oracle.outcome);
 }
 
