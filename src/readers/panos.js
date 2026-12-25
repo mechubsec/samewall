@@ -181,7 +181,7 @@ export function readPanos(text, { context } = {}) {
   };
   const sections = (node) => (node?.children ?? []).flatMap(entries);
   for (const scope of scopes) {
-    for (const kind of [...OBJECT_KINDS, 'zone', 'device-object', 'certificate-profile', 'group-mapping']) refer(entries(child(scope, kind)));
+    for (const kind of [...OBJECT_KINDS, 'zone', 'device-object', 'certificate-profile', 'certificate', 'group-mapping']) refer(entries(child(scope, kind)));
     for (const kind of ['profiles', 'server-profile']) child(scope, kind)?.children.forEach((section) => refer(entries(section)));
   }
   child(network, 'profiles')?.children.forEach((section) => refer(entries(section)));
@@ -572,6 +572,9 @@ export function readPanos(text, { context } = {}) {
   const identification = (zones) => [...zoneNodes].filter(([zone]) => zones.includes(zone) || zones.includes('any'))
     .flatMap(([zone, node]) => node.children.filter((each) => ZONE_IDENTIFICATION.has(each.name)).map((each) => `${zone}${deep(each)}`)).sort().join('');
 
+  const hipNames = new Set(scopes.flatMap((scope) => [...entries(at(scope, 'profiles/hip-objects')), ...entries(at(scope, 'profiles/hip-profiles'))]).map((each) => each.entry));
+  const usedSchedules = new Set();
+
   const rules = [];
   const ruleNames = new Set();
   for (const { node, name } of collect('security')) {
@@ -611,14 +614,16 @@ export function readPanos(text, { context } = {}) {
           const own = customCategories.get(value) ?? objects.get('external-list').get(value);
           return condition(`panos:url-category:${own ? deep(own) : value}`, `URL category ${value}`, line);
         }
+        const hip = field.includes('hip');
+        if (hip && value !== 'no-hip' && !hipNames.has(value)) problems.push({ why: `HIP profile ${value} is not defined`, missing: true });
         let definition = referable.has(value) ? deepAll(referable.get(value)) : '';
-        if (field.includes('hip')) {
-          if (!definition && value !== 'no-hip') problems.push({ why: `HIP profile ${value} is not defined`, missing: true });
-        } else if (field.includes('device')) definition += identification(zones);
+        // HIP and device matches need the same per-zone mapping as users do.
+        if (hip || field.includes('device')) definition += identification(zones);
         return condition(`panos:${field}:${value}${definition}`, `${field} ${value}`, line);
       }));
     }
     if (child(node, 'schedule')) {
+      usedSchedules.add(child(node, 'schedule').text);
       const when = schedule(child(node, 'schedule').text, line, problems);
       if (when) match.conditions.push([when]);
     }
@@ -836,6 +841,8 @@ export function readPanos(text, { context } = {}) {
         if (each.name !== 'security' && each.name !== 'nat') onlyKnown(child(each, 'rules'), words('entry'), 'policy', `${each.name} rules`);
         // A local (not pre or post) rulebase outside a vsys has no known place in the order, so it is not read.
         const unplaced = book === 'rulebase' && scope !== vsys && scope !== pushedVsys && (each.name === 'security' || each.name === 'nat');
+        if (unplaced) onlyKnown(child(each, 'rules'), words('entry'), 'policy', `shared ${each.name} rules`);
+        for (const entry of active) if (child(entry, 'schedule')) usedSchedules.add(child(entry, 'schedule').text);
         if (unplaced && active.length) lost('policy', each, book, `shared ${each.name} rules`);
         else if (read) onlyKnown(each, words('rules'), 'policy', each.name);
         else if (!each.children.length || (!active.length && child(each, 'rules'))) continue;
@@ -851,6 +858,12 @@ export function readPanos(text, { context } = {}) {
       yes: true, why: 'policy-based forwarding or SD-WAN rules',
       key: steering.map(deep).join(''), lines: steering.map((each) => each.line),
     };
+  }
+
+  if (usedSchedules.size) {
+    const zone = at(device, 'deviceconfig/system/timezone');
+    const used = [...usedSchedules].map((name) => objects.get('schedule').get(name)).filter(Boolean);
+    firewall.notCompared.push({ what: 'the clock and time zone, which decide when schedules apply', lines: (zone ? [zone] : used).map((each) => each.line) });
   }
 
   // ---- Panorama

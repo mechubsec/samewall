@@ -78,7 +78,7 @@ test('office: the fifteen rules', () => {
     ['users-files', u, s, users, ['10.1.20.20'], 'tcp 445', 'permit'],
     ['users-hq', u, v, users, ['10.9.0.0/16'], 'any', 'permit'],
     ['users-v6-web', u, o, ['2001:db8:1:10::/64'], any, 'tcp 443', 'permit'],
-    ['servers-updates', s, o, ['10.1.20.0/24'], ['198.51.100.0/24'], 'tcp 443', 'permit'],
+    ['servers-updates', s, o, ['10.1.20.16/28'], ['198.51.100.0/24'], 'tcp 443', 'permit'],
     ['guest-web', g, o, ['10.1.30.0/24'], any, 'tcp 80,tcp 443,tcp 53,udp 53', 'permit'],
     ['web-in', o, s, any, ['203.0.113.3'], 'tcp 443', 'permit'],
     ['admin-in', o, s, ['198.51.100.128/26'], ['203.0.113.3'], 'tcp 8443', 'permit'],
@@ -459,6 +459,7 @@ test('office packets: one hit and one near miss per rule, and the note 2 drop', 
     [u('10.9.1.1', 6, 9999), ['users-hq', vpn, '10.9.1.1', 9999, '']], [u('10.10.0.1', 6, 9999), [null, 'drop']],
     [run(users, '2001:db8:1:10::5', '2001:db8:5::1', 6, 443), ['users-v6-web', outside, '2001:db8:5::1', 443, '']], [run(users, '2001:db8:1:10::5', '2001:db8:5::1', 6, 80), [null, 'drop']],
     [run(servers, '10.1.20.30', '198.51.100.9', 6, 443), ['servers-updates', outside, '198.51.100.9', 443, nat]], [run(servers, '10.1.20.30', '192.0.2.9', 6, 443), [null, 'drop']],
+    [run(servers, '10.1.20.10', '198.51.100.9', 6, 443), [null, 'drop']],
     [run(guest, '10.1.30.5', '192.0.2.7', 17, 53), ['guest-web', outside, '192.0.2.7', 53, nat]], [run(guest, '10.1.30.5', '192.0.2.7', 17, 443), [null, 'drop']],
     [out('192.0.2.50', '203.0.113.3', 443), ['web-in', servers, '10.1.20.10', 443, '']], [out('192.0.2.50', '203.0.113.3', 444), [null, 'same-link']],
     [out('198.51.100.130', '203.0.113.3', 8443), ['admin-in', servers, '10.1.20.10', 22, '']], [out('198.51.100.127', '203.0.113.3', 8443), [null, 'drop']],
@@ -469,4 +470,45 @@ test('office packets: one hit and one near miss per rule, and the note 2 drop', 
     [out('198.51.100.130', '10.1.20.10', 443), [null, 'drop']], [out('198.51.100.130', '10.1.20.20', 22), [null, 'drop']],
   ];
   cases.forEach(([got, wanted], i) => assert.deepEqual(got, wanted, `packet ${i}`));
+});
+
+// ---------------------------------------------------------------- review round 2
+
+test('N1: HIP conditions hold the zone identification settings', () => {
+  const objects = '<profiles><hip-profiles><entry name="h"><match>"o"</match></entry></hip-profiles></profiles>';
+  for (const field of ['source-hip', 'destination-hip', 'hip-profiles']) {
+    const key = (settings) => read(config({ rules: rule('r', {}, `<${field}>${m('h')}</${field}>`), objects })
+      .replace('<entry name="b"><network>', `<entry name="b">${settings}<network>`)).stages[0].rules[0].match.conditions[0][0].key;
+    assert.notEqual(key(''), key('<enable-user-identification>yes</enable-user-identification>'), field);
+  }
+});
+
+test('a HIP name that only another kind of object has is undefined', () => {
+  const [unread] = first({}, `<source-hip>${m('h')}</source-hip>`, { objects: `<address>${object('h', 'ip-netmask', '10.0.0.1')}</address>` }).unread;
+  assert.equal(unread.shared, false);
+});
+
+test('the certificate behind an external list is part of its key', () => {
+  const key = (pem) => first({ destination: m('f') }, '', {
+    objects: '<external-list><entry name="f"><type><ip><certificate-profile>c</certificate-profile></ip></type></entry></external-list>',
+    root: `<shared><certificate-profile><entry name="c"><CA><entry name="ca"/></CA></entry></certificate-profile><certificate><entry name="ca"><public-key>${pem}</public-key></entry></certificate></shared>`,
+  }).match.destination.conditions[0].key;
+  assert.notEqual(key('one'), key('two'));
+});
+
+test('a stray child in an empty shared rulebase is reported', () => {
+  for (const type of ['security', 'nat']) {
+    assert.equal(read(config({ root: `<shared><rulebase><${type}><rules><entyr/></rules></${type}></rulebase></shared>` })).notUnderstood.length, 1, type);
+  }
+});
+
+test('note 8: schedules bring the clock and time zone into what is not compared', () => {
+  const objects = '<schedule><entry name="s"><schedule-type><recurring><daily><member>09:00-17:00</member></daily></recurring></schedule-type></entry></schedule>';
+  const listed = (more, extra = '<schedule>s</schedule>') => read(config({ rules: rule('r', {}, extra), objects, ...more })).notCompared;
+  const what = 'the clock and time zone, which decide when schedules apply';
+  const zoned = config({ rules: rule('r', {}, '<schedule>s</schedule>'), objects, system: '\n<timezone>UTC</timezone>' });
+  const line = zoned.split('\n').findIndex((each) => each.startsWith('<timezone>')) + 1;
+  assert.deepEqual(read(zoned).notCompared, [{ what, lines: [line] }]);
+  assert.deepEqual(listed().map((each) => [each.what, each.lines.length]), [[what, 1]]);
+  assert.deepEqual(listed({}, ''), []);
 });

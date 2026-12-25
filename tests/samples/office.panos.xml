@@ -85,7 +85,7 @@
           <entry name="kiosk"><ip-netmask>10.1.10.200</ip-netmask></entry>
           <entry name="users-net"><ip-netmask>10.1.10.0/24</ip-netmask></entry>
           <entry name="users-v6"><ip-netmask>2001:db8:1:10::/64</ip-netmask></entry>
-          <entry name="servers-net"><ip-netmask>10.1.20.0/24</ip-netmask></entry>
+          <entry name="servers-net"><ip-netmask>10.1.20.16/28</ip-netmask></entry>
           <entry name="guest-net"><ip-netmask>10.1.30.0/24</ip-netmask></entry>
           <entry name="app-server"><ip-netmask>10.1.20.10</ip-netmask></entry>
           <entry name="file-server"><ip-netmask>10.1.20.20</ip-netmask></entry>
