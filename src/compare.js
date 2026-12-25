@@ -1,4 +1,902 @@
-/** Compare two firewalls. Placeholder until its own task replaces this file. */
-export function compareFirewalls() {
-  throw new Error('The comparison is not built yet.');
+// Compares two firewalls and explains the result. The verdict comes from the sets alone; the oracle then
+// checks them, and any disagreement stops the run.
+
+import { formatIp, formatRange, parseIp, rangeOf, widthOf } from './ip.js';
+import { evaluate, withinLimits } from './evaluate.js';
+import { pairLinks, parseMap } from './links.js';
+import { PORT_PROTOCOLS, outcomeKey, unreadVariable } from './model.js';
+import { outcomeOf } from './oracle.js';
+import { TooLarge, createSets } from './sets.js';
+
+const SIDES = ['left', 'right'];
+const CONDITION_LIMIT = 2000;
+const DIFFERENCE_LIMIT = 500;
+const PAIR_LIMIT = 4000;
+const LIST_LIMIT = 8;
+const CHECKS = 2000;
+const PROTOCOL_NAMES = new Map([[1, 'icmp'], [6, 'tcp'], [17, 'udp'], [58, 'icmp6'], [132, 'sctp']]);
+const TOO_LARGE = 'This comparison is too large to finish. No result is given. Try comparing fewer rules or links at a time.';
+
+const protocolName = (number) => PROTOCOL_NAMES.get(number) ?? String(number);
+const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+const joined = (list) => (list.length < 3 ? list.join(' and ') : `${list.slice(0, -1).join(', ')} and ${list.at(-1)}`);
+const internal = (detail) => new Error(`internal error, do not trust this result: ${detail}`);
+
+/**
+ * One-to-one source translation is kept as '+<offset>' so that the same mapping compares as one outcome.
+ * Where the other side translates to a single address X, the packets with source X - offset get the text of X,
+ * so that the same resulting address always has the same text.
+ * @param pieces [{set, outcome}] @param addresses the single addresses (bigint) that either side translates to
+ * @returns pieces, split where needed; other properties are kept
+ */
+export function alignSources(sets, family, pieces, addresses) {
+  const limit = 1n << BigInt(widthOf(family));
+  return pieces.flatMap((piece) => {
+    const { source } = piece.outcome;
+    if (!source.startsWith('+')) return [piece];
+    const offset = BigInt(source.slice(1));
+    const split = [];
+    let rest = piece.set;
+    for (const address of addresses) {
+      const from = address - offset;
+      if (from < 0n || from >= limit) continue;
+      const set = sets.and(rest, sets.range('source', from, from));
+      if (set === sets.EMPTY) continue;
+      rest = sets.minus(rest, set);
+      split.push({ ...piece, set, outcome: { ...piece.outcome, source: formatIp({ family, value: address }) } });
+    }
+    if (rest !== sets.EMPTY) split.push({ ...piece, set: rest });
+    return split;
+  });
+}
+
+const singleAddresses = (outcomes) => [...new Set(outcomes.map((each) => parseIp(each.outcome.source)?.value).filter((value) => value !== undefined))];
+
+// A small repeatable generator, so that a failed check can be run again.
+const randomFrom = (seed) => {
+  let state = seed;
+  return (count) => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return Math.floor((state / 2 ** 32) * count);
+  };
+};
+
+// The spec does not compare traffic that leaves by the link it came in on: against a drop it is no difference.
+const isDrop = (outcome) => outcome.kind === 'drop' || outcome.kind === 'same-link';
+const comparedKey = (outcome) => (isDrop(outcome) ? 'drop' : outcomeKey(outcome));
+
+/**
+ * Compare two firewalls, packet for packet.
+ * @returns the report described in the plan ("Shared interfaces")
+ */
+export function compareFirewalls(left, right, options = {}) {
+  try {
+    return compare(left, right, options);
+  } catch (error) {
+    if (error instanceof TooLarge || (error instanceof RangeError && /call stack|allocation|maximum size/i.test(error.message))) {
+      throw new Error(TOO_LARGE, { cause: error });
+    }
+    throw error;
+  }
+}
+
+function compare(left, right, { mapText = '', maxNodes, onProgress = () => {} }) {
+  const started = performance.now();
+  const map = parseMap(mapText);
+  const table = pairLinks(left, right, map.entries);
+  const firewalls = { left: withinLimits(left), right: withinLimits(right) };
+  const ids = { left: table.leftId, right: table.rightId };
+  const rowName = (id) => {
+    const row = table.rows[id];
+    return row.left && row.right && row.left !== row.right ? `${row.left} / ${row.right}` : row.left ?? row.right;
+  };
+
+  const context = { firewalls, ids, table, rowName, assumptions: new Set(), sameLink: null, differences: [], unsure: [], checked: 0, nodes: 0, different: false, unsettled: false };
+  for (const family of [4, 6]) {
+    onProgress(`Comparing IPv${family}`);
+    compareFamily(context, family, maxNodes, onProgress);
+  }
+
+  const report = buildReport(context, left, right, map);
+  report.stats = { nodes: context.nodes, milliseconds: Math.round(performance.now() - started) };
+  return report;
+}
+
+function compareFamily(context, family, maxNodes, onProgress) {
+  const { firewalls, ids, table } = context;
+  const sets = createSets({ family, ...(maxNodes ? { maxNodes } : {}) });
+  const { EMPTY, ALL, and, or, minus } = sets;
+  const names = new Set();
+  const create = sets.variable;
+  sets.variable = (name) => {
+    names.add(name);
+    if (names.size > CONDITION_LIMIT) throw new Error(`This comparison is too large: more than ${CONDITION_LIMIT} conditions. No result is given.`);
+    return create(name);
+  };
+  const not = (set) => minus(ALL, set);
+  const anyOf = (list) => sets.any(list);
+  const noEgress = (set) => sets.forSome(set, 'egress');
+
+  const [a, b] = SIDES.map((side) => evaluate(sets, firewalls[side], side, table, family));
+  const { domain } = a;
+  const addresses = singleAddresses([...a.outcomes, ...b.outcomes]);
+
+  // Outcome sets by key, after the source text rule.
+  const keyed = (result) => {
+    const byKey = new Map();
+    for (const piece of alignSources(sets, family, result.outcomes, addresses)) {
+      const key = outcomeKey(piece.outcome);
+      const held = byKey.get(key);
+      if (held) held.set = or(held.set, piece.set);
+      else byKey.set(key, { key, outcome: piece.outcome, set: piece.set });
+    }
+    return byKey;
+  };
+  const keys = { left: keyed(a), right: keyed(b) };
+  // The same, as they are compared.
+  const compared = Object.fromEntries(SIDES.map((side) => {
+    const byKey = new Map();
+    for (const { outcome, set } of keys[side].values()) {
+      const key = comparedKey(outcome);
+      byKey.set(key, { key, set: or(byKey.get(key)?.set ?? EMPTY, set) });
+    }
+    return [side, byKey];
+  }));
+
+  // Forwarded out of a link that has no partner on the other side and was not marked as gone.
+  const unmapped = (outcome) => outcome.kind === 'forward' && table.rows[outcome.egress].how === null;
+  const where = (side, wanted) => anyOf([...keys[side].values()].filter((each) => wanted(each.outcome)).map((each) => each.set));
+  const forwards = { left: where('left', (outcome) => outcome.kind === 'forward'), right: where('right', (outcome) => outcome.kind === 'forward') };
+  const strays = { left: where('left', unmapped), right: where('right', unmapped) };
+  const drops = { left: where('left', isDrop), right: where('right', isDrop) };
+
+  // Whose egress is unknown, and whether both sides leave it unknown for the same reason.
+  const unknown = { left: new Map(a.egressUnknown.map((each) => [each.key, each.set])), right: new Map(b.egressUnknown.map((each) => [each.key, each.set])) };
+  const same = anyOf([...unknown.left].map(([key, set]) => and(set, unknown.right.get(key) ?? EMPTY)));
+  const anyUnknown = anyOf([...unknown.left.values(), ...unknown.right.values()]);
+  const apart = minus(anyUnknown, same);
+  const together = minus(domain, apart);
+
+  // The egress link is part of the packet: compare key by key.
+  const differs = anyOf([...compared.left.values()].map((each) => minus(and(each.set, together), compared.right.get(each.key)?.set ?? EMPTY)));
+  const open = or(and(strays.left, forwards.right), and(strays.right, forwards.left));
+  let difference = minus(differs, open);
+  let maybe = differs;
+
+  // Where the reasons differ, the two egresses are unrelated: nothing may be read off equal values.
+  if (apart !== EMPTY) {
+    const may = {};
+    const only = {};
+    for (const side of SIDES) {
+      may[side] = new Map();
+      // An unsettled forward has no known egress or next hop, so here a forward is only its translations.
+      for (const { outcome, set } of keys[side].values()) {
+        const key = outcome.kind === 'forward' ? comparedKey({ ...outcome, egress: null, nextHop: null }) : comparedKey(outcome);
+        const possible = noEgress(and(set, apart));
+        if (possible !== EMPTY) may[side].set(key, or(may[side].get(key) ?? EMPTY, possible));
+      }
+      let once = EMPTY;
+      let twice = EMPTY;
+      for (const set of may[side].values()) {
+        twice = or(twice, and(once, set));
+        once = or(once, set);
+      }
+      only[side] = new Map([...may[side]].map(([key, set]) => [key, minus(set, twice)]));
+    }
+    const shared = [...may.left.keys()].filter((key) => may.right.has(key));
+    const sure = anyOf(shared.filter((key) => !key.startsWith('forward')).map((key) => and(only.left.get(key), only.right.get(key))));
+    const openApart = or(and(noEgress(and(strays.left, apart)), noEgress(and(forwards.right, apart))), and(noEgress(and(strays.right, apart)), noEgress(and(forwards.left, apart))));
+    const disjoint = minus(apart, anyOf(shared.map((key) => and(may.left.get(key), may.right.get(key)))));
+    difference = or(difference, and(minus(disjoint, openApart), apart));
+    maybe = or(maybe, minus(apart, sure));
+  }
+  difference = and(difference, domain);
+  maybe = and(maybe, domain);
+
+  // Say so where one side sends a packet back and the other drops it.
+  const of = (side, kind) => where(side, (outcome) => outcome.kind === kind);
+  for (const [side, other] of [['left', 'right'], ['right', 'left']]) {
+    const back = of(side, 'same-link');
+    const gone = of(other, 'drop');
+    if (and(and(back, gone), together) !== EMPTY || and(noEgress(and(back, apart)), noEgress(and(gone, apart))) !== EMPTY) context.sameLink ??= side;
+  }
+
+  const different = sets.forAll(difference, 'conditions');
+  const unsure = minus(sets.forSome(maybe, 'conditions'), different);
+  if (different !== EMPTY) context.different = true;
+  if (unsure !== EMPTY) context.unsettled = true;
+
+  // An assumption counts only when both sides ask the same question.
+  for (const [name, label] of a.assumptions) if (b.assumptions.has(name)) context.assumptions.add(label);
+
+  const space = { family, sets, a, b, keys, addresses, unknown, apart, forwards, drops, domain, strays };
+  explainDifferences(context, space, and(difference, different), context.differences, false);
+  explainDifferences(context, space, and(maybe, unsure), context.unsure, true);
+
+  onProgress('Checking the answer');
+  checkAnswer(context, space, { difference, maybe, together });
+  context.nodes += sets.nodeCount();
+}
+
+// ---- Explaining ----
+
+function explainDifferences(context, space, part, list, isUnsure) {
+  const { sets, a, b, apart, forwards, drops, domain, family, addresses } = space;
+  const { EMPTY, and, minus, or } = sets;
+  if (part === EMPTY || list.length >= DIFFERENCE_LIMIT) return;
+  const results = { left: a, right: b };
+  const groups = new Map();
+  let pairs = 0;
+  let cut = false;
+
+  const leaves = function* (side, set) {
+    for (const leaf of results[side].explain(set)) yield* alignSources(sets, family, [leaf], addresses);
+  };
+
+  // Opened first, then closed, then the rest, so that the limit drops the least urgent ones.
+  // Outside `apart` both sides have the same egress value; inside it each side has its own, so there
+  // "forwards" and "drops" mean for any egress. Opened is dropped to forwarded, never "delivered to the firewall".
+  const todo = [];
+  // Conditions can put one packet on either side of that line, so an egress value left over from the
+  // other case is forgotten first.
+  for (const [within, separate] of [[minus(part, apart), false], [and(sets.forSome(and(part, apart), 'egress'), apart), true]]) {
+    const any = (set) => (separate ? sets.forSome(and(set, apart), 'egress') : set);
+    const opened = and(and(within, any(drops.left)), any(forwards.right));
+    const closed = and(and(within, any(drops.right)), any(forwards.left));
+    todo.push(['opened', opened, separate], ['closed', closed, separate], ['changed', minus(within, or(opened, closed)), separate]);
+  }
+  todo.sort((one, other) => ORDER[one[0]] - ORDER[other[0]]);
+
+  for (const [kind, set, separate] of todo) {
+    if (set === EMPTY || cut) continue;
+    for (const leftLeaf of leaves('left', set)) {
+      const reach = separate ? sets.forSome(leftLeaf.set, 'egress') : leftLeaf.set;
+      const rest = separate ? and(set, reach) : leftLeaf.set;
+      for (const rightLeaf of leaves('right', rest)) {
+        const both = separate ? and(and(reach, sets.forSome(rightLeaf.set, 'egress')), set) : rightLeaf.set;
+        const identical = comparedKey(leftLeaf.outcome) === comparedKey(rightLeaf.outcome);
+        if (both === EMPTY || (identical && !(separate && leftLeaf.outcome.kind === 'forward'))) continue;
+        if (kind === 'opened' && !(isDrop(leftLeaf.outcome) && rightLeaf.outcome.kind === 'forward')) continue;
+        if (kind === 'closed' && !(leftLeaf.outcome.kind === 'forward' && isDrop(rightLeaf.outcome))) continue;
+        pairs++;
+        addPair(context, space, groups, { kind, separate, both, left: leftLeaf, right: rightLeaf, isUnsure });
+        cut = groups.size >= DIFFERENCE_LIMIT - list.length || pairs >= PAIR_LIMIT;
+        if (cut) break;
+      }
+      if (cut) break;
+    }
+  }
+
+  // The list must speak for every packet of the part, unless it says that it was cut short.
+  const covered = sets.forSome(sets.any([...groups.values()].flatMap((group) => group.sets)), 'egress');
+  if (!cut && minus(sets.forSome(part, 'egress'), covered) !== EMPTY) throw internal('the listed differences leave packets out');
+  if (cut) context.cut = true;
+
+  const found = [...groups.values()].map((group) => describe(context, space, group, domain));
+  if (cut && found.length) found.at(-1).truncated = true;
+  list.push(...found);
+}
+
+const causeOf = (left, right) => {
+  if ((left.outcome.kind === 'self') !== (right.outcome.kind === 'self')) return 'own-address';
+  if (left.translation.offset !== right.translation.offset || left.translation.portOffset !== right.translation.portOffset) return 'destination-nat';
+  if (left.via !== right.via || left.hop !== right.hop || left.reasonKey !== right.reasonKey
+    || (left.reason === 'no-route') !== (right.reason === 'no-route') || left.outcome.kind === 'same-link' || right.outcome.kind === 'same-link') return 'route';
+  if ((left.outcome.kind === 'drop') !== (right.outcome.kind === 'drop')) return 'policy';
+  return 'source-nat';
+};
+
+/** What one side does, in words, without the rule's name. */
+const detailOf = (context, space, leaf, cause) => {
+  const { family } = space;
+  if (cause === 'route' && leaf.outcome.kind === 'forward') {
+    const link = leaf.reasonKey ? 'a link the config does not settle' : context.rowName(leaf.outcome.egress);
+    return `, leaves by ${link}${leaf.outcome.nextHop ? ` via ${leaf.outcome.nextHop.replace(/\d+ /g, '')}` : ''}`;
+  }
+  if (cause === 'source-nat') {
+    const source = leaf.nominal;
+    if (source === '') return ', source not changed';
+    if (source.startsWith('+')) return `, source moved by ${source.slice(1)} (one to one)`;
+    return `, source becomes ${source}`;
+  }
+  if (cause === 'destination-nat') {
+    const { offset, portOffset } = leaf.translation;
+    if (!offset && !portOffset) return ', destination not changed';
+    const sample = space.sets.pick(leaf.set);
+    const parts = [];
+    if (offset) parts.push(`destination becomes ${formatIp({ family, value: sample.destination + offset })}`);
+    if (portOffset) parts.push(`port becomes ${sample.destinationPort + portOffset}`);
+    return `, ${parts.join(', ')}`;
+  }
+  return '';
+};
+
+const baseResult = (leaf) => {
+  if (leaf.outcome.kind === 'self') return 'delivered to the firewall itself';
+  if (leaf.outcome.kind === 'same-link') return 'sent back out of the link it came in on';
+  if (leaf.reason === 'no-route') return 'dropped, there is no route or the link is off';
+  const allowed = leaf.outcome.kind === 'forward';
+  if (leaf.rule === null) return allowed ? 'allowed by default' : 'dropped, no rule matches';
+  return `${allowed ? 'allowed' : 'dropped'} by ${leaf.rule}`;
+};
+
+function addPair(context, space, groups, pair) {
+  const { sets } = space;
+  const { kind, left, right, both, isUnsure } = pair;
+  const cause = causeOf(left, right);
+  const why = isUnsure ? reasonsFor(context, space, pair) : [];
+  const sides = {};
+  for (const [side, leaf] of [['left', left], ['right', right]]) {
+    sides[side] = { result: baseResult(leaf) + detailOf(context, space, leaf, cause), rule: leaf.rule, ruleIndex: leaf.ruleIndex };
+    if (isUnsure) sides[side] = dependsOn(context, space, pair, side) ?? sides[side];
+  }
+  // A difference in policy belongs to its pair of rules. Any other cause is one thing, however many rules,
+  // links or destinations it touches: only what that cause is about tells two of them apart.
+  const about = {
+    'own-address': (leaf) => leaf.outcome.kind === 'self',
+    'destination-nat': (leaf) => [String(leaf.translation.offset), leaf.translation.portOffset],
+    // An unsettled egress is one thing, whichever link the packet field stands for.
+    route: (leaf) => [isDrop(leaf.outcome) ? 'drop' : leaf.outcome.kind, leaf.reasonKey ? 'open' : leaf.via, leaf.hop, leaf.reason === 'no-route'],
+    'source-nat': (leaf) => leaf.nominal,
+  };
+  const identity = cause === 'policy'
+    ? [sides.left.result, sides.right.result, left.ruleIndex, right.ruleIndex, left.dnat, right.dnat]
+    : [about[cause](left), about[cause](right)];
+  const destinations = cause === 'own-address' ? sets.values(both, 'destination', DIFFERENCE_LIMIT).ranges : [null];
+  for (const each of destinations) {
+    let part = both;
+    if (each) part = sets.and(both, sets.range('destination', each[0], each[1]));
+    if (part === sets.EMPTY) continue;
+    const key = JSON.stringify([kind, cause, why, identity, each && String(each[0])]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { kind, cause, why, isUnsure, sides, separate: pair.separate, sets: [], rules: { left: new Set(), right: new Set() }, pairs: new Set(), egress: { left: new Set(), right: new Set() }, byPacketEgress: false };
+      groups.set(key, group);
+    }
+    group.sets.push(part);
+    // The words shown are those of the first rule. "Dropped" says more than "sent back", which only some links do.
+    const rank = (each) => (each.result.startsWith('sent back') ? 1e9 : 0) + (each.ruleIndex ?? 1e6);
+    for (const side of SIDES) if (rank(sides[side]) < rank(group.sides[side])) group.sides[side] = sides[side];
+    group.pairs.add(`${left.ruleIndex} ${right.ruleIndex}`);
+    for (const [side, leaf] of [['left', left], ['right', right]]) {
+      if (sides[side].ruleIndex !== null) group.rules[side].add(sides[side].ruleIndex);
+      if (leaf.outcome.kind === 'forward') group.egress[side].add(leaf.outcome.egress);
+    }
+    // Both sides leave the egress open for the same reason: the report says "if it leaves by".
+    if (!pair.separate && left.reasonKey && left.reasonKey === right.reasonKey) group.byPacketEgress = true;
+  }
+}
+
+/** For an unsure packet: does this side alone already depend on something the packet does not show? */
+function dependsOn(context, space, pair, side) {
+  const { sets } = space;
+  const result = side === 'left' ? space.a : space.b;
+  const packets = sets.forSome(pair.both, 'conditions');
+  const found = [];
+  for (const leaf of result.explain(packets)) {
+    found.push(leaf);
+    if (found.length > 20) break;
+  }
+  if (new Set(found.map((leaf) => comparedKey(leaf.outcome))).size < 2) return null;
+  const names = [...new Set(found.flatMap((leaf) => sets.variablesIn(leaf.set)))];
+  if (!names.length) return null;
+  const conditional = found.find((leaf) => leaf.rule !== null && sets.variablesIn(leaf.set).length) ?? found[0];
+  return { result: `depends on ${joined(names.map((name) => labelOf(space, name)))}`, rule: conditional.rule, ruleIndex: conditional.ruleIndex };
+}
+
+const labelOf = (space, name) => space.a.labels.get(name) ?? space.b.labels.get(name) ?? name;
+
+/** Why one pair of decisions cannot be settled, in words. */
+function reasonsFor(context, space, { both, left, right, separate }) {
+  const { sets, a, b, unknown } = space;
+  const why = sets.variablesIn(both).map((name) => {
+    const inLeft = a.labels.has(name);
+    const inRight = b.labels.has(name);
+    if (inLeft && inRight) return labelOf(space, name);
+    return `${labelOf(space, name)} (${inLeft ? 'old' : 'new'} config only)`;
+  });
+  if (separate) {
+    const reasonOf = (side) => [...unknown[side]].find(([, set]) => sets.and(set, both) !== sets.EMPTY)?.[0] ?? null;
+    why.push(reasonWords(reasonOf('left'), reasonOf('right')));
+  }
+  for (const leaf of [left, right]) {
+    const { kind, egress } = leaf.outcome;
+    if (kind === 'forward' && context.table.rows[egress].how === null) why.push(`which link is the partner of ${context.rowName(egress)} is not known`);
+  }
+  return [...new Set(why)];
+}
+
+const reasonWords = (left, right) => {
+  const why = (reason) => reason?.split(' ')[0] ?? null;
+  const [old, fresh] = [why(left), why(right)];
+  if (old === 'steering' && fresh === 'steering') {
+    const rules = (reason) => reason.slice(0, reason.lastIndexOf(' over '));
+    return rules(left) === rules(right) ? 'the routes below the traffic steering differ' : 'the two sides steer traffic differently';
+  }
+  if (old === 'steering') return 'the old side steers traffic';
+  if (fresh === 'steering') return 'the new side steers traffic';
+  if (old === 'learned' && fresh === 'learned') return 'the static routes below the learned ones differ';
+  if (old === 'learned' || fresh === 'learned') return 'routes are learned on one side only';
+  if (old === 'tie' && fresh === 'tie') return 'equal routes leave the link open, and they differ between the sides';
+  return `equal routes leave the link open on the ${old === 'tie' ? 'old' : 'new'} side`;
+};
+
+/** The services of a set as text, and the set of everything that text names. */
+function servicesOf(sets, family, set, domain) {
+  const { EMPTY, ALL, and, or, minus } = sets;
+  const fields = (each) => ['ingress', 'egress', 'destination', 'source', 'sourcePort'].reduce((result, field) => sets.forSome(result, field), sets.forSome(each, 'conditions'));
+  const flat = fields(set);
+  const whole = fields(domain);
+  if (flat === whole) return { services: ['any'], box: whole, truncated: false };
+  const services = [];
+  const boxes = [];
+  let truncated = false;
+  let rest = flat;
+  for (const protocol of [6, 17, 132, family === 4 ? 1 : 58]) {
+    const one = sets.range('protocol', protocol, protocol);
+    const held = and(rest, one);
+    if (held === EMPTY) continue;
+    rest = minus(rest, held);
+    const name = protocolName(protocol);
+    const { ranges, complete } = sets.values(held, 'destinationPort', LIST_LIMIT);
+    if (!complete) truncated = true;
+    for (const [from, to] of ranges) {
+      boxes.push(and(one, sets.range('destinationPort', from, to)));
+      if (PORT_PROTOCOLS.has(protocol)) {
+        services.push(from === 0 && to === 65535 ? `${name} any port` : from === to ? `${name} ${from}` : `${name} ${from}-${to}`);
+      } else if (from === 0 && to === 65535) services.push(name);
+      else {
+        const type = from >> 8;
+        const wholeType = from === type * 256 && to === from + 255;
+        services.push(from === to ? `${name} type ${type} code ${from & 255}` : wholeType ? `${name} type ${type}` : `${name} type ${type} to ${to >> 8}`);
+      }
+    }
+  }
+  if (rest !== EMPTY) {
+    const { ranges, complete } = sets.values(rest, 'protocol', LIST_LIMIT);
+    const count = ranges.reduce((total, [from, to]) => total + to - from + 1, 0);
+    if (complete && count <= LIST_LIMIT) {
+      for (const [from, to] of ranges) {
+        for (let protocol = from; protocol <= to; protocol++) services.push(`protocol ${protocol}`);
+        boxes.push(sets.range('protocol', from, to));
+      }
+    } else {
+      services.push('other protocols');
+      boxes.push(ALL);
+      truncated = true;
+    }
+  }
+  return { services, box: and(boxes.reduce(or, EMPTY), whole), truncated };
+}
+
+function describe(context, space, group, domain) {
+  const { sets, family, a, b } = space;
+  const { EMPTY, ALL, and, or, any } = sets;
+  const set = any(group.sets);
+  const full = 1n << BigInt(widthOf(family));
+  const values = (field) => sets.values(set, field, LIST_LIMIT);
+
+  const from = sets.values(set, 'ingress', 256).ranges.flatMap(([low, high]) => Array.from({ length: high - low + 1 }, (_, i) => low + i));
+  const forwarding = group.kind === 'opened' ? group.egress.right : group.kind === 'closed' ? group.egress.left : new Set([...group.egress.left, ...group.egress.right]);
+  const to = [...forwarding].sort((one, other) => one - other);
+
+  let truncated = false;
+  const boxes = [any(from.map((id) => sets.range('ingress', id, id)))];
+  const listed = (field) => {
+    const { ranges, complete } = values(field);
+    if (!complete) truncated = true;
+    boxes.push(complete ? any(ranges.map(([low, high]) => sets.range(field, low, high))) : EMPTY);
+    if (ranges.length === 1 && ranges[0][0] === 0n && ranges[0][1] === full - 1n) return ['any'];
+    return ranges.map(([low, high]) => formatRange({ family, low, high }));
+  };
+  const sources = listed('source');
+  const destinations = listed('destination');
+  const service = servicesOf(sets, family, set, domain);
+  if (service.truncated) truncated = true;
+  boxes.push(service.box);
+  const projected = sets.forSome(sets.forSome(set, 'conditions'), 'egress');
+  const box = sets.forSome(and(boxes.reduce((result, each) => and(result, each), ALL), domain), 'egress');
+  const exact = !truncated && projected === box;
+
+  // Sources that the routes place behind the link they arrive on make the better example.
+  const likely = or(a.likelySources(), b.likelySources());
+  let sample = and(set, likely);
+  const unlikelySource = sample === EMPTY;
+  if (unlikelySource) sample = set;
+  for (const [field, choices] of [['protocol', [6, 17, family === 4 ? 1 : 58]], ['destinationPort', [443, 80, 22, 53]], ['sourcePort', [40000]]]) {
+    for (const choice of choices) {
+      const narrowed = and(sample, sets.range(field, choice, choice));
+      if (narrowed === EMPTY) continue;
+      sample = narrowed;
+      break;
+    }
+  }
+  // An address a little way into the range reads better than its first one.
+  for (const [field, favourite] of [['source', null], ['destination', family === 4 ? '198.51.100.7' : '2001:db8::7']]) {
+    const [first] = sets.values(sample, field, 1).ranges;
+    const size = first[1] - first[0];
+    for (const value of [favourite && parseIp(favourite).value, first[0] + (size < 7n ? size : 7n)]) {
+      if (value === null) continue;
+      const narrowed = and(sample, sets.range(field, value, value));
+      if (narrowed === EMPTY) continue;
+      sample = narrowed;
+      break;
+    }
+  }
+  const packet = sets.pick(sample);
+  checkExample(context, space, sample, packet);
+
+  const nameOf = (id) => context.rowName(id);
+  const example = {
+    from: nameOf(packet.ingress),
+    source: formatIp({ family, value: packet.source }),
+    sourcePort: packet.sourcePort,
+    protocol: protocolName(packet.protocol),
+    destination: formatIp({ family, value: packet.destination }),
+    destinationPort: packet.destinationPort,
+    to: to.length ? nameOf(to.includes(packet.egress) ? packet.egress : to[0]) : '',
+  };
+
+  const sideOf = (side) => {
+    const indexes = [...group.rules[side]].sort((one, other) => one - other);
+    const rules = context.firewalls[side].stages.flatMap((stage) => stage.rules);
+    const ruleIndex = indexes[0] ?? null;
+    return {
+      result: group.sides[side].result,
+      rule: ruleIndex === null ? null : rules[ruleIndex].name,
+      ruleIndex,
+      ruleIndexes: indexes,
+      lines: ruleIndex === null ? [] : rules[ruleIndex].lines,
+    };
+  };
+
+  const difference = {
+    kind: group.kind, cause: group.cause, ipVersion: family,
+    from: from.map(nameOf), to: to.map(nameOf), sources, destinations, services: service.services,
+    exact, truncated, example, left: sideOf('left'), right: sideOf('right'),
+    unlikelySource, count: group.pairs.size, text: '',
+    ...(group.isUnsure ? { why: group.why.length ? group.why : ['the configs do not settle it'] } : {}),
+  };
+  difference.text = sentence(difference, group.byPacketEgress);
+  return difference;
+}
+
+function sentence(difference, byPacketEgress) {
+  const anyHost = difference.sources[0] === 'any';
+  const who = anyHost ? '' : joined(difference.sources);
+  const where = difference.destinations[0] === 'any' ? 'any address' : joined(difference.destinations);
+  const by = difference.services[0] === 'any' ? 'any service' : joined(difference.services);
+  const on = difference.to.length ? (byPacketEgress ? `, if it leaves by ${difference.to.join(' or ')},` : ` on ${joined(difference.to)}`) : '';
+  const from = joined(difference.from);
+  // "Some" when the lists, read together, name more than what differs.
+  const named = `${anyHost ? 'hosts' : `hosts in ${who}`} on ${from}`;
+  const hosts = difference.exact ? named : `some ${named}`;
+  const Hosts = `${hosts[0].toUpperCase()}${hosts.slice(1)}`;
+  if (difference.why) {
+    const verb = { opened: 'can newly reach', closed: 'can still reach', changed: 'are treated the same when they reach' }[difference.kind];
+    return `Cannot tell whether ${hosts} ${verb} ${where}${on} by ${by}: ${difference.why.join('; ')}.`;
+  }
+  if (difference.kind === 'opened') return `${Hosts} can now reach ${where}${on} by ${by}.`;
+  if (difference.kind === 'closed') return `${Hosts} can no longer reach ${where}${on} by ${by}.`;
+  return `${difference.exact ? 'Traffic' : 'Some traffic'} from ${anyHost ? '' : `${who} on `}${from} to ${where}${on} by ${by} is handled differently: before, ${difference.left.result}; now, ${difference.right.result}.`;
+}
+
+// ---- Checking the answer with the oracle ----
+
+/** The set holding exactly one packet: its fields and the conditions that `within` mentions. */
+function pointOf(sets, within, packet, fields) {
+  let point = within;
+  for (const field of fields) point = sets.and(point, sets.range(field, packet[field], packet[field]));
+  return point;
+}
+
+const FIELDS = ['ingress', 'protocol', 'destinationPort', 'destination', 'source', 'sourcePort'];
+
+/**
+ * The oracle and the sets must give one packet the same outcome and the same egress reason.
+ * @returns the oracle's outcome key
+ */
+function checkPacket(context, space, side, packet) {
+  const { sets, keys, unknown, family } = space;
+  const oracle = outcomeOf(context.firewalls[side], side, context.ids[side], packet);
+  const held = [...keys[side].values()].filter((each) => sets.has(each.set, packet));
+  const shown = () => `${side} side, ${formatIp({ family, value: packet.source })} to ${formatIp({ family, value: packet.destination })} protocol ${packet.protocol} port ${packet.destinationPort} on link ${packet.ingress}`;
+  if (held.length !== 1) throw internal(`${shown()} is in ${held.length} outcomes`);
+  // '+offset' stands for one address per source.
+  const { outcome } = held[0];
+  const source = outcome.source.startsWith('+') ? formatIp({ family, value: packet.source + BigInt(outcome.source.slice(1)) }) : outcome.source;
+  const expected = outcomeKey({ ...outcome, source });
+  const actual = outcomeKey(oracle.outcome);
+  if (expected !== actual) throw internal(`${shown()} gives "${actual}", the sets say "${expected}"`);
+  const reason = [...unknown[side]].find(([, set]) => sets.has(set, packet))?.[0] ?? null;
+  if (reason !== oracle.egressReason) throw internal(`${shown()} has egress reason "${oracle.egressReason}", the sets say "${reason}"`);
+  return comparedKey(oracle.outcome);
+}
+
+/** Run the example of a difference on both sides. Each side may take its own egress when the reasons differ. */
+function checkExample(context, space, sample, packet) {
+  const { sets, keys, apart } = space;
+  context.checked++;
+  for (const side of SIDES) {
+    if (!sets.has(apart, packet)) {
+      checkPacket(context, space, side, packet);
+      continue;
+    }
+    const point = pointOf(sets, sets.ALL, packet, FIELDS);
+    const conditions = sets.variablesIn(sample).concat([...keys[side].values()].flatMap((each) => sets.variablesIn(each.set)));
+    const fixed = [...new Set(conditions)].reduce((result, name) => {
+      const variable = sets.variable(name);
+      return sets.and(result, packet.conditions.get(name) ? variable : sets.not(variable));
+    }, point);
+    const mine = sets.pick(sets.and(fixed, sets.any([...keys[side].values()].map((each) => each.set))));
+    if (!mine) throw internal('an example packet is in no outcome');
+    checkPacket(context, space, side, mine);
+  }
+}
+
+/** Values at and around every boundary the two configs name. */
+function boundaries(context, space) {
+  const { family, a, b } = space;
+  const limit = 1n << BigInt(widthOf(family));
+  const sources = new Set([0n, limit - 1n]);
+  const destinations = new Set([0n, limit - 1n]);
+  const ports = new Set([0, 22, 53, 80, 443, 2048, 65535]);
+  const protocols = new Set([1, 6, 17, 47, 58, 132]);
+  const near = (set, low, high) => {
+    for (const value of [low - 1n, low, high, high + 1n]) if (value >= 0n && value < limit) set.add(value);
+  };
+  const port = (value) => { if (value >= 0 && value <= 65535) ports.add(value); };
+  for (const side of SIDES) {
+    const firewall = context.firewalls[side];
+    const matches = [...firewall.stages.flatMap((stage) => stage.rules), ...firewall.dnat, ...firewall.snat].map((rule) => rule.match);
+    for (const match of matches) {
+      for (const [set, list] of [[sources, match.source], [destinations, match.destination]]) {
+        for (const range of list.ranges) if (range.family === family) near(set, range.low, range.high);
+      }
+      for (const term of match.services.terms) {
+        if (term.protocol !== 'any') protocols.add(term.protocol);
+        for (const range of [term.destinationPorts, term.sourcePorts]) if (range) for (const value of range) [value - 1, value, value + 1].forEach(port);
+        if (term.icmp) [-1, 0, 255, 256].forEach((step) => port(term.icmp.type * 256 + step));
+      }
+    }
+    for (const rule of firewall.dnat) {
+      for (const piece of rule.map) if (rule.family === family) near(destinations, piece.low, piece.high);
+      for (const piece of rule.ports) [piece.low, piece.high].forEach((value) => [-1, 0, 1].forEach((step) => port(Number(value) + step)));
+      // Destinations that rules name after translation, taken back to the original address.
+      for (const piece of rule.family === family ? rule.map : []) {
+        for (const value of [...destinations].slice(0, 500)) {
+          if (value >= piece.toLow && value <= piece.toLow + (piece.high - piece.low)) destinations.add(piece.low + (value - piece.toLow));
+        }
+      }
+    }
+    for (const rule of firewall.snat) for (const piece of rule.to.map) if (piece.low < limit) near(sources, piece.low, piece.high < limit ? piece.high : limit - 1n);
+    const prefixes = [...firewall.routes.map((route) => route.prefix), ...firewall.links.flatMap((link) => link.addresses)];
+    for (const prefix of prefixes.filter((each) => each.family === family)) {
+      const { low, high } = rangeOf(prefix);
+      for (const set of [sources, destinations]) near(set, low, high);
+      destinations.add(prefix.value);
+    }
+  }
+  const names = [...new Set([...a.labels.keys(), ...b.labels.keys()])];
+  return { sources: [...sources], destinations: [...destinations], ports: [...ports], protocols: [...protocols], names };
+}
+
+function checkAnswer(context, space, { difference, maybe, together }) {
+  const { family, sets, keys, domain, strays } = space;
+  if (domain === sets.EMPTY) return;
+  const random = randomFrom(family * 7919);
+  const choose = (list) => list[random(list.length)];
+  const pools = boundaries(context, space);
+  const inbound = context.table.rows.filter((row) => row.left !== null && row.right !== null).map((row) => row.id);
+
+  const check = (packet) => {
+    context.checked++;
+    const [one, other] = SIDES.map((side) => checkPacket(context, space, side, packet));
+    // Where the egress is one packet field, the difference set must say exactly what the two outcomes say.
+    if (!sets.has(together, packet)) return;
+    if (one === other ? sets.has(maybe, packet) : !sets.has(maybe, packet)) throw internal('the difference set does not match the outcomes');
+    if (sets.has(difference, packet) && one === other) throw internal('the difference set holds a packet that does not differ');
+    if (one !== other && !sets.has(difference, packet) && !sets.has(strays.left, packet) && !sets.has(strays.right, packet)) {
+      throw internal('the difference set misses a packet that differs');
+    }
+  };
+
+  // Half from the outcome sets, so that rare outcomes are reached.
+  const outcomes = SIDES.flatMap((side) => [...keys[side].values()].map((each) => each.set));
+  const stride = Math.max(1, Math.ceil(outcomes.length / (CHECKS / 8)));
+  const picked = [];
+  for (let i = 0; i < outcomes.length; i += stride) picked.push(sets.pick(outcomes[i]));
+
+  // Each family gets half of the packets.
+  for (let i = 0; i < CHECKS / 4; i++) {
+    const protocol = choose(pools.protocols.filter((each) => each !== (family === 4 ? 58 : 1)));
+    const icmp = protocol === 1 || protocol === 58;
+    const ported = PORT_PROTOCOLS.has(protocol);
+    check({
+      family, ingress: choose(inbound), egress: random(context.table.rows.length), protocol,
+      destinationPort: ported || icmp ? choose(pools.ports) : 0, sourcePort: ported ? choose(pools.ports) : 0,
+      destination: choose(pools.destinations), source: choose(pools.sources),
+      conditions: new Map(pools.names.map((name) => [name, random(2) === 1])),
+    });
+  }
+  for (let i = 0; i < CHECKS / 4 && picked.length; i++) {
+    // The picked packet, with one field moved to a boundary.
+    const base = picked[i % picked.length];
+    const field = ['source', 'destination', 'ingress', 'egress'][random(4)];
+    const moved = { ...base };
+    if (i >= picked.length) {
+      moved[field] = field === 'source' ? choose(pools.sources) : field === 'destination' ? choose(pools.destinations)
+        : field === 'ingress' ? choose(inbound) : random(context.table.rows.length);
+    }
+    check(moved);
+  }
+}
+
+// ---- The report ----
+
+/** Everything in a firewall that can affect an outcome, with links as row ids and without names or display text. */
+function structureOf(firewall, ids) {
+  const row = (name) => (name === 'drop' ? name : ids.get(name) ?? null);
+  const parts = {
+    links: firewall.links.filter((link) => ids.has(link.name))
+      .map(({ name, kind, enabled, addresses, dynamicAddress }) => ({ id: ids.get(name), kind, enabled, addresses, dynamicAddress }))
+      .sort((one, other) => one.id - other.id),
+    routes: firewall.routes.map(({ family, prefix, out, nextHop, preference }) => ({ family, prefix, to: row(out), nextHop, preference })),
+    learns: firewall.learnsRoutes.yes,
+    steers: [firewall.steersTraffic.yes, firewall.steersTraffic.key],
+    dnat: firewall.dnat,
+    stages: firewall.stages,
+    snat: firewall.snat,
+  };
+  const display = new Set(['name', 'lines', 'label', 'line', 'text', 'assumption']);
+  return JSON.stringify(parts, (key, value) => {
+    if (display.has(key)) return undefined;
+    if (typeof value === 'bigint') return String(value);
+    if (['in', 'out', 'originalOut'].includes(key) && Array.isArray(value)) return value.map(row).sort();
+    if (key === 'forcesOut' && value !== null) return row(value);
+    // match.dnat names dnat rules; the list of rules itself holds objects.
+    if (key === 'dnat' && Array.isArray(value) && typeof value[0] === 'string') return value.map((name) => firewall.dnat.findIndex((rule) => rule.name === name)).sort();
+    return value;
+  });
+}
+
+function blockersOf(context, left, right, map) {
+  const { table, ids, firewalls } = context;
+  const blockers = [];
+  if (!table.rows.some((row) => row.left !== null && row.right !== null)) blockers.push('no link of one config is paired with a link of the other, so no traffic was compared');
+  for (const problem of map.problems) blockers.push(`line ${problem.line} of the link map cannot be read: ${problem.text}`);
+  blockers.push(...table.problems);
+  for (const row of table.rows) {
+    if (row.how !== null) continue;
+    const [side, word] = row.left !== null ? ['left', 'old'] : ['right', 'new'];
+    blockers.push(`link ${row[side]} of the ${word} config has no partner in the other config`);
+  }
+
+  // A statement outside any rule, or an unread NAT rule, needs an equal and shared partner on the other side.
+  const matched = []; // the old side's entries that have one
+  let lonely = false;
+  const unmatched = (mine, theirs) => {
+    const spare = [...theirs];
+    return mine.filter((entry) => {
+      const at = entry.shared ? spare.findIndex((other) => other.shared && other.key === entry.key) : -1;
+      if (at === -1) return true;
+      spare.splice(at, 1);
+      return false;
+    });
+  };
+  for (const [word, mine, theirs] of [['old', left, right], ['new', right, left]]) {
+    const alone = unmatched(mine.notUnderstood, theirs.notUnderstood);
+    for (const entry of alone) blockers.push(`line ${entry.line} of the ${word} config was not understood: ${entry.text}`);
+    if (alone.length) lonely = true;
+    if (word === 'old') matched.push(...mine.notUnderstood.filter((entry) => !alone.includes(entry)));
+  }
+  // An unread NAT rule that does nothing would otherwise be invisible in the sets.
+  for (const list of ['dnat', 'snat']) {
+    const [old, fresh] = SIDES.map((side) => firewalls[side][list].filter((rule) => rule.unread.length > 0)
+      .map((rule) => ({ rule, name: unreadVariable(side, 'match', rule, ids[side], firewalls[side]) })));
+    for (const [word, mine, theirs] of [['old', old, fresh], ['new', fresh, old]]) {
+      for (const { rule, name } of mine) {
+        if (theirs.some((other) => other.name === name)) {
+          if (word === 'old') matched.push(rule.unread[0]);
+          continue;
+        }
+        lonely = true;
+        blockers.push(`NAT rule ${rule.name} of the ${word} config was not fully understood (line ${rule.unread[0].line}: ${rule.unread[0].text})`);
+      }
+    }
+  }
+  // Equal on both sides is not enough: it may act on exactly the traffic that another change touches.
+  if (!lonely && matched.length && structureOf(firewalls.left, ids.left) !== structureOf(firewalls.right, ids.right)) {
+    for (const { line, text } of matched) blockers.push(`${text} (line ${line}) is the same on both sides, but this tool cannot tell whether it affects the parts that differ`);
+  }
+  return blockers;
+}
+
+/** Addresses that NAT uses inside a connected subnet without owning them: they need proxy ARP. */
+function proxyArp(firewall) {
+  const found = new Map();
+  const look = (address, family, rule) => {
+    for (const link of firewall.links) {
+      if (!link.enabled || link.addresses.some((each) => each.family === family && each.value === address)) continue;
+      const inside = link.addresses.some((each) => {
+        const { low, high } = rangeOf(each);
+        return each.family === family && address >= low && address <= high;
+      });
+      if (inside) found.set(`proxy ARP for ${formatIp({ family, value: address })} on ${link.name}`, rule.lines);
+    }
+  };
+  for (const rule of firewall.dnat) for (const piece of rule.map) look(piece.low, rule.family, rule);
+  const sources = [...firewall.snat.map((rule) => [rule, rule.to]), ...firewall.stages.flatMap((stage) => stage.rules).filter((rule) => rule.snat).map((rule) => [rule, rule.snat])];
+  for (const [rule, translation] of sources) {
+    for (const range of translation.kind === 'pool' ? translation.ranges : []) look(range.low, range.family, rule);
+  }
+  return [...found].map(([what, lines]) => ({ what, lines }));
+}
+
+function notComparedOf(context, side, firewall) {
+  const list = [...firewall.notCompared, ...proxyArp(firewall)];
+  const translations = [...firewall.snat.map((rule) => rule.to), ...firewall.stages.flatMap((stage) => stage.rules).map((rule) => rule.snat)];
+  if (translations.some((each) => each && each.kind !== 'none')) list.push({ what: 'whether source NAT keeps the source port', lines: [] });
+  for (const row of context.table.rows) {
+    if (row.how !== 'gone' || row[side] === null) continue;
+    const rules = firewall.stages.flatMap((stage) => stage.rules)
+      .filter((rule) => (rule.action === 'permit' || rule.unread.length) && [rule.in, rule.out].some((links) => links === 'any' || links.includes(row[side])));
+    list.push({
+      what: `traffic arriving on ${row[side]}, which is marked as gone${rules.length ? `; rules that can pass traffic through it: ${rules.map((rule) => rule.name).join(', ')}` : ''}`,
+      lines: rules.flatMap((rule) => rule.lines),
+    });
+  }
+  return list.map(({ what, lines }) => ({ side, what, lines }));
+}
+
+const ORDER = { opened: 0, closed: 1, changed: 2 };
+const spread = (difference) => (difference.services[0] === 'any' ? 1e9 : difference.services.length) * 1000
+  + (difference.sources[0] === 'any' || difference.destinations[0] === 'any' ? 999 : difference.sources.length + difference.destinations.length);
+const byUrgency = (one, other) => Number(one.unlikelySource) - Number(other.unlikelySource)
+  || ORDER[one.kind] - ORDER[other.kind] || spread(other) - spread(one);
+
+function buildReport(context, left, right, map) {
+  const { table, differences, unsure } = context;
+  differences.sort(byUrgency);
+  unsure.sort(byUrgency);
+  const blockers = blockersOf(context, left, right, map);
+  const assumptions = left.vendor === right.vendor ? [] : [...context.assumptions].sort().map((label) => `${label} means the same on both sides`);
+
+  let verdict = 'same';
+  if (context.different) verdict = 'different';
+  else if (context.unsettled || blockers.length || assumptions.length) verdict = 'cannot-tell';
+
+  const count = `${context.cut ? 'at least ' : ''}${plural(differences.length, 'difference')}`;
+  const unsettled = unsure.length ? `${plural(unsure.length, 'thing')} the configs cannot settle` : '';
+  let headline = 'These two firewalls treat every packet the same, for the traffic compared.';
+  if (verdict === 'different') headline = `These two firewalls do not treat every packet the same: ${count}${unsettled ? `, and ${unsettled}` : ''}.`;
+  else if (context.unsettled || blockers.length) {
+    const blocked = blockers.length ? `${blockers[0]}${blockers.length > 1 ? `, and ${plural(blockers.length - 1, 'more reason')}` : ''}` : '';
+    headline = `Cannot tell whether these two firewalls are the same: ${[unsettled, blocked].filter(Boolean).join('; ')}.`;
+  } else if (assumptions.length) headline = 'Same, if these assumptions hold.';
+
+  const side = (firewall) => ({
+    name: firewall.name,
+    vendor: firewall.vendor,
+    rules: firewall.stages.flatMap((stage) => stage.rules).map(({ name, lines, action }) => ({ name, lines, action })),
+  });
+  return {
+    schema: 1,
+    verdict,
+    headline,
+    left: side(left),
+    right: side(right),
+    links: table.rows.map(({ left: old, right: fresh, how }) => ({ left: old, right: fresh, how })),
+    differences,
+    unsure,
+    assumptions,
+    blockers,
+    notUnderstood: [['left', left], ['right', right]].flatMap(([name, firewall]) => firewall.notUnderstood.map(({ line, text }) => ({ side: name, line, text }))),
+    notCompared: [
+      ...notComparedOf(context, 'left', left),
+      ...notComparedOf(context, 'right', right),
+      ...(context.sameLink ? [{ side: context.sameLink, what: 'traffic that enters and leaves by the same link', lines: [] }] : []),
+    ],
+    checked: context.checked,
+  };
 }
