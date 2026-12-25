@@ -275,7 +275,8 @@ export function readPanos(text, { context } = {}) {
   skip(device, words('plugins platform'));
   skip(child(device, 'deviceconfig'), words('system setting high-availability'));
   const ipv6Firewalling = at(device, 'deviceconfig/setting/session/ipv6-firewalling');
-  if (ipv6Firewalling && ipv6Firewalling.text !== 'yes') lost('policy', ipv6Firewalling, 'session');
+  const ipv6Off = Boolean(ipv6Firewalling) && ipv6Firewalling.text !== 'yes';
+  if (ipv6Off) lost('policy', ipv6Firewalling, 'session');
   skip(network, new Set([...NO_EFFECT_NETWORK, 'virtual-wire']));
   if (entries(child(network, 'logical-router')).length) lost('routes', child(network, 'logical-router'), 'network', 'logical router (advanced routing) is not read');
 
@@ -318,6 +319,8 @@ export function readPanos(text, { context } = {}) {
     const name = node.entry;
     if (elsewhere.has(name) || firewall.links.some((link) => link.name === name)) return;
     const link = { name, zone: zoneOf.get(name) ?? null, kind, addresses: [], dynamicAddress: false, enabled: !down, lines: [node.line] };
+    // PAN-OS drops IPv6 that arrives where it is not enabled. With IPv6 firewalling off globally, the docs do not say.
+    link.carries = { 6: at(layer3, 'ipv6/enabled')?.text === 'yes' && (ipv6Off ? null : true) };
     firewall.links.push(link);
     const place = `interface ${name}`;
     const tag = child(node, 'tag')?.text;

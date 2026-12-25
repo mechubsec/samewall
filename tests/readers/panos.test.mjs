@@ -680,3 +680,11 @@ test('wave 2: a large config still reads quickly', () => {
   assert.equal(read(config({ rules: many })).stages[0].rules.length, 3000);
   assert.ok(Date.now() - started < 3000);
 });
+
+test('wave 2 A: IPv6 is carried only by an interface that enables it', () => {
+  assert.deepEqual(read(office).links.map((link) => [link.name, link.carries]), [
+    ['ethernet1/1', { 6: true }], ['ethernet1/2', { 6: true }], ['ethernet1/3', { 6: false }], ['ethernet1/4', { 6: false }], ['tunnel.1', { 6: false }],
+  ]);
+  const off = office.replaceAll('<system>', '<setting><session><ipv6-firewalling>no</ipv6-firewalling></session></setting><system>');
+  assert.deepEqual(read(off).links.map((link) => link.carries[6]), [null, null, false, false, false]);
+});
