@@ -36,7 +36,7 @@ const NO_EFFECT = new RegExp(`^(no )?(${[
   'lacp', 'license', 'compression', 'quota', 'prefix-list', 'ipv6 prefix-list', 'as-path', 'community-list', 'route-map',
   'sla', 'track', 'key', 'trustpool', 'tls-proxy', 'auth-prompt', 'jumbo-frame', 'config-register', 'mac-address',
   'mac-address-table', 'capture', 'xlate', 'ip local', 'ip audit', 'access-list', 'webvpn', 'crypto', 'smtp-server',
-  'firewall', 'mode', 'vpn', 'vpn-addr-assign', 'ipv6-vpn-addr-assign', 'ldap', 'attribute', 'ikev1', 'ikev2', 'cts',
+  'firewall', 'vpn', 'vpn-addr-assign', 'ipv6-vpn-addr-assign', 'ldap', 'attribute', 'ikev1', 'ikev2', 'cts',
 ].join('|')})( |$)`);
 const INTERFACE_NO_EFFECT = /^(no )?(description|speed|duplex|vlan|mtu|channel-group|standby|media-type|flowcontrol|delay|negotiation|mac-address|tunnel|ospf|ipv6 (nd|enable|ospf|dhcp)|dhcprelay|dhcp client|pppoe client|authentication|hello-interval|hold-time|split-horizon|summary-address|rip|isis|lacp)( |$)/;
 
@@ -71,6 +71,30 @@ const condition = (key, label, line, extra = {}) => ({ key, label, shared: true,
 const addresses = (ranges, conditions = []) => ({ ranges, conditions, negated: false });
 const services = (terms) => ({ terms, conditions: [], negated: false });
 const term = (protocol, extra = {}) => ({ protocol, sourcePorts: null, destinationPorts: null, icmp: null, ...extra });
+
+// Nothing from a config is shown but where a statement stands and its keyword: the rest can be a password or a key,
+// and the report may be posted. A first word is shown only if it is an ASA command word listed here (a value wrapped
+// onto its own line is not one), a second word only if it is in the second list.
+const COMMAND_WORDS = new Set(('aaa aaa-server access-group access-list arp asdm asp attribute authentication auto-update banner boot '
+  + 'bridge-group call-home capture class class-map clock cluster compression config-register console crashinfo crypto cts '
+  + 'delay description dhcp dhcp-client dhcpd dhcprelay dns domain-name dynamic-access-policy-record eigrp enable established event '
+  + 'failover filter firewall fixup flow-export forward fqdn fragment ftp group-object group-policy hello hostname hpm http '
+  + 'icmp icmp-object igmp ikev1 ikev2 inspect interface ip ipsec ipv6 ipv6-vpn-addr-assign isakmp isis jumbo-frame key lacp ldap '
+  + 'license logging mac-address mac-address-table management-access match member-interface mode monitor-interface mroute mtu '
+  + 'multicast-routing name nameif names nat neighbor network network-object ntp object object-group object-group-search ospf pager '
+  + 'passwd password pim policy-map policy-route port port-object pppoe prefix-list privilege prompt protocol-object quota '
+  + 'radius-server range regex route route-map router same-security-traffic security-group security-level service service-object '
+  + 'service-policy set shutdown sla smtp-server snmp snmp-server ssh ssl standby subnet host sysopt tacacs-server tcp-map telnet '
+  + 'terminal threat-detection time-range timeout tls-proxy track trustpool tunnel tunnel-group url-block url-cache url-server '
+  + 'username virtual vlan vpdn vpn vpn-addr-assign vpn-filter vrf vrrp wccp webvpn xlate zone zone-member '
+  + 'extended standard ethertype webtype').split(' '));
+const SECOND_WORDS = new Set(['address', 'authentication', 'client', 'connection', 'enable', 'extended', 'route']);
+const shown = (statement, place) => {
+  const words = statement.split(' ');
+  const head = words.splice(0, words[0] === 'no' ? 2 : 1);
+  const known = COMMAND_WORDS.has(head.at(-1));
+  return `${place ? `${place}: ` : ''}${known ? `${head.join(' ')}${SECOND_WORDS.has(words[0]) ? ` ${words[0]}` : ''} …` : 'a statement that is not known'}`;
+};
 
 /** Something a statement names or says that the reader cannot use. */
 class Unusable extends Error {}
@@ -195,8 +219,9 @@ export function readAsa(text, { context } = {}) {
     }
     return JSON.stringify(parts);
   };
-  const unreadEntry = (line, statement, lines = statement) => ({ line, text: statement, key: `asa:${closure(lines)}`, shared: true });
-  const notUnderstood = (line, statement, scope, lines) => firewall.notUnderstood.push({ ...unreadEntry(line, statement, lines), scope });
+  // text is shown; the key, which never is, holds the whole of what is in `lines`.
+  const unreadEntry = (line, text, lines) => ({ line, text, key: `asa:${closure(lines)}`, shared: true });
+  const notUnderstood = (line, text, scope, lines) => firewall.notUnderstood.push({ ...unreadEntry(line, text, lines), scope });
   const resolve = (word) => names.get(word) ?? word;
   const blockLines = (block) => [block.text, ...block.children.map((child) => child.text)];
 
@@ -210,12 +235,59 @@ export function readAsa(text, { context } = {}) {
   const steering = [];
   const nameifs = new Set(blocks.flatMap((block) => block.children.map((child) => /^nameif (\S+)$/.exec(child.text)?.[1])).filter(Boolean));
 
+  // ---- what each link hangs on ----
+  const hardware = new Map(blocks.filter((each) => each.text.startsWith('interface ')).map((each) => [each.text.slice('interface '.length), each]));
+  const has = (block, pattern) => block.children.some((child) => pattern.test(child.text));
+  const inList = (list, id) => list.split(',').some((part) => { const [low, high = low] = part.split('-').map(Number); return low <= id && id <= high; });
+  const carriesVlan = (block, id) => has(block, new RegExp(`^switchport (access|trunk native) vlan ${id}$`))
+    || block.children.some((child) => inList(/^switchport trunk allowed vlan (?:add )?([\d,-]+)$/.exec(child.text)?.[1] ?? '0', id));
+  /** The devices under an interface: its parent port, the members of a bundle, bridge group or VLAN, and theirs. */
+  const devicesUnder = (device, seen = new Set()) => {
+    const block = hardware.get(device);
+    if (!block || seen.has(device)) return seen;
+    seen.add(device);
+    const members = (test) => [...hardware].filter(([, each]) => test(each)).map(([name]) => name);
+    let hit;
+    const under = block.children.flatMap((child) => /^member-interface (\S+)$/.exec(child.text)?.[1] ?? []);
+    if (device.includes('.')) under.push(device.split('.')[0]);
+    if ((hit = /^port-channel(\d+)$/i.exec(device))) under.push(...members((each) => has(each, new RegExp(`^channel-group ${hit[1]}( |$)`))));
+    if ((hit = /^bvi(\d+)$/i.exec(device))) under.push(...members((each) => has(each, new RegExp(`^bridge-group ${hit[1]}$`))));
+    if ((hit = /^vlan ?(\d+)$/i.exec(device))) under.push(...members((each) => carriesVlan(each, Number(hit[1]))));
+    // A port in a bridge group hangs together with the others in it.
+    for (const child of block.children) {
+      if ((hit = /^bridge-group (\d+)$/.exec(child.text))) under.push(...members((each) => has(each, new RegExp(`^bridge-group ${hit[1]}$`))));
+    }
+    for (const each of under) devicesUnder(each, seen);
+    return seen;
+  };
+  /** Down for certain: shut itself, on a shut parent, or a bundle whose members are all down. */
+  const isDown = (device) => {
+    const block = hardware.get(device);
+    if (!block) return false;
+    if (has(block, /^shutdown$/) || (device.includes('.') && isDown(device.split('.')[0]))) return true;
+    const channel = /^port-channel(\d+)$/i.exec(device)?.[1];
+    const members = channel
+      ? [...hardware].filter(([, each]) => has(each, new RegExp(`^channel-group ${channel}( |$)`))).map(([name]) => name)
+      : block.children.flatMap((child) => /^member-interface (\S+)$/.exec(child.text)?.[1] ?? []);
+    return members.length > 0 && members.every(isDown);
+  };
+  const attachmentOf = (device) => {
+    const devices = [...devicesUnder(device)].sort();
+    const wiring = /^(no )?(vlan|channel-group|member-interface|bridge-group|switchport|media-type|tunnel|forward)\b/;
+    // The link's own state is in "enabled"; that of a port under it decides whether the link has a wire.
+    const parts = devices.map((each) => [each, hardware.get(each).children.map((child) => child.text)
+      .filter((text) => wiring.test(text) || (each !== device && text === 'shutdown')).sort()]);
+    const vlan = hardware.get(device).children.map((child) => /^vlan (\d+)$/.exec(child.text)?.[1]).find(Boolean);
+    const lines = devices.flatMap((each) => [hardware.get(each).line, ...hardware.get(each).children.filter((child) => wiring.test(child.text)).map((child) => child.line)]);
+    return { key: `asa:${JSON.stringify(parts)}`, vlan: vlan === undefined ? null : Number(vlan), lines };
+  };
+
   for (const block of blocks.filter((each) => each.text.startsWith('interface '))) {
     const device = block.text.slice('interface '.length);
     const nameif = block.children.map((child) => /^nameif (\S+)$/.exec(child.text)?.[1]).find(Boolean);
     if (!nameif || (vrfs.length && vrfOf(block) !== vrf)) continue;
     if (interfaces.has(nameif)) {
-      notUnderstood(block.line, `${device}: a second interface named ${nameif}`, 'links', blockLines(block));
+      notUnderstood(block.line, `interface ${nameif}: a second interface with this nameif`, 'links', blockLines(block));
       continue;
     }
     const link = {
@@ -227,8 +299,7 @@ export function readAsa(text, { context } = {}) {
       let match;
       if (statement.startsWith('nameif ')) continue;
       if ((match = /^security-level (\d+)$/.exec(statement))) info.level = Number(match[1]);
-      else if (statement === 'shutdown') link.enabled = false;
-      else if (statement === 'no shutdown') continue;
+      else if (/^(no )?shutdown$/.test(statement)) continue; // see isDown
       else if (statement === 'management-only') info.managementOnly = true;
       else if (statement === 'no management-only') continue;
       else if (/^ip address (dhcp|pppoe)( |$)/.test(statement)) {
@@ -238,7 +309,7 @@ export function readAsa(text, { context } = {}) {
         const ip = parseIp(resolve(match[1]));
         const length = maskLength(match[2]);
         if (ip?.family === 4 && length !== null) link.addresses.push({ ...ip, length });
-        else notUnderstood(line, statement, 'links');
+        else notUnderstood(line, shown(statement, `interface ${nameif}`), 'links', statement);
       } else if (/^no ip address$/.test(statement)) continue;
       else if (/^ipv6 address (autoconfig|dhcp)/.test(statement)) {
         link.dynamicAddress = true;
@@ -247,14 +318,20 @@ export function readAsa(text, { context } = {}) {
       else if ((match = /^ipv6 address (\S+)( standby \S+)?$/.exec(statement))) {
         const prefix = parsePrefix(match[1]);
         if (prefix?.family === 6) link.addresses.push(prefix);
-        else notUnderstood(line, statement, 'links');
+        else notUnderstood(line, shown(statement, `interface ${nameif}`), 'links', statement);
       } else if (/^policy-route /.test(statement)) steering.push({ line, text: `${nameif} ${statement}` });
       else if (/^tunnel protection /.test(statement)) info.protectedTunnel = true;
-      else if (/^vrf /.test(statement)) notUnderstood(line, `interface ${nameif}: ${statement}`, 'links');
-      else if (!INTERFACE_NO_EFFECT.test(statement)) notUnderstood(line, `interface ${nameif}: ${statement}`, 'links');
+      else if (/^member-interface /.test(statement)) continue; // part of the attachment
+      else if (/^(dhcp|pppoe) client route /.test(statement)) notUnderstood(line, shown(statement, `interface ${nameif}`), 'routes', `interface ${nameif}: ${statement}`);
+      else if (/^bridge-group /.test(statement)) notUnderstood(line, shown(statement, `interface ${nameif}`), 'links', [`interface ${nameif}: ${statement}`, attachmentOf(device).key]);
+      else if (!INTERFACE_NO_EFFECT.test(statement) || /^vrf /.test(statement)) {
+        notUnderstood(line, shown(statement, `interface ${nameif}`), 'links', `interface ${nameif}: ${statement}`);
+      }
     }
     // IPv6 is off until an address or "ipv6 enable" turns it on. Cisco does not say what then happens to IPv6 that arrives.
     if (!block.children.some((child) => /^ipv6 (enable$|address )/.test(child.text))) link.carries = { 6: null };
+    link.attachment = attachmentOf(device);
+    link.enabled = !isDown(device);
     interfaces.set(nameif, info);
     firewall.links.push(link);
     definitions.set(nameif, [`interface ${device}`, ...block.children.map((child) => child.text)]);
@@ -283,7 +360,9 @@ export function readAsa(text, { context } = {}) {
     return rangeOf(prefix);
   };
 
-  const fqdn = (version4or6, host, line) => condition(`fqdn:${host.toLowerCase()}`, `FQDN ${host}`, line, { assumption: true, real: true, version: version4or6 });
+  // Without a lookup interface an ASA resolves no name, whatever other DNS settings it has.
+  const lookupOff = !blocks.some((block) => block.text.startsWith('dns domain-lookup '));
+  const fqdn = (version4or6, host, line) => condition(`fqdn:${host.toLowerCase()}${lookupOff ? ':asa:no-lookup' : ''}`, `FQDN ${host}`, line, { assumption: true, real: true, version: version4or6 });
 
   /** The one line that defines an object. For NAT, lines the reader does not know are reported and passed over. */
   const bodyOf = (name, object, kind, lenient, record = true) => {
@@ -450,6 +529,8 @@ export function readAsa(text, { context } = {}) {
   };
 
   // ---- Access lists ----
+  // What says who a user or security group is.
+  const identitySources = blocks.filter((block) => /^(user-identity|cts) /.test(block.text)).flatMap(blockLines);
   /** One address at words[at]. Returns {ranges, conditions, next}. */
   const addressAt = (words, at, line) => {
     const word = words[at];
@@ -476,7 +557,7 @@ export function readAsa(text, { context } = {}) {
     while (['user', 'user-group', 'object-group-user', 'security-group', 'object-group-security'].includes(words[next])) {
       const length = words[next] === 'security-group' ? 3 : 2;
       const statement = words.slice(next, next + length).join(' ');
-      lists.push([condition(`asa:identity:${closure(statement)}`, statement, line, { real: true })]);
+      lists.push([condition(`asa:identity:${closure([statement, ...identitySources])}`, statement, line, { real: true })]);
       next += length;
     }
     return next;
@@ -578,7 +659,7 @@ export function readAsa(text, { context } = {}) {
     } catch (error) {
       if (!(error instanceof Unusable)) throw error;
       rule.match.destinationView = 'translated';
-      rule.unread.push(unreadEntry(block.line, block.text));
+      rule.unread.push(unreadEntry(block.line, shown(words.join(' '), `access-list ${name}`), block.text));
     }
     return [rule];
   });
@@ -587,6 +668,8 @@ export function readAsa(text, { context } = {}) {
   const natLines = [];
   const bindings = [];
   const cryptoLines = [];
+  // Statements from the families in NO_EFFECT that can still drop transit traffic.
+  const reachesTransit = (statement) => /^threat-detection .*\bshun\b/.test(statement) || /^ip audit (interface|.*\b(drop|reset)\b)/.test(statement);
   let interInterface = false;
   let permitVpn = true;
   for (const block of blocks) {
@@ -594,7 +677,12 @@ export function readAsa(text, { context } = {}) {
     const words = statement.split(' ');
     let match;
     if (/^(crypto|tunnel-group|group-policy|webvpn|ip local pool)\b/.test(statement)) cryptoLines.push(block);
-    if (block.children.some((child) => /^vpn-filter (?!none)/.test(child.text)) || /^username .*vpn-filter/.test(statement)) notUnderstood(line, `${statement}: vpn-filter`, 'policy', blockLines(block));
+    if (/^crypto (dynamic-)?map .* set reverse-route/.test(statement)) notUnderstood(line, 'crypto map: set reverse-route …', 'routes', statement);
+    // A record with more than its name can deny or filter VPN sessions.
+    if (statement.startsWith('dynamic-access-policy-record ') && block.children.some((child) => !/^(description|user-message|priority) /.test(child.text))) {
+      notUnderstood(line, shown(statement), 'policy', blockLines(block));
+    }
+    if (block.children.some((child) => /^vpn-filter (?!none)/.test(child.text)) || /^username .*vpn-filter/.test(statement)) notUnderstood(line, COMMAND_WORDS.has(words[0]) ? `${words[0]} ${words[1]}: vpn-filter …` : 'vpn-filter …', 'policy', blockLines(block));
 
     if (/^(:|ASA Version|PIX Version|Cryptochecksum|interface |object |object-group |hostname )/.test(statement)) {
       if (words[0] === 'hostname') firewall.name = words[1];
@@ -603,9 +691,9 @@ export function readAsa(text, { context } = {}) {
       if ((match = /^access-group (\S+) global$/.exec(statement))) bindings.push({ line, statement, acl: match[1], direction: 'global' });
       else if ((match = /^access-group (\S+) (in|out) interface (\S+)( .*)?$/.exec(statement))) {
         if (match[4] === ' control-plane') continue;
-        if (match[4]) notUnderstood(line, statement, 'policy');
+        if (match[4]) notUnderstood(line, shown(statement), 'policy', statement);
         bindings.push({ line, statement, acl: match[1], direction: match[2], link: match[3] });
-      } else notUnderstood(line, statement, 'policy');
+      } else notUnderstood(line, shown(statement), 'policy', statement);
     } else if (statement === 'same-security-traffic permit inter-interface') interInterface = true;
     else if (statement === 'same-security-traffic permit intra-interface') {
       firewall.notCompared.push({ what: 'traffic that leaves by the link it came in on (same-security-traffic permit intra-interface)', lines: [line] });
@@ -613,16 +701,16 @@ export function readAsa(text, { context } = {}) {
     else if (statement === 'no sysopt connection permit-vpn') permitVpn = false;
     else if (/^(no )?sysopt (noproxyarp|connection (?!permit-vpn)|radius|uauth|traffic)/.test(statement) || /^(no )?arp /.test(statement)) {
       if (/ alias$|noproxyarp|permit-nonconnected/.test(statement)) firewall.notCompared.push({ what: 'proxy ARP', lines: [line] });
-    } else if (words[0] === 'sysopt') { if (statement !== 'sysopt connection permit-vpn') notUnderstood(line, statement, 'policy'); }
+    } else if (words[0] === 'sysopt') { if (statement !== 'sysopt connection permit-vpn') notUnderstood(line, shown(statement), 'policy', statement); }
     else if (words[0] === 'route' || statement.startsWith('ipv6 route ')) {
       const rest = words.slice(words[0] === 'route' ? 1 : 2);
       readRoute(rest, words[0] === 'route' ? 4 : 6, line, statement);
-    } else if (/^(ipv6 )?router /.test(statement)) firewall.learnsRoutes = { ...firewall.learnsRoutes, yes: true, why: `${statement} is configured` };
+    } else if (/^(ipv6 )?router /.test(statement)) firewall.learnsRoutes = { ...firewall.learnsRoutes, yes: true, why: `${/^(ipv6 )?router( (ospf|rip|eigrp|bgp|isis))?/.exec(statement)[0]} is configured` };
     else if (/^logging host \S+ \S+ (tcp|6)\b/.test(statement)) firewall.notCompared.push({ what: 'new sessions refused while a TCP log server is down', lines: [line] });
     else if (/^service-policy /.test(statement)) firewall.notCompared.push({ what: 'inspection and connection limits (service-policy)', lines: [line] });
     else if (/^ip verify reverse-path /.test(statement)) firewall.notCompared.push({ what: 'reverse-path checks', lines: [line] });
     else if (/^filter /.test(statement)) firewall.notCompared.push({ what: 'URL and content filtering', lines: [line] });
-    else if (!NO_EFFECT.test(statement)) notUnderstood(line, blockLines(block).join('; '), 'policy', blockLines(block));
+    else if (reachesTransit(statement) || !NO_EFFECT.test(statement)) notUnderstood(line, shown(statement), 'policy', blockLines(block));
   }
 
   // ---- what decides which routes are learned ----
@@ -654,7 +742,7 @@ export function readAsa(text, { context } = {}) {
       firewall.notCompared.push({ what: 'route tracking: a tracked route is taken to be up', lines: [line] });
       options = [];
     }
-    if (name === 'vrf') { notUnderstood(line, statement, 'routes'); return; }
+    if (name === 'vrf') { notUnderstood(line, shown(statement), 'routes', statement); return; }
     // With VRFs, a route of an interface in another table is not part of this comparison.
     if (vrfs.length && nameifs.has(name) && !interfaces.has(name)) return;
     try {
@@ -668,12 +756,20 @@ export function readAsa(text, { context } = {}) {
       // A tunnel is point to point, so its gateway does not choose where the packet goes.
       const nextHop = out === 'drop' || interfaces.get(out).link.kind === 'tunnel' || !hop ? null : formatIp(hop);
       firewall.routes.push({ family, prefix: { family, value: range.low, length }, out, nextHop, preference, lines: [line] });
-      if (options.length) notUnderstood(line, statement, 'routes');
+      if (options.length) notUnderstood(line, shown(statement), 'routes', statement);
     } catch (error) {
       if (!(error instanceof Unusable)) throw error;
-      notUnderstood(line, statement, 'routes');
+      notUnderstood(line, shown(statement), 'routes', statement);
     }
   }
+
+  const fqdnLines = blocks.flatMap((block) => block.children.filter((child) => child.text.startsWith('fqdn ')).map((child) => child.line));
+  if (fqdnLines.length) firewall.notCompared.push({ what: 'which name servers resolve FQDN objects', lines: fqdnLines });
+
+  // How equal routes share traffic: traffic zones and their members, and the number of paths.
+  const sharing = blocks.flatMap((block) => (/^zone /.test(block.text) ? [block.text]
+    : block.children.filter((child) => /^(zone-member|maximum-paths) /.test(child.text)).map((child) => `${block.text}: ${child.text}`)));
+  firewall.tieKey = `asa:${JSON.stringify(sharing.sort())}`;
 
   if (steering.length) {
     firewall.steersTraffic = { yes: true, why: 'policy-based routing (policy-route)', key: `asa:${closure(steering.map((each) => each.text))}`, lines: steering.map((each) => each.line) };
@@ -791,6 +887,13 @@ export function readAsa(text, { context } = {}) {
       let word = words[at++];
       if (word === 'interface' && words[at] === 'ipv6') throw new Unusable(statement);
       rule.mappedSource = natRanges(word, mapped);
+      // An address written in the line takes the netmask of the real subnet.
+      const [only, ...more] = rule.realSource;
+      if (!more.length && word !== 'interface' && !objects.has(word) && !groups.has(word) && objects.get(name).body.some((each) => each.text.startsWith('subnet '))) {
+        const [{ family, low }] = rule.mappedSource;
+        if (low % (sizeOf(only) + 1n) !== 0n) throw new Unusable(`${word} does not start a subnet of that size`);
+        rule.mappedSource = [{ family, low, high: low + sizeOf(only) }];
+      }
     } else if (type === 'dynamic') {
       Object.assign(rule, dynamicTo(words, at, mapped));
       at = rule.next;
@@ -811,17 +914,15 @@ export function readAsa(text, { context } = {}) {
   const parsedNat = [];
   // NAT order matters, so these keys are shared only with an identical NAT table.
   const natTable = [...natLines.map((block) => block.text), ...[...objects.values()].flatMap((object) => object.nat.map((each) => `object ${object.name} ${each.text}`))];
-  const natNotUnderstood = (line, statement, section) => firewall.notUnderstood.push({
-    line, text: statement, key: `asa:${closure([`section ${section}`, statement, 'in', ...natTable])}`, shared: true, scope: 'nat',
-  });
+  const natNotUnderstood = (line, statement, section, place) => notUnderstood(line, shown(statement, place), 'nat', [`section ${section}`, statement, 'in', ...natTable]);
   // Free text must not be read as keywords.
   const withoutDescription = (statement) => statement.split(' description ')[0];
-  const addNat = (name, section, line, statement, parse) => {
+  const addNat = (name, section, line, statement, parse, place) => {
     if (withoutDescription(statement).split(' ').includes('inactive')) return;
     try {
       const rule = parse();
       // What was read is kept; the option may still change what the rule does.
-      if (rule.unknownOption) natNotUnderstood(line, statement, section);
+      if (rule.unknownOption) natNotUnderstood(line, statement, section, place);
       if (rule.type === 'static') {
         const families = (ranges) => [...new Set(ranges.map((range) => range.family))].sort().join();
         if (families(rule.realSource) !== families(rule.mappedSource)) throw new Unusable('NAT between IPv4 and IPv6');
@@ -832,7 +933,7 @@ export function readAsa(text, { context } = {}) {
       parsedNat.push({ ...rule, name, section, line });
     } catch (error) {
       if (!(error instanceof Unusable)) throw error;
-      natNotUnderstood(line, statement, section);
+      natNotUnderstood(line, statement, section, place);
     }
   };
 
@@ -859,13 +960,42 @@ export function readAsa(text, { context } = {}) {
     .sort((a, b) => a.dynamic - b.dynamic || compare(a.size, b.size) || compare(a.low, b.low) || compare(a.object.name, b.object.name))
     .forEach(({ object }) => {
       // Cisco allows one NAT rule per object and does not say what a second line does; the later one is read.
-      for (const { line, text: statement } of object.nat.slice(0, -1)) natNotUnderstood(line, statement, 2);
+      for (const { line, text: statement } of object.nat.slice(0, -1)) natNotUnderstood(line, statement, 2, `object ${object.name}`);
       const { line, text: statement } = object.nat.at(-1);
-      addNat(`object nat ${object.name}`, 2, line, statement, () => objectNat(object.name, statement));
+      addNat(`object nat ${object.name}`, 2, line, statement, () => objectNat(object.name, statement), `object ${object.name}`);
     });
   addManual(3);
-  for (const [{ line, text: stray }, name] of strayLines) natNotUnderstood(line, `object ${name}: ${stray}`, 2);
+  for (const [{ line, text: stray }, name] of strayLines) natNotUnderstood(line, stray, 2, `object ${name}`);
 
+  /*
+   * Which match ends which search. Source: Cisco, "NAT Basics", "NAT Rule Order":
+   * https://www.cisco.com/c/en/us/td/docs/security/asa/asa922/configuration/firewall/asa-922-firewall-config/nat-basics.html
+   *
+   * A manual (twice) rule matches a new session in one of two directions:
+   *   forward: in on the real interface, source in the real source, and destination in the mapped destination if the
+   *            rule has one (it then chooses the mapped interface), else routed to the mapped interface.
+   *   reverse: static rules that are not unidirectional. In on the mapped interface, destination in the mapped source,
+   *            source in the real destination if the rule has one. It chooses the real interface.
+   * An object rule has a source half (forward) and, if static, a destination half (reverse).
+   * With route-lookup a rule chooses no interface and applies only where the route table already agrees.
+   *
+   * Section 1, manual rules: first match in the order written. It settles source AND destination: nothing below in
+   *   section 1, nothing in section 2 and nothing in section 3 translates either of them.
+   *   One rule settles both or neither: a rule with no destination adds no source to a session that another manual
+   *   rule has translated.
+   *   The page does not settle one case: a rule with no destination whose interfaces do not fit the route of the
+   *   destination as it arrived, but do after an object rule has translated it back. That traffic is "can't tell".
+   * Section 2, object rules: source and destination may be translated by two different rules. The destination takes
+   *   the first destination half that matches; the source then takes the first source half that matches and leads to
+   *   the interface the session leaves by. A match of either half ends the search for section 3, for both addresses.
+   *   It does not end the search in section 2 for the other half.
+   * Section 3, after-auto manual rules: first match in the order written, settling both, as in section 1.
+   *
+   * In the model, a rule with no destination that matches leaves an empty destination rule ("no destination") where
+   * a later rule could otherwise still translate the destination: at its own place for sections 1 and 3, and after
+   * the last destination rule of section 2 for object rules. It matches exactly what its rule matches: a rule with
+   * `service` settles its own protocol and port only.
+   */
   // Each rule becomes destination rules (both directions), source rules and reverse-path entries.
   const list = (name) => (name === 'any' ? 'any' : [name]);
   const match = (extra) => ({ ...anyMatch(), ...extra });
@@ -873,6 +1003,7 @@ export function readAsa(text, { context } = {}) {
   const everything = [ANY4, ANY6];
   const reversePath = [];
   const sourceOnly = [];
+  let endOfObjects = null; // where the destination rules of section 3 begin
 
   const addDestination = (rule, suffix, { ingress, egress, source, map, terms, ports }) => {
     const made = [];
@@ -900,6 +1031,7 @@ export function readAsa(text, { context } = {}) {
 
   for (const rule of parsedNat) {
     const { real, mapped, ports, destination } = rule;
+    if (rule.section === 3) endOfObjects ??= firewall.dnat.length;
     const protocolTerm = (extra) => [ports ? term(ports.protocol, extra) : term('any')];
     const sourceTerms = ports?.side === 'source' ? protocolTerm({ sourcePorts: [ports.real, ports.real] }) : ports ? protocolTerm({ destinationPorts: [ports.mapped, ports.mapped] }) : [term('any')];
     const identity = rule.type === 'static' && isIdentity(rule.realSource, rule.mappedSource);
@@ -910,7 +1042,7 @@ export function readAsa(text, { context } = {}) {
     if (destination) {
       const portPiece = ports?.side === 'destination' ? [{ low: BigInt(ports.mapped), high: BigInt(ports.mapped), toLow: BigInt(ports.real) }] : [];
       forward = addDestination(rule, '(destination)', { ingress: real, egress: mapped, source: rule.realSource, map: rule.destinationMap, terms: sourceTerms, ports: portPiece });
-    } else if (rule.section !== 3) sourceOnly.push({ rule, position: firewall.dnat.length });
+    } else sourceOnly.push({ rule, terms: sourceTerms, position: rule.section === 2 ? null : firewall.dnat.length });
     firewall.snat.push({
       name: rule.name,
       lines: [rule.line],
@@ -920,8 +1052,8 @@ export function readAsa(text, { context } = {}) {
       match: natMatch(rule.realSource, destination ? destination.real : everything, ports?.side === 'destination' ? protocolTerm({ destinationPorts: [ports.real, ports.real] }) : sourceTerms, {
         families: rule.families,
         destinationView: 'translated',
-        // A flow whose destination an object rule already translated never reaches section 3.
-        dnat: forward ?? (rule.section === 3 ? 'none' : 'either'),
+        // A manual rule with no destination never adds its source to a session another rule untranslated.
+        dnat: forward ?? (rule.section === 2 ? 'either' : 'none'),
       }),
       to,
       unread: [],
@@ -940,7 +1072,13 @@ export function readAsa(text, { context } = {}) {
       const terms = ports?.side === 'source' ? protocolTerm({ destinationPorts: [ports.mapped, ports.mapped] }) : ports ? protocolTerm({ sourcePorts: [ports.real, ports.real] }) : [term('any')];
       const portPiece = ports?.side === 'source' ? [{ low: BigInt(ports.mapped), high: BigInt(ports.mapped), toLow: BigInt(ports.real) }] : [];
       reverse = addDestination(rule, '(reverse)', { ingress: mapped, egress: real, source: far, map: back, terms, ports: portPiece });
-      if (destination && !isIdentity(destination.real, destination.mapped)) {
+      // A manual rule settles the source too, even where it leaves it as it is.
+      if (rule.section !== 2 && reverse.length && (!destination || isIdentity(destination.real, destination.mapped))) {
+        firewall.snat.push({
+          name: `${rule.name} (reverse)`, lines: [rule.line], in: list(mapped), out: list(real), outView: 'final',
+          match: match({ dnat: reverse }), to: { kind: 'none', ranges: [], map: [] }, unread: [],
+        });
+      } else if (destination && !isIdentity(destination.real, destination.mapped)) {
         firewall.snat.push({
           name: `${rule.name} (reverse)`,
           lines: [rule.line],
@@ -956,14 +1094,33 @@ export function readAsa(text, { context } = {}) {
     reversePath.push({ rule, forward: forward ?? [], reverse, identity: translatesNothing });
   }
 
-  // First match wins: a manual rule with no destination clause also keeps later rules from untranslating.
-  for (const { rule, position } of sourceOnly.reverse()) {
-    const later = firewall.dnat.slice(position).some((each) => rule.real === 'any' || each.in === 'any' || each.in.includes(rule.real));
+  // The open case of section 1 (see the comment above): a condition, so those packets are "can't tell".
+  const byObjects = firewall.dnat.filter((each) => each.name.startsWith('object nat ')).map((each) => each.name);
+  for (const { rule } of sourceOnly) {
+    if (rule.section !== 1 || !byObjects.length) continue;
+    const at = firewall.snat.findIndex((each) => each.name === rule.name);
+    const open = condition('asa:a section 1 NAT rule applies after an object rule translated the destination',
+      'a section 1 NAT rule applies to a session whose destination an object rule translated', rule.line);
+    firewall.snat.splice(at, 0, { ...firewall.snat[at], name: `${rule.name} (after an object rule)`, match: { ...firewall.snat[at].match, dnat: byObjects, conditions: [[open]] } });
+  }
+
+  // Source rules of section 3 that name a destination rule come before those of section 2, so that an object rule
+  // never takes the source of a session that a section 3 rule has settled.
+  const rank = (entry) => {
+    const [, section] = /^(manual|object|after-auto) nat /.exec(entry.name);
+    return section === 'manual' ? 0 : section === 'object' ? 2 : Array.isArray(entry.match.dnat) ? 1 : 3;
+  };
+  firewall.snat.sort((a, b) => rank(a) - rank(b));
+
+  // See "no destination" above. Positions ascend, so inserting from the back keeps them valid.
+  for (const { rule, terms, position = null } of sourceOnly.reverse()) {
+    const at = position ?? endOfObjects ?? firewall.dnat.length;
+    const later = firewall.dnat.slice(at).some((each) => rule.real === 'any' || each.in === 'any' || each.in.includes(rule.real));
     if (!later) continue;
     for (const family of rule.families) {
-      firewall.dnat.splice(position, 0, {
+      firewall.dnat.splice(at, 0, {
         name: `${rule.name} (no destination) IPv${family}`, lines: [rule.line], in: list(rule.real), originalOut: list(rule.mapped),
-        match: natMatch(rule.realSource, [family === 4 ? ANY4 : ANY6], [term('any')], { families: [family] }),
+        match: natMatch(rule.realSource, [family === 4 ? ANY4 : ANY6], terms, { families: [family] }),
         family, map: [], ports: [], forcesOut: null, unread: [],
       });
     }
@@ -979,7 +1136,7 @@ export function readAsa(text, { context } = {}) {
     if (vrfs.length && binding.link && !interfaces.has(binding.link)) continue;
     const known = acls.has(binding.acl) && (binding.direction === 'global' || interfaces.has(binding.link));
     if (!known) {
-      notUnderstood(binding.line, `${binding.statement}: names something the config does not define`, 'policy');
+      notUnderstood(binding.line, `access-group ${binding.acl}: names something the config does not define`, 'policy', binding.statement);
       continue;
     }
     if (binding.direction === 'global') globalAcl = binding.acl;

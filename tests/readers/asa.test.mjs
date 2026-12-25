@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { readAsa } from '../../src/readers/asa.js';
+import { compareFirewalls } from '../../src/compare.js';
+import { toJson, toMarkdown, toText } from '../../src/report.js';
 import { ANY4, ANY6, checkModel, ReaderError, variableName } from '../../src/model.js';
 import { formatIp, formatRange, parseIp } from '../../src/ip.js';
 
@@ -196,7 +198,8 @@ access-group A in interface inside`));
 });
 
 test('time range, user and fqdn narrow a rule with conditions', () => {
-  const rules = rulesOf(config(`time-range WORK
+  const rules = rulesOf(config(`dns domain-lookup outside
+time-range WORK
  periodic weekdays 8:00 to 17:00
 object network SITE
  fqdn v4 updates.example.com
@@ -232,7 +235,7 @@ object network FAR
 route outside 0.0.0.0 0.0.0.0 192.0.2.254
 nat (inside,outside) source static LAN LAN destination static FAR FAR no-proxy-arp route-lookup
 nat (inside,outside) after-auto source dynamic any interface`));
-  assert.deepEqual(firewall.snat.map((rule) => [rule.name, rule.to.kind]), [['manual nat 1', 'none'], ['object nat LAN', 'egress-address'], ['after-auto nat 2', 'egress-address']]);
+  assert.deepEqual(firewall.snat.map((rule) => [rule.name, rule.to.kind]), [['manual nat 1', 'none'], ['manual nat 1 (reverse)', 'none'], ['object nat LAN', 'egress-address'], ['after-auto nat 2', 'egress-address']]);
   assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '198.51.100.5', 80), 'outside 198.51.100.5:80');
   assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '203.0.113.5', 80), 'outside 203.0.113.5:80 from 192.0.2.1');
   assert.deepEqual(firewall.dnat[0].originalOut, ['outside']);
@@ -431,14 +434,14 @@ object network M
  host 192.0.2.9
 ${first}
 ${other}`)).snat.map((rule) => rule.name);
-  assert.deepEqual(names('nat (inside,outside) source static S M description replaces the inactive one'), ['manual nat 1', 'after-auto nat 2']);
-  assert.deepEqual(names('nat (inside,outside) source static S M description not after-auto anymore'), ['manual nat 1', 'after-auto nat 2']);
+  assert.deepEqual(names('nat (inside,outside) source static S M description replaces the inactive one'), ['manual nat 1', 'manual nat 1 (reverse)', 'after-auto nat 2']);
+  assert.deepEqual(names('nat (inside,outside) source static S M description not after-auto anymore'), ['manual nat 1', 'manual nat 1 (reverse)', 'after-auto nat 2']);
 });
 
 test('I1: VRF routes and VRF interfaces are reported, never dropped in silence', () => {
   const red = dmz.replace(' nameif dmz', ' vrf red\n nameif dmz');
   const text = config('route vrf red dmz 0.0.0.0 0.0.0.0 10.0.2.2', red);
-  assert.deepEqual(readAsa(text, { context: 'red' }).notUnderstood.map((each) => [each.scope, each.text]), [['links', 'interface dmz: vrf red'], ['routes', 'route vrf red dmz 0.0.0.0 0.0.0.0 10.0.2.2']]);
+  assert.deepEqual(readAsa(text, { context: 'red' }).notUnderstood.map((each) => [each.scope, each.text]), [['links', 'interface dmz: vrf …'], ['routes', 'route …']]);
   assert.equal(readAsa(config('route vrf red dmz 0.0.0.0 0.0.0.0 10.0.2.2', dmz)).notUnderstood[0].scope, 'routes');
 });
 
@@ -626,7 +629,7 @@ test('two nat lines for one object: the later one is read and the other is repor
   for (const text of [twice, blocks]) {
     const firewall = readAsa(config(text));
     assert.deepEqual(firewall.snat.map((rule) => formatIp({ family: 4, value: rule.to.map[0].toLow })), ['192.0.2.9']);
-    assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]), [['nat', 'nat (inside,outside) static 192.0.2.8']]);
+    assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]), [['nat', 'object S: nat …']]);
   }
 });
 
@@ -688,7 +691,7 @@ test('a route or NAT rule with an unknown option is kept and reported', () => {
     'object network S\n host 10.0.0.5\n nat (inside,outside) static 192.0.2.9 wobble',
   ]) {
     const firewall = readAsa(config(text));
-    assert.equal(firewall.snat.length, 1, text);
+    assert.equal(firewall.snat.filter((rule) => !rule.name.endsWith('(reverse)')).length, 1, text);
     assert.deepEqual(firewall.notUnderstood.map((each) => each.scope), ['nat'], text);
   }
 });
@@ -709,7 +712,7 @@ access-list A extended permit ip object S any
 access-group A in interface inside`));
   assert.deepEqual(firewall.snat.map((rule) => rule.name), ['manual nat 1', 'manual nat 1 (reverse)', 'object nat S']);
   assert.equal(firewall.stages[0].rules[0].unread.length, 1);
-  assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]).sort(), [['nat', 'object M: wobble'], ['nat', 'object P: wobble'], ['nat', 'object S: wobble']]);
+  assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]).sort(), [['nat', 'object M: a statement that is not known'], ['nat', 'object P: a statement that is not known'], ['nat', 'object S: a statement that is not known']]);
 });
 
 test('an unknown line under an object whose only NAT rule is inactive is not reported', () => {
@@ -718,4 +721,409 @@ test('an unknown line under an object whose only NAT rule is inactive is not rep
  wobble
  nat (inside,outside) static 192.0.2.9 inactive`));
   assert.deepEqual(firewall.notUnderstood, []);
+});
+
+const exemption = `object network LAN
+ subnet 10.1.1.0 255.255.255.0
+object network REMOTE
+ subnet 10.9.0.0 255.255.0.0
+access-list ALL extended permit ip any any
+access-group ALL in interface inside
+route outside 0.0.0.0 0.0.0.0 192.0.2.254
+`;
+const exempt = 'nat (inside,outside) after-auto source static LAN LAN destination static REMOTE REMOTE no-proxy-arp route-lookup';
+const pat = 'nat (inside,outside) after-auto source dynamic LAN interface';
+
+packetTest('C2: after-auto is first match in the order written, exemption or not', () => {
+  const send = (...lines) => outcomeOf(readAsa(config(exemption + lines.join('\n'))), 'inside', '10.1.1.7', '10.9.0.7', 80);
+  assert.equal(send(exempt, pat), 'outside 10.9.0.7:80');
+  assert.equal(send(pat, exempt), 'outside 10.9.0.7:80 from 192.0.2.1');
+  assert.equal(send(pat), 'outside 10.9.0.7:80 from 192.0.2.1');
+});
+
+packetTest('C3: two object rules translate source and destination of one session', () => {
+  const firewall = readAsa(config(`object network LAN
+ subnet 10.1.1.0 255.255.255.0
+ nat (inside,dmz) static 10.7.0.0
+object network SRVNET
+ subnet 10.2.0.0 255.255.255.0
+ nat (dmz,inside) static 10.8.0.0
+access-list ALL extended permit ip any any
+access-group ALL global
+route dmz 10.8.0.0 255.255.255.0 10.0.2.254`, dmz));
+  assert.equal(outcomeOf({ ...firewall, stages: firewall.stages.slice(0, 1) }, 'inside', '10.1.1.5', '10.8.0.9', 80), 'dmz 10.2.0.9:80 from 10.7.0.5');
+});
+
+// ---- The NAT rule set, as a second model written from the comment in asa.js, against the reader ----
+
+/** Small deterministic random numbers, so a failure repeats. */
+const randomizer = (seed) => () => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return Math.floor(seed / 65536); };
+const PORTS_OF = { inside: '10.1.0.1', outside: '192.0.2.1', dmz: '10.2.0.1' };
+const NETS = ['10.1.0.8', '10.2.0.8', '10.7.0.0', '10.8.0.0', '198.51.100.0', '203.0.113.0', '10.1.0.12', '10.2.0.12'];
+const number = (text) => parseIp(text).value;
+const dotted = (value) => formatIp({ family: 4, value });
+const routeOf = (address) => {
+  const text = dotted(address);
+  if (/^10\.(1\.0|7\.\d+)\./.test(text)) return 'inside';
+  return /^10\.(2\.0|8\.\d+)\./.test(text) ? 'dmz' : 'outside';
+};
+const inBlock = (block, address) => address >= number(block.base) && address < number(block.base) + BigInt(block.size);
+const moved = (from, to, address) => address - number(from.base) + number(to.base);
+const nameOf = (block) => `N-${block.base}-${block.size}`;
+
+function randomRules(random) {
+  const pick = (list) => list[random() % list.length];
+  const block = (size = pick([4, 4, 8])) => ({ base: pick(size === 8 ? ['10.1.0.8', '10.2.0.8', '10.7.0.0', '10.8.0.0'] : NETS), size });
+  const rule = (section, index) => {
+    // Half the rules share one interface pair, so that two of them often claim one session.
+    const real = random() % 2 ? 'inside' : pick(Object.keys(PORTS_OF));
+    const mapped = random() % 2 && real !== 'dmz' ? 'dmz' : pick(Object.keys(PORTS_OF).filter((each) => each !== real));
+    // Sources mostly lie behind the real interface, and destinations are few, so that rules meet each other.
+    const behind = { inside: ['10.1.0.8', '10.1.0.12'], dmz: ['10.2.0.8', '10.2.0.12'], outside: ['198.51.100.0', '203.0.113.0'] };
+    const from = random() % 4 ? { base: pick(behind[real]), size: 4 } : block();
+    const far = () => (random() % 3 ? { base: pick(['198.51.100.0', '10.7.0.0']), size: 4 } : block());
+    const type = random() % 3 ? 'static' : 'dynamic';
+    const to = type === 'static' ? (random() % 3 ? block(from.size) : from) : null;
+    const seen = section === 2 || random() % 2 ? null : far();
+    const destination = seen && { mapped: seen, real: random() % 2 ? seen : block(seen.size) };
+    const identity = to === from && (!destination || destination.real === destination.mapped);
+    // `service tcp REAL MAPPED` on the source side.
+    const service = type === 'static' && random() % 3 === 0 ? { real: pick([443, 1234]), mapped: pick([443, 8443]) } : null;
+    return {
+      section, index, real, mapped, type, from, to, destination, service,
+      routeLookup: identity && random() % 2 === 0,
+      unidirectional: section !== 2 && type === 'static' && random() % 6 === 0,
+    };
+  };
+  const some = (section, most) => Array.from({ length: random() % (most + 1) }, (_, i) => rule(section, i));
+  return [...some(1, 2), ...some(2, 3), ...some(3, 3)];
+}
+
+function natConfig(rules) {
+  const blocks = new Map();
+  const use = (block) => { blocks.set(nameOf(block), block); return nameOf(block); };
+  const ports = new Set();
+  const port = (number) => { ports.add(number); return `P${number}`; };
+  const manual = rules.filter((rule) => rule.section !== 2).map((rule) => {
+    const source = rule.type === 'static' ? `static ${use(rule.from)} ${use(rule.to)}` : `dynamic ${use(rule.from)} interface`;
+    const destination = rule.destination ? ` destination static ${use(rule.destination.mapped)} ${use(rule.destination.real)}` : '';
+    return `nat (${rule.real},${rule.mapped})${rule.section === 3 ? ' after-auto' : ''} source ${source}${destination}${rule.service ? ` service ${port(rule.service.real)} ${port(rule.service.mapped)}` : ''}${rule.unidirectional ? ' unidirectional' : ''}${rule.routeLookup ? ' route-lookup' : ''}`;
+  });
+  const object = rules.filter((rule) => rule.section === 2).map((rule) => {
+    const target = rule.type === 'static' ? `static ${use(rule.to)}` : 'dynamic interface';
+    return `object network O${rule.index}\n subnet ${rule.from.base} ${rule.from.size === 8 ? '255.255.255.248' : '255.255.255.252'}\n nat (${rule.real},${rule.mapped}) ${target}${rule.service ? ` service tcp ${rule.service.real} ${rule.service.mapped}` : ''}${rule.routeLookup ? ' route-lookup' : ''}`;
+  });
+  const definitions = [...blocks].map(([name, block]) => `object network ${name}\n subnet ${block.base} ${block.size === 8 ? '255.255.255.248' : '255.255.255.252'}`);
+  const services = [...ports].map((number) => `object service P${number}\n service tcp source eq ${number}`);
+  return config([...definitions, ...services, ...object, ...manual, 'route outside 0.0.0.0 0.0.0.0 192.0.2.254', 'route dmz 10.8.0.0 255.255.0.0 10.2.0.254',
+    'route inside 10.7.0.0 255.255.0.0 10.1.0.254', 'access-list ALL extended permit ip any any', 'access-group ALL global'].join('\n'), dmz)
+    .replace('10.0.0.1 255', '10.1.0.1 255').replace('10.0.2.1 255', '10.2.0.1 255');
+}
+
+/** The rule set as the comment states it. Returns the expected result in outcomeOf's words. */
+function expected(rules, ingress, source, destination, sourcePort, port) {
+  const sends = (rule) => !rule.service || sourcePort === rule.service.real;
+  const receives = (rule) => !rule.service || port === rule.service.mapped;
+  const back = (rule) => rule.service?.real ?? port;
+  const translated = (rule) => (rule.type === 'dynamic' ? number(PORTS_OF[rule.mapped]) : moved(rule.from, rule.to, source));
+  const manual = (section) => {
+    for (const rule of rules.filter((each) => each.section === section)) {
+      const far = rule.destination;
+      if (ingress === rule.real && inBlock(rule.from, source) && sends(rule) && (!far || inBlock(far.mapped, destination))
+        && ((far && !rule.routeLookup) || routeOf(destination) === rule.mapped)) {
+        return { egress: rule.mapped, destination: far ? moved(far.mapped, far.real, destination) : destination, port, source: translated(rule), untranslated: Boolean(far) };
+      }
+      if (rule.type === 'static' && !rule.unidirectional && ingress === rule.mapped && inBlock(rule.to, destination) && receives(rule) && (!far || inBlock(far.real, source))
+        && (!rule.routeLookup || routeOf(destination) === rule.real)) {
+        return { egress: rule.real, destination: moved(rule.to, rule.from, destination), port: back(rule), source: far ? moved(far.real, far.mapped, source) : source, untranslated: true };
+      }
+    }
+    return null;
+  };
+  const objects = () => {
+    const size = (rule) => rule.from.size;
+    const ordered = rules.filter((each) => each.section === 2).sort((a, b) => (a.type === 'dynamic') - (b.type === 'dynamic')
+      || size(a) - size(b) || Number(number(a.from.base) - number(b.from.base)) || String(a.index).localeCompare(String(b.index)));
+    const reversed = ordered.find((rule) => rule.type === 'static' && ingress === rule.mapped && inBlock(rule.to, destination) && receives(rule)
+      && (!rule.routeLookup || routeOf(destination) === rule.real));
+    const egress = reversed ? reversed.real : routeOf(destination);
+    const out = ordered.find((rule) => ingress === rule.real && inBlock(rule.from, source) && sends(rule) && egress === rule.mapped);
+    if (!reversed && !out) return null;
+    return {
+      egress, destination: reversed ? moved(reversed.to, reversed.from, destination) : destination,
+      port: reversed ? back(reversed) : port, source: out ? translated(out) : source, untranslated: Boolean(reversed),
+    };
+  };
+  const found = manual(1) ?? objects() ?? manual(3) ?? { egress: routeOf(destination), destination, port, source, untranslated: false };
+  if (!found.untranslated && Object.values(PORTS_OF).includes(dotted(destination))) return 'self';
+  if (found.egress === ingress) return 'same-link';
+  return `${found.egress} ${dotted(found.destination)}:${found.port}${found.source === source ? '' : ` from ${dotted(found.source)}`}`;
+}
+
+packetTest('random NAT tables over all three sections agree with the stated rule set', () => {
+  const random = randomizer(20261225);
+  const pick = (list) => list[random() % list.length];
+  for (let table = 0; table < 400; table++) {
+    const rules = randomRules(random);
+    const text = natConfig(rules);
+    const firewall = readAsa(text);
+    assert.deepEqual(firewall.notUnderstood, [], text);
+    // Only translation is compared here; the reverse-path check is a stage of its own.
+    const translationOnly = { ...firewall, stages: firewall.stages.slice(0, 1) };
+    // Most packets are aimed at what the rules name, or they would seldom match two rules at once.
+    const used = rules.flatMap((rule) => [rule.from, rule.to, rule.destination?.mapped, rule.destination?.real].filter(Boolean));
+    const ends = rules.flatMap((rule) => [rule.real, rule.mapped]);
+    for (let i = 0; i < 300; i++) {
+      const ingress = ends.length && random() % 4 ? pick(ends) : pick(Object.keys(PORTS_OF));
+      const address = (mostly) => {
+        if (used.length && random() % 5) {
+          const block = mostly.length && random() % 3 ? pick(mostly) : pick(used);
+          return dotted(number(block.base) + BigInt(random() % block.size));
+        }
+        return random() % 3 ? dotted(number(pick(NETS)) + BigInt(random() % 4)) : pick(Object.values(PORTS_OF));
+      };
+      const source = address(rules.map((rule) => rule.from));
+      const destination = address(rules.flatMap((rule) => [rule.destination?.mapped, rule.to].filter(Boolean)));
+      const [sourcePort, port] = [pick([40000, 443, 1234]), pick([80, 443, 8443])];
+      const want = expected(rules, ingress, number(source), number(destination), sourcePort, port);
+      const got = outcomeOf(translationOnly, ingress, source, destination, port, { sourcePort });
+      assert.equal(got, want, `table ${table}: ${ingress} ${source}:${sourcePort} -> ${destination}:${port}\n${text}`);
+    }
+  }
+});
+
+test('Minor 2: an inline mapped address in object NAT takes the size of the real subnet', () => {
+  const nat = (mapped) => readAsa(config(`object network S
+ subnet 10.4.0.0 255.255.255.0
+ nat (inside,outside) static ${mapped}`));
+  assert.deepEqual(nat('192.0.2.0').notUnderstood, []);
+  assert.deepEqual(nat('192.0.2.0').snat[0].to.map.map((piece) => [formatIp({ family: 4, value: piece.toLow }), Number(piece.high - piece.low)]), [['192.0.2.0', 255]]);
+  assert.equal(nat('192.0.2.7').notUnderstood.length, 1);
+});
+
+const MARKER = 'SeCrEtMaRkEr';
+
+test('G: no value from the config is shown, only where it stands and the keyword', () => {
+  const secrets = [
+    `vpdn username branch@isp password ${MARKER} store-local`, `tacacs-server key ${MARKER}`, `isakmp key ${MARKER} address 192.0.2.9`,
+    `wccp web-cache password ${MARKER}`, `auto-update server https://u:${MARKER}@example.com/a`, `username bob password ${MARKER} vpn-filter value F`,
+    `route outside 10.9.0.0 255.255.0.0 192.0.2.254 1 ${MARKER}`, `sysopt wobble ${MARKER}`, `access-group G in interface inside ${MARKER}`,
+    `nat (inside,outside) source static any any ${MARKER}`, `access-list A extended permit ip any any ${MARKER}\naccess-group A in interface inside`,
+    `object network S\n host 10.0.0.5\n wobble ${MARKER}\n nat (inside,outside) static 192.0.2.9 ${MARKER}`,
+    `group-policy GP attributes\n vpn-filter value ${MARKER}`, `frobnicate\n password ${MARKER}`,
+  ];
+  const inInterface = [`pppoe client secret ${MARKER}`, `vrrp 1 authentication text ${MARKER}`, `hello authentication key ${MARKER}`,
+    `ip address ${MARKER} 255.0.0.0`, `ipv6 address ${MARKER}`];
+  const texts = [...secrets.map((each) => config(each)), ...inInterface.map((each) => config('', `${dmz} ${each}\n`))];
+  const lines = office.split('\n');
+  lines.forEach((line, i) => texts.push(lines.toSpliced(i + 1, 0, `${/^\s/.test(line) ? ' ' : ''}x-invented-knob ${MARKER}`).join('\n')));
+  const base = readAsa(office);
+  texts.forEach((text, index) => {
+    let shown;
+    try {
+      const firewall = readAsa(text);
+      // Comparing is slow, so of the inserted lines only every tenth also goes through the report.
+      const report = index < secrets.length + inInterface.length || index % 10 === 0 ? compareFirewalls(base, firewall) : null;
+      shown = JSON.stringify(firewall, (key, value) => (key === 'key' ? undefined : typeof value === 'bigint' ? String(value) : value))
+        + (report ? toText(report) + toMarkdown(report) + toJson(report) : '');
+    } catch (error) {
+      assert.ok(error instanceof ReaderError, error.message);
+      shown = error.message;
+    }
+    assert.ok(!shown.includes(MARKER), `${text.split('\n').find((line) => line.includes(MARKER))}\n${shown.slice(Math.max(0, shown.indexOf(MARKER) - 100), shown.indexOf(MARKER) + 20)}`);
+  });
+});
+
+test('G: what is shown names the place and the keyword', () => {
+  const firewall = readAsa(config('vpdn group G request dialout pppoe\ntacacs-server key x', `${dmz} vrrp 1 ip 10.0.2.9\n`));
+  assert.deepEqual(firewall.notUnderstood.map((each) => each.text), ['interface dmz: vrrp …', 'vpdn …', 'tacacs-server …']);
+});
+
+const trunk = (extra = '', sub = 10) => config(extra, `interface GigabitEthernet0/2
+ no nameif
+interface GigabitEthernet0/2.${sub}
+ vlan ${sub}
+ nameif dmz
+ security-level 50
+ ip address 10.0.2.1 255.255.255.0
+`);
+
+test('E: a link says which port and VLAN it hangs on', () => {
+  const attach = (text, name = 'dmz') => readAsa(text).links.find((link) => link.name === name).attachment;
+  assert.equal(attach(trunk()).vlan, 10);
+  assert.equal(attach(trunk(), 'inside').vlan, null);
+  assert.equal(attach(trunk()).key, attach(trunk()).key);
+  assert.notEqual(attach(trunk()).key, attach(trunk('', 20)).key);
+  assert.notEqual(attach(trunk()).key, attach(trunk().replace(' no nameif', ' no nameif\n shutdown')).key);
+  assert.notEqual(attach(trunk()).key, attach(trunk().replace(' no nameif', ' no nameif\n channel-group 1 mode active')).key);
+  assert.equal(attach(trunk()).key, attach(trunk().replace(' no nameif', ' no nameif\n description uplink')).key);
+  const svi = (ports) => attach(config(ports, 'interface Vlan5\n nameif dmz\n security-level 50\n'));
+  const port = 'interface Ethernet0/1\n switchport access vlan 5';
+  assert.equal(svi(port).vlan, null);
+  assert.notEqual(svi(port).key, svi('interface Ethernet0/2\n switchport access vlan 5').key);
+  assert.notEqual(svi(port).key, svi(`${port}\n switchport protected`).key);
+  assert.notEqual(svi(port).key, svi(`${port}\ninterface Ethernet0/3\n switchport trunk allowed vlan 4-6`).key);
+  const bundle = (member) => attach(config(`interface ${member}\n channel-group 1 mode active`, 'interface Port-channel1\n nameif dmz\n'));
+  assert.notEqual(bundle('GigabitEthernet0/3').key, bundle('GigabitEthernet0/4').key);
+  const redundant = attach(config('', 'interface Redundant1\n member-interface GigabitEthernet0/3\n nameif dmz\n'));
+  assert.ok(redundant.key.includes('GigabitEthernet0/3'));
+  assert.deepEqual(readAsa(config('', 'interface Redundant1\n member-interface GigabitEthernet0/3\n nameif dmz\n')).notUnderstood, []);
+});
+
+test('E: a bridge group is not modeled, and its key holds all its members', () => {
+  const group = (member) => readAsa(config(`interface ${member}\n bridge-group 1`, 'interface GigabitEthernet0/2\n nameif dmz\n bridge-group 1\n')).notUnderstood[0];
+  assert.equal(group('GigabitEthernet0/3').text, 'interface dmz: bridge-group …');
+  assert.notEqual(group('GigabitEthernet0/3').key, group('GigabitEthernet0/4').key);
+});
+
+test('F: how equal routes share traffic is one key with the vendor in front', () => {
+  const key = (extra) => readAsa(config(extra)).tieKey;
+  assert.ok(key('').startsWith('asa:'));
+  assert.notEqual(key(''), key('zone Z ecmp'));
+  assert.notEqual(key('router ospf 1\n maximum-paths 2'), key('router ospf 1\n maximum-paths 4'));
+});
+
+test('statements that can reach transit traffic are not passed over', () => {
+  const scopes = (extra) => readAsa(config(extra)).notUnderstood.map((each) => each.scope);
+  assert.deepEqual(scopes('crypto map M 10 set reverse-route'), ['routes']);
+  assert.deepEqual(scopes('dynamic-access-policy-record DfltAccessPolicy'), []);
+  assert.deepEqual(scopes('dynamic-access-policy-record P\n network-acl A'), ['policy']);
+  const identity = (domain) => rulesOf(config(`user-identity default-domain ${domain}
+access-list A extended permit ip user LOCAL\\alex any any
+access-group A in interface inside`))[0].match.conditions[0][0].key;
+  assert.notEqual(identity('ONE'), identity('TWO'));
+});
+
+test('shunning, IPS and multiple mode reach transit traffic; an FQDN needs DNS lookup', () => {
+  const scopes = (extra) => readAsa(config(extra)).notUnderstood.map((each) => each.scope);
+  for (const line of ['mode multiple', 'threat-detection scanning-threat shun duration 60', 'ip audit interface outside P', 'ip audit attack action alarm drop']) {
+    assert.deepEqual(scopes(line), ['policy'], line);
+  }
+  for (const line of ['no firewall transparent', 'logging host inside 10.0.0.5',
+    'threat-detection basic-threat', 'ip audit name P attack']) assert.deepEqual(scopes(line), [], line);
+  const fqdn = (lookup) => rulesOf(config(`${lookup}dns server-group DefaultDNS
+ name-server 10.0.0.53
+object network F
+ fqdn www.example.com
+access-list A extended permit ip any object F
+access-group A in interface inside`))[0].match.destination.conditions[0].key;
+  assert.notEqual(fqdn('dns domain-lookup outside\n'), fqdn(''));
+  assert.equal(fqdn('dns domain-lookup outside\n'), 'fqdn:www.example.com');
+});
+
+test('the distance or tracking of a learned route on an interface is not passed over', () => {
+  for (const line of ['dhcp client route distance 10', 'dhcp client route track 1', 'pppoe client route distance 10', 'pppoe client route track 1']) {
+    assert.deepEqual(readAsa(config('', `${dmz} ${line}\n`)).notUnderstood.map((each) => each.scope), ['routes'], line);
+  }
+});
+
+test('a shut parent port, or a bundle with every member shut, takes the interfaces above it down', () => {
+  const permit = 'access-list ALL extended permit ip any any\naccess-group ALL global';
+  const verdict = (before, after) => compareFirewalls(readAsa(before), readAsa(after)).verdict;
+  const up = trunk(permit);
+  assert.equal(verdict(up, up.replace(' no nameif', ' no nameif\n shutdown')), 'different');
+  const bundle = (first, second, sub = '') => config(`${permit}
+interface GigabitEthernet0/3
+ channel-group 1 mode active${first}
+interface GigabitEthernet0/4
+ channel-group 1 mode active${second}`, `interface Port-channel1${sub ? '\n no nameif\ninterface Port-channel1.10\n vlan 10' : ''}
+ nameif dmz
+ security-level 50
+ ip address 10.0.2.1 255.255.255.0
+`);
+  const enabled = (text) => readAsa(text).links.find((link) => link.name === 'dmz').enabled;
+  for (const sub of ['', '.10']) {
+    assert.equal(verdict(bundle('', '', sub), bundle('\n shutdown', '\n shutdown', sub)), 'different');
+    assert.equal(enabled(bundle('\n shutdown', '', sub)), true);
+  }
+  assert.equal(enabled(bundle('', '', '.10').replace('interface Port-channel1\n', 'interface Port-channel1\n shutdown\n')), false);
+});
+
+const WEB = `object network WEB
+ host 10.0.2.10
+object network WEBHOST
+ host 10.0.2.10
+object network REMOTE
+ subnet 10.9.0.0 255.255.0.0
+object service HIGH
+ service tcp source eq 1234
+access-list D extended permit ip any any
+access-group D in interface dmz
+route outside 0.0.0.0 0.0.0.0 192.0.2.254
+`;
+const exemptWeb = 'nat (dmz,outside) after-auto source static WEBHOST WEBHOST destination static REMOTE REMOTE no-proxy-arp route-lookup';
+const hideWeb = 'nat (dmz,outside) after-auto source dynamic WEBHOST interface';
+
+test('N1: a port forward settles only its own port for section 3', () => {
+  const forward = (...lines) => readAsa(config(`${WEB}object network WEB
+ nat (dmz,outside) static 192.0.2.3 service tcp 443 443
+${lines.join('\n')}`, dmz));
+  assert.equal(compareFirewalls(forward(exemptWeb, hideWeb), forward(hideWeb, exemptWeb)).verdict, 'different');
+  assert.equal(compareFirewalls(forward(exemptWeb, hideWeb), forward(hideWeb)).verdict, 'different');
+});
+
+test('N1: a manual rule with service settles only its own port', () => {
+  const nat = (...lines) => readAsa(config(`${WEB}nat (dmz,outside) after-auto source static WEBHOST WEBHOST service HIGH HIGH
+${lines.join('\n')}`, dmz));
+  const send = (firewall, sourcePort) => outcomeOf(firewall, 'dmz', '10.0.2.10', '10.9.0.7', 80, { sourcePort });
+  assert.equal(send(nat(exemptWeb, hideWeb), 5555), 'outside 10.9.0.7:80');
+  assert.equal(send(nat(hideWeb, exemptWeb), 5555), 'outside 10.9.0.7:80 from 192.0.2.1');
+  assert.equal(compareFirewalls(nat(exemptWeb, hideWeb), nat(hideWeb, exemptWeb)).verdict, 'different');
+});
+
+test('N2: without a lookup interface FQDN rules stop working, and name servers are not compared', () => {
+  const block = (dns) => readAsa(config(`${dns}object network BAD
+ fqdn v4 evil.example.com
+access-list A extended deny ip object BAD any
+access-list A extended permit ip any any
+access-group A in interface inside
+route outside 0.0.0.0 0.0.0.0 192.0.2.254`));
+  const on = 'dns domain-lookup outside\ndns server-group DefaultDNS\n name-server 192.0.2.53\n';
+  assert.notEqual(compareFirewalls(block(on), block('')).verdict, 'same');
+  assert.notEqual(compareFirewalls(block(on), block(on.replace('dns domain-lookup outside\n', ''))).verdict, 'same');
+  assert.ok(block(on).notCompared.some((each) => each.what.includes('name servers')));
+  assert.ok(!readAsa(config(on)).notCompared.some((each) => each.what.includes('name servers')));
+});
+
+const elsewhere = (objects, ...lines) => readAsa(config(`object network LAN
+ subnet 10.0.0.0 255.255.255.0
+object network SNAT
+ subnet 10.8.0.0 255.255.255.0
+object network REMOTE
+ subnet 10.9.0.0 255.255.0.0
+${objects}${lines.join('\n')}
+access-list ALL extended permit ip any any
+access-group ALL global
+route outside 0.0.0.0 0.0.0.0 192.0.2.254`, dmz));
+const lanPat = 'nat (inside,dmz) source dynamic LAN interface';
+
+test('N3: one manual rule settles source and destination, or neither', () => {
+  const twice = 'nat (inside,dmz) source static LAN SNAT destination static REMOTE REMOTE';
+  // Only the session itself: the reverse-path check of other sessions does depend on the order.
+  for (const firewall of [elsewhere('', lanPat, twice), elsewhere('', twice, lanPat)]) {
+    assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '10.9.0.7', 80), 'dmz 10.9.0.7:80 from 10.8.0.5');
+  }
+});
+
+test('N3: a section 1 rule after an object rule translated the destination back is not settled', () => {
+  const web = 'object network WEB\n host 10.0.2.10\n nat (dmz,inside) static 10.9.0.7\n';
+  const firewall = elsewhere(web, lanPat);
+  const translationOnly = { ...firewall, stages: firewall.stages.slice(0, 1) };
+  const send = (holds) => outcomeOf(translationOnly, 'inside', '10.0.0.5', '10.9.0.7', 80, { holds });
+  assert.equal(send([]), 'dmz 10.0.2.10:80');
+  assert.equal(send(['asa:a section 1 NAT rule applies after an object rule translated the destination']), 'dmz 10.0.2.10:80 from 10.0.2.1');
+  assert.equal(compareFirewalls(firewall, elsewhere(web, lanPat)).verdict, 'same');
+});
+
+test('G: a value wrapped onto a line of its own is not taken for a keyword', () => {
+  const texts = [config(MARKER), config('', `${dmz} ${MARKER}\n`), config(`router ${MARKER}`), config(`no ${MARKER}`),
+    config(`object network S\n host 10.0.0.5\n ${MARKER}\n nat (inside,outside) static 192.0.2.9`),
+    config(`access-list A ${MARKER}\naccess-group A in interface inside`), config(`group-policy GP attributes\n vpn-filter value F\n${MARKER}\n vpn-filter value F`)];
+  for (const text of texts) {
+    const firewall = readAsa(text);
+    const shown = JSON.stringify(firewall, (key, value) => (key === 'key' || key === 'tieKey' ? undefined : typeof value === 'bigint' ? String(value) : value));
+    assert.ok(!shown.includes(MARKER), shown.slice(Math.max(0, shown.indexOf(MARKER) - 100), shown.indexOf(MARKER) + 20));
+  }
+  assert.deepEqual(readAsa(config(MARKER, `${dmz} ${MARKER}\n`)).notUnderstood.map((each) => each.text),
+    ['interface dmz: a statement that is not known', 'a statement that is not known']);
 });
