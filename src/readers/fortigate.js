@@ -123,6 +123,8 @@ const span = (node) => Array.from({ length: node.end - node.line + 1 }, (_, i) =
 /** What may be shown of a config line: never a value, which can be a password or a key. */
 const shown = (text) => {
   const [verb, name] = text.split(/\s+/, 2);
+  // In broken input a value can stand on a line of its own, so only a known command is ever repeated.
+  if (!/^(config|edit|set|unset|append|next|end|select|unselect|clear|delete|purge|move|rename|clone)$/.test(verb)) return 'a line that is not FortiOS syntax';
   return /^(set|unset|append|select|unselect|clear)$/.test(verb) && name ? `${verb} ${name} …` : `${verb} …`;
 };
 /** A statement's shown is the reader's own wording; without it the text is a config line. The key keeps everything. */

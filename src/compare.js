@@ -1047,7 +1047,7 @@ function blockersOf(context, left, right, map) {
   const { table, ids, firewalls } = context;
   const blockers = [];
   if (!table.rows.some((row) => row.left !== null && row.right !== null)) blockers.push('no link of one config is paired with a link of the other, so no traffic was compared');
-  for (const problem of map.problems) blockers.push(`line ${problem.line} of the link map cannot be read: ${problem.text}`);
+  for (const problem of map.problems) blockers.push(`line ${problem.line} of the link map is not \`old = new\``);
   blockers.push(...table.problems);
   for (const row of table.rows) {
     if (row.how !== null) continue;
