@@ -688,3 +688,26 @@ test('wave 2 A: IPv6 is carried only by an interface that enables it', () => {
   const off = office.replaceAll('<system>', '<setting><session><ipv6-firewalling>no</ipv6-firewalling></session></setting><system>');
   assert.deepEqual(read(off).links.map((link) => link.carries[6]), [null, null, false, false, false]);
 });
+
+test('wave 2 B: conditions that are true for some traffic are marked real', () => {
+  const real = (change, extra, more, list = 'conditions') => {
+    const { match } = first(change, extra, more);
+    return (list === 'conditions' ? match.conditions.flat() : match[list].conditions).map((each) => each.real === true);
+  };
+  const schedule = (kind) => ({ objects: `<schedule><entry name="s"><schedule-type>${kind}</schedule-type></entry></schedule>` });
+  assert.deepEqual(real({ application: m('ssl') }), [true]);
+  assert.deepEqual(real({ application: m('ssl'), service: m('application-default') }), [true, false]);
+  assert.deepEqual(real({}, `<category>${m('gambling')}</category>`), [true]);
+  assert.deepEqual(real({}, '<category><member>empty</member></category>', { objects: '<profiles><custom-url-category><entry name="empty"><type>URL List</type><list/></entry></custom-url-category></profiles>' }), [false]);
+  const site = { objects: `<address>${object('f', 'fqdn', 'a.example.com')}</address>` };
+  assert.deepEqual(real({ source: m('f'), destination: m('US') }, '', site, 'source'), [true]);
+  assert.deepEqual(real({ destination: m('US', 'panw-known-ip-list') }, '', {}, 'destination'), [true, true]);
+  const user = `<source-user>${m('bob')}</source-user>`;
+  assert.deepEqual(real({}, user), [false], 'no user identification in the zone, so it is never true');
+  assert.equal(read(config({ rules: rule('r', {}, user) }).replace('<entry name="b"><network>', '<entry name="b"><enable-user-identification>yes</enable-user-identification><network>')).stages[0].rules[0].match.conditions[0][0].real, true);
+  assert.equal(read(config({ rules: rule('r', {}, `<source-user>${m('known-user')}</source-user>`) }).replace('<entry name="b"><network>', '<entry name="b"><enable-user-identification>yes</enable-user-identification><network>')).stages[0].rules[0].match.conditions[0][0].real, undefined);
+  assert.deepEqual(real({}, '<schedule>s</schedule>', schedule(`<recurring><daily>${m('09:00-17:00')}</daily></recurring>`)), [true]);
+  assert.deepEqual(real({}, '<schedule>s</schedule>', schedule(`<non-recurring>${m('2026/01/01@00:00-2026/01/02@00:00')}</non-recurring>`)), [false]);
+  assert.deepEqual(real({}, '<schedule>s</schedule>', schedule('<recurring><daily/></recurring>')), [false]);
+  assert.deepEqual(real({}, `<source-hip>${m('no-hip')}</source-hip>`), [false]);
+});

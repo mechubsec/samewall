@@ -148,6 +148,7 @@ function claim(taken, base) {
 const notForUnicast = (route) => ['multicast', 'no-install'].includes(child(route, 'route-table')?.children[0]?.name);
 
 const OTHER_RULEBASES = words('pbf sdwan dos qos decryption application-override authentication tunnel-inspect network-packet-broker');
+const USER_KEYWORDS = words('unknown known-user pre-logon');
 const PREDEFINED_SERVICES = new Map([['service-http', [[6, 80], [6, 8080]]], ['service-https', [[6, 443]]]]);
 // Applications that are a protocol and nothing else, so no App-ID condition is needed.
 const PROTOCOL_APPS = new Map([['ping', { protocol: 1, type: 8 }], ['ping6', { protocol: 58, type: 128 }]]);
@@ -469,7 +470,8 @@ export function readPanos(text, { context } = {}) {
   }
 
   // ---- addresses, services, applications
-  const condition = (key, label, line, { isShared = true, assumption = false } = {}) => ({ key, label, shared: isShared, assumption, lines: [line] });
+  // real: true for some traffic and false for other traffic, independently of the other such conditions.
+  const condition = (key, label, line, { assumption = false, real = false } = {}) => ({ key, label, shared: true, assumption, lines: [line], ...(real && { real }) });
 
   /** A name or literal in an address list: adds ranges and conditions to out, or a problem. */
   function address(name, line, out, problems, seen = new Set()) {
@@ -485,7 +487,7 @@ export function readPanos(text, { context } = {}) {
       if (kinds.length !== 1 || value.children.length) return problems.push({ why: `address ${name} has a statement that is not understood` });
       if (value.name === 'fqdn') {
         const host = value.text.toLowerCase().replace(/\.$/, '');
-        return out.conditions.push(condition(`fqdn:${host}`, `fqdn ${host}`, line, { assumption: true }));
+        return out.conditions.push(condition(`fqdn:${host}`, `fqdn ${host}`, line, { assumption: true, real: true }));
       }
       if (value.name === 'ip-wildcard') return out.conditions.push(condition(`panos:wildcard:${value.text}`, `wildcard address ${value.text}`, line));
       if ((value.name === 'ip-netmask' || value.name === 'ip-range') && literal(value.text, out)) return null;
@@ -504,7 +506,7 @@ export function readPanos(text, { context } = {}) {
       else problems.push({ why: `address group ${name} has no members that can be read` });
       return seen.delete(name);
     }
-    if (feed) return out.conditions.push(condition(`panos:feed:${deep(feed)}`, `external list ${name}`, line));
+    if (feed) return out.conditions.push(condition(`panos:feed:${deep(feed)}`, `external list ${name}`, line, { real: true }));
     if (region) {
       if (region.children.some((each) => !['address', 'geo-location'].includes(each.name))) problems.push({ why: `region ${name} has a statement that is not understood` });
       const listed = members(child(region, 'address'));
@@ -512,8 +514,8 @@ export function readPanos(text, { context } = {}) {
       return out.conditions.push(condition(`panos:region:${deep(region)}`, `region ${name}`, line));
     }
     if (literal(name, out)) return null;
-    if (COUNTRIES.has(name)) return out.conditions.push(condition(`panos:geography:${name}`, `region ${name}`, line));
-    if (PREDEFINED_FEEDS.has(name)) return out.conditions.push(condition(`panos:feed:${name}`, `predefined list ${name}`, line));
+    if (COUNTRIES.has(name)) return out.conditions.push(condition(`panos:geography:${name}`, `region ${name}`, line, { real: true }));
+    if (PREDEFINED_FEEDS.has(name)) return out.conditions.push(condition(`panos:feed:${name}`, `predefined list ${name}`, line, { real: true }));
     return problems.push({ why: `${name} is not defined`, missing: true });
   }
 
@@ -591,7 +593,7 @@ export function readPanos(text, { context } = {}) {
     const common = sharedAppName('panos', name);
     return out.push({
       name, protocol: PROTOCOL_APPS.get(name),
-      condition: condition(common ? `app:${common}` : `panos:app:${name}`, `application ${name}`, line, { assumption: Boolean(common) }),
+      condition: condition(common ? `app:${common}` : `panos:app:${name}`, `application ${name}`, line, { assumption: Boolean(common), real: true }),
     });
   }
 
@@ -619,7 +621,8 @@ export function readPanos(text, { context } = {}) {
       return null;
     }
     // Clocks and time zones may differ between two firewalls.
-    return condition(`schedule:${content}`, `schedule ${name}`, line, { assumption: true });
+    const recurs = (daily && members(daily).length > 0) || (weekly && weekly.children.some((day) => members(day).length > 0));
+    return condition(`schedule:${content}`, `schedule ${name}`, line, { assumption: true, real: Boolean(recurs) });
   }
 
   // ---- rules in evaluation order
@@ -752,10 +755,18 @@ export function readPanos(text, { context } = {}) {
       const values = members(child(node, field)).filter((value) => value !== 'any');
       if (!values.length) continue;
       match.conditions.push(values.map((value) => {
-        if (field === 'source-user') return condition(`panos:user:${value}${groupDefinitions}${identification(zones)}`, `user ${value}`, line);
+        if (field === 'source-user') {
+          // A named user can be matched only where the source zone identifies users; the keywords are not independent of each other.
+          const from = members(child(node, 'from'));
+          const mapped = (from.includes('any') ? [...zoneNodes.keys()] : from).every((zone) => child(zoneNodes.get(zone), 'enable-user-identification')?.text === 'yes');
+          const real = mapped && !USER_KEYWORDS.has(value);
+          return condition(`panos:user:${value}${groupDefinitions}${identification(zones)}`, `user ${value}`, line, { real });
+        }
         if (field === 'category') {
           const own = customCategories.get(value) ?? objects.get('external-list').get(value);
-          return condition(`panos:url-category:${own ? deep(own) : value}`, `URL category ${value}`, line);
+          const listed = customCategories.get(value);
+          const empty = Boolean(listed) && !members(child(listed, 'list')).length;
+          return condition(`panos:url-category:${own ? deep(own) : value}`, `URL category ${value}`, line, { real: !empty });
         }
         const hip = field.includes('hip');
         if (hip && value !== 'no-hip' && !hipNames.has(value)) problems.push({ why: `HIP profile ${value} is not defined`, missing: true });
