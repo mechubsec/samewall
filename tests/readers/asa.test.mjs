@@ -65,15 +65,17 @@ test('office: the rules, in order, with exact ranges and services', () => {
     ['OUTSIDE-IN line 2', 'outside', 'permit', '198.51.100.128/26', '10.1.20.10', '6:22-22'],
     ['OUTSIDE-IN line 3', 'outside', 'permit', '198.51.100.128/26', '10.1.20.20', '6:22-22'],
     ['USERS-IN line 1', 'users', 'drop', '10.1.10.200', all4, 'any'],
-    ['USERS-IN line 2', 'users', 'permit', '10.1.10.0/24', all4, '6:80-80,6:443-443,17:443-443'],
-    ['USERS-IN line 3', 'users', 'permit', '10.1.10.0/24', all4, '6:53-53,17:53-53,17:123-123'],
-    ['USERS-IN line 4', 'users', 'permit', '10.1.10.0/24', all4, '1:icmp8'],
-    ['USERS-IN line 5', 'users', 'permit', '10.1.10.0/24', '10.1.20.10', '6:22-22,6:443-443'],
-    ['USERS-IN line 6', 'users', 'permit', '10.1.10.0/24', '10.1.20.20', '6:445-445'],
-    ['USERS-IN line 7', 'users', 'permit', '10.1.10.0/24', '10.9.0.0/16', 'any'],
-    ['USERS-IN line 8', 'users', 'permit', '2001:db8:1:10::/64', '::/0', '6:443-443'],
+    ['USERS-IN line 2', 'users', 'permit', '10.1.10.0/24', '10.1.20.10', '6:22-22,6:443-443'],
+    ['USERS-IN line 3', 'users', 'permit', '10.1.10.0/24', '10.1.20.20', '6:445-445'],
+    ['USERS-IN line 4', 'users', 'permit', '10.1.10.0/24', '10.9.0.0/16', 'any'],
+    ['USERS-IN line 5', 'users', 'drop', '10.1.10.0/24', '10.1.10.0/24,10.1.20.0/24,10.1.30.0/24,10.9.0.0/16', 'any'],
+    ['USERS-IN line 6', 'users', 'permit', '10.1.10.0/24', all4, '6:80-80,6:443-443,17:443-443'],
+    ['USERS-IN line 7', 'users', 'permit', '10.1.10.0/24', all4, '6:53-53,17:53-53,17:123-123'],
+    ['USERS-IN line 8', 'users', 'permit', '10.1.10.0/24', all4, '1:icmp8'],
+    ['USERS-IN line 9', 'users', 'permit', '2001:db8:1:10::/64', '::/0', '6:443-443'],
     ['SERVERS-IN line 1', 'servers', 'permit', '10.1.20.16/28', '198.51.100.0/24', '6:443-443'],
-    ['GUEST-IN line 1', 'guest', 'permit', '10.1.30.0/24', all4, '6:80-80,6:443-443,6:53-53,17:53-53'],
+    ['GUEST-IN line 1', 'guest', 'drop', '10.1.30.0/24', '10.1.10.0/24,10.1.20.0/24,10.1.30.0/24,10.9.0.0/16', 'any'],
+    ['GUEST-IN line 2', 'guest', 'permit', '10.1.30.0/24', all4, '6:80-80,6:443-443,6:53-53,17:53-53'],
     ['VPN-IN line 1', 'vpn', 'permit', '10.9.0.0/16', '10.1.20.10', '6:443-443'],
     ['VPN-IN line 2', 'vpn', 'permit', '10.9.5.0/24', '10.1.10.50-10.1.10.80', '6:3389-3389'],
   ]);
@@ -91,6 +93,9 @@ packetTest('office: packets through NAT, access lists and reverse-path check', (
   assert.equal(send('outside', '198.51.100.130', '10.1.20.20', 22), 'drop');
   assert.equal(send('users', '10.1.10.5', '192.0.2.9', 443), 'outside 192.0.2.9:443 from 203.0.113.2');
   assert.equal(send('users', '10.1.10.200', '192.0.2.9', 443), 'drop');
+  assert.equal(send('users', '10.1.10.5', '10.1.20.20', 443), 'drop');
+  assert.equal(send('guest', '10.1.30.5', '10.1.20.10', 443), 'drop');
+  assert.equal(send('guest', '10.1.30.5', '192.0.2.9', 443), 'outside 192.0.2.9:443 from 203.0.113.2');
   assert.equal(send('users', '10.1.10.5', '10.1.20.10', 22), 'servers 10.1.20.10:22');
   assert.equal(send('servers', '10.1.20.17', '198.51.100.7', 443), 'outside 198.51.100.7:443 from 203.0.113.2');
   assert.equal(send('servers', '10.1.20.10', '198.51.100.7', 443), 'drop');
