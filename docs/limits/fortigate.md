@@ -40,7 +40,9 @@
 
 ## Not compared, or only listed
 
-- VLAN tags and which ports carry each interface: a retagged VLAN under the same name compares the same.
+- Which port and VLAN each link uses is compared between two FortiGate configs: a difference becomes an assumption to
+  confirm, not a difference in outcomes. Against another vendor only VLAN IDs are compared, where both sides have one.
+- Equal routes: a change of ECMP mode, path count or weights, where routes tie, is "can't tell".
 - Proxy ARP, including `arp-reply disable`.
 - The clock and time zone behind schedules.
 - Multicast: FortiOS uses multicast policies, which this reader only lists.
