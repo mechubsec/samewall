@@ -87,6 +87,9 @@
   .wall .brick.d { background: #B4232C; }
   .wall .brick.q { background: #FBBF24; color: #12151C; }
   .wall .brick.n { background: #4B5563; border: 2px dashed #fff; }
+  .wall .brick.x { background: var(--panel); color: var(--text); border: 2px dotted var(--control); }
+  #show-outside { margin-top: 8px; }
+  #outside { margin-top: 8px; }
   .brick .sign { font-size: 20px; font-weight: 700; }
   .wall .brick[aria-pressed="true"] { border-color: #fff; outline: 3px solid var(--text); outline-offset: 0; }
   .wall .brick:focus-visible { outline: 3px solid var(--text); outline-offset: 3px; }
@@ -191,8 +194,10 @@
     <section aria-labelledby="wall-title">
       <h2 id="wall-title">The wall</h2>
       <p>One brick for each rule in the old config. Choose a brick to see what happens to its traffic.</p>
-      <ul class="key"><li><b>=</b> same</li><li><b>≠</b> different</li><li><b>?</b> can’t tell</li><li id="key-n"><b>–</b> not cleared: nothing names this rule, but it cannot be called the same</li></ul>
-      <div class="wall" id="wall" role="group" aria-label="Old rules"></div>
+      <ul class="key"><li><b>=</b> same</li><li><b>≠</b> different</li><li><b>?</b> can’t tell</li><li id="key-n"><b>–</b> not cleared: nothing names this rule, but it cannot be called the same</li><li id="key-x"><b>–</b> not compared</li></ul>
+      <div class="wall" id="wall" role="group" aria-label="Old rules. Arrow keys move between them."></div>
+      <button type="button" id="show-outside" aria-expanded="false" aria-controls="outside" hidden>Show</button>
+      <div class="wall" id="outside" role="group" aria-label="Rules that were not compared" hidden></div>
       <p class="muted" id="tally"></p>
       <div id="added-block">
         <h3>Behind a difference, but no old rule: new rules, or no rule at all</h3>

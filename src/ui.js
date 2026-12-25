@@ -1,23 +1,33 @@
 // The page. Everything from a config or a report reaches the DOM through textContent; nothing is stored or sent.
 import { EXAMPLE_LEFT, EXAMPLE_RIGHT } from './example.js';
+import { clean } from './report.js';
 
 const $ = (id) => document.getElementById(id);
 const SIDES = ['left', 'right'];
 const VENDORS = { srx: 'Juniper SRX', fortigate: 'FortiGate', panos: 'PAN-OS', asa: 'Cisco ASA' };
 const VERDICTS = { same: ['=', 'Same'], different: ['≠', 'Different'], 'cannot-tell': ['?', 'Can’t tell'] };
 const KINDS = { opened: 'now allowed', closed: 'now blocked', changed: 'handled differently' };
-const WORDS = { d: ['≠', 'different'], q: ['?', 'can’t tell'], n: ['–', 'not cleared'], s: ['=', 'same'] };
+const WORDS = { d: ['≠', 'different'], q: ['?', 'can’t tell'], n: ['–', 'not cleared'], x: ['–', 'not compared'], s: ['=', 'same'] };
 const QUOTE_LIMIT = 40;
 const ITEM_LIMIT = 20;
 const BLAME_LIMIT = 4;
 const LINE_LIMIT = 12; // changed line numbers offered per side
+const CHANGED_LIMIT = 50; // where compare.js cuts its lists of changed lines
+const LINE_CHARS = 300; // a minified config is one very long line
+const WALLS = ['wall', 'added', 'outside'];
 const MANY = 60; // bricks get smaller and the wall scrolls past this many
 
-const state = { worker: null, map: new Map(), texts: { left: [], right: [] }, report: null, markdown: '', refocus: undefined };
+const state = { worker: null, map: new Map(), texts: { left: [], right: [] }, report: null, markdown: '', refocus: undefined, url: '', firstStage: 0 };
+
+// Text from a config or a report is hostile: direction and control characters are shown as escapes. Tabs and line breaks stay.
+const printable = (text) => String(text).split(/([\t\n])/).map((part, i) => (i % 2 ? part : clean(part))).join('');
+const write = (node, text) => { node.textContent = printable(text); };
+const label = (node, text) => node.setAttribute('aria-label', printable(text));
+const short = (line) => (line.length > LINE_CHARS ? `${line.slice(0, LINE_CHARS)} … (${line.length - LINE_CHARS} more characters)` : line);
 
 function element(tag, text = '', className = '') {
   const node = document.createElement(tag);
-  node.textContent = text;
+  write(node, text);
   if (className) node.className = className;
   return node;
 }
@@ -28,13 +38,15 @@ function group(tag, className, ...children) {
   return node;
 }
 
-const say = (text) => { $('status').textContent = text; };
+const say = (text) => write($('status'), text);
 
 // ---- running ----
 
 function stopWorker() {
   state.worker?.terminate();
   state.worker = null;
+  if (state.url) URL.revokeObjectURL(state.url);
+  state.url = '';
   $('stop').disabled = true;
 }
 
@@ -62,15 +74,15 @@ function compare() {
   const request = { mapText: [...state.map].map(([left, right]) => `${left} = ${right ?? 'none'}`).join('\n') };
   for (const side of SIDES) {
     const text = $(`${side}-text`).value;
-    state.texts[side] = text.split(/\r\n?|\n/);
+    state.texts[side] = text.replace(/^\uFEFF/, '').split(/\r\n?|\n/);
     request[side] = { text, context: $(`${side}-context`).value || undefined };
     $(`${side}-info`).textContent = '';
     $(`${side}-info`).className = 'info';
   }
   const source = JSON.parse($('engine').textContent);
-  const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+  state.url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
   try {
-    state.worker = new Worker(url);
+    state.worker = new Worker(state.url);
   } catch (error) {
     say(`This browser did not start the comparison: ${error.message}`);
     return;
@@ -86,7 +98,7 @@ function compare() {
 
 function receive(data) {
   if (data.type === 'read') {
-    $(`${data.side}-info`).textContent = `${VENDORS[data.vendor] ?? data.vendor}, ${data.rules} ${data.rules === 1 ? 'rule' : 'rules'}`;
+    write($(`${data.side}-info`), `${VENDORS[data.vendor] ?? data.vendor}, ${data.rules} ${data.rules === 1 ? 'rule' : 'rules'}`);
     return;
   }
   if (data.type === 'progress') {
@@ -100,6 +112,7 @@ function receive(data) {
   }
   state.report = data.report;
   state.markdown = data.markdown;
+  state.firstStage = data.firstStage;
   $('copy').disabled = false;
   show(data.report);
 }
@@ -110,7 +123,7 @@ function failed({ side, message, contexts }) {
     return;
   }
   const which = side === 'left' ? 'old' : 'new';
-  $(`${side}-info`).textContent = message;
+  write($(`${side}-info`), message);
   $(`${side}-info`).className = 'info error';
   if (contexts.length) {
     const prompt = element('option', 'Choose one…');
@@ -132,7 +145,7 @@ function show(report) {
   $('verdict').className = `verdict ${report.verdict}`;
   $('verdict-sign').textContent = sign;
   $('verdict-word').textContent = word;
-  $('headline').textContent = report.headline;
+  write($('headline'), report.headline);
   showLinks(report);
   showChanged(report);
   $('cut').hidden = !report.cut;
@@ -156,10 +169,10 @@ function showLinks(report) {
     const noteCell = element('td', note, row.how === null ? 'how unpaired' : 'how');
     if (row.left === null) return group('tr', '', element('td', 'not in the old config', 'muted'), element('td', row.right), noteCell);
     const picker = element('select');
-    picker.setAttribute('aria-label', `New link for old link ${row.left}`);
+    label(picker, `New link for old link ${row.left}`);
     const choices = [...(row.how === null ? [['', 'not paired']] : []), ...rightNames.map((name) => [name, name]), [null, 'none, gone on purpose']];
-    for (const [value, label] of choices) {
-      const option = element('option', label);
+    for (const [value, shown] of choices) {
+      const option = element('option', shown);
       option.value = value === null ? 'gone:' : `link:${value}`;
       option.selected = row.how === null ? value === '' : value === row.right;
       picker.append(option);
@@ -175,13 +188,6 @@ function showLinks(report) {
     picker.dataset.left = row.left;
     return group('tr', '', element('th', row.left), group('td', '', picker), noteCell);
   }));
-}
-
-// Which rule of one side an item names, as an index into that side's list, or -1.
-function ruleOf(rules, decided) {
-  if (decided.rule === null) return -1;
-  const exact = rules.findIndex((rule) => rule.name === decided.rule && rule.lines[0] === decided.lines[0]);
-  return exact >= 0 ? exact : rules.findIndex((rule) => rule.name === decided.rule);
 }
 
 // One config rule can be several model rules with the same lines: one brick for all of them.
@@ -219,11 +225,15 @@ function bricksOf(report) {
   if (report.verdict !== 'same' && !items.length && !report.assumptions.length) doubt = 'The result as a whole is not "same", so this rule cannot be cleared.';
   if (report.cut) doubt = 'Not every difference is listed, so this rule cannot be cleared.';
   if (report.blockers.length) doubt = 'Something could not be judged (see the reasons below), so this rule cannot be cleared.';
+  // Packets must pass every stage, and a difference may name only the first-stage rule.
+  const later = 'This rule is in a later list that packets must also pass, so it cannot be cleared while the result is not "same".';
   for (const brick of [...old.all, ...added]) {
+    const why = doubt || (brick.side === 'left' && report.verdict !== 'same' && brick.indexes.some((index) => index >= state.firstStage) ? later : '');
     if (brick.items.some((entry) => entry.sure)) brick.state = 'd';
     else if (brick.items.length) brick.state = 'q';
-    else brick.state = doubt ? 'n' : 's';
-    brick.doubt = brick.items.length ? '' : doubt;
+    else if (brick.side === 'left' && brick.indexes.every((index) => report.left.rules[index].compared === false)) brick.state = 'x';
+    else brick.state = why ? 'n' : 's';
+    brick.doubt = brick.items.length ? '' : why;
   }
   return { old: old.all, added: [...added] };
 }
@@ -231,6 +241,10 @@ function bricksOf(report) {
 function showWall(report) {
   const { old, added } = bricksOf(report);
   const all = [...old, ...added];
+  const outside = old.filter((brick) => brick.state === 'x');
+  const inside = old.filter((brick) => brick.state !== 'x');
+  // Rules that were never compared are folded away when they would bury the ones that were.
+  const fold = outside.length > inside.length;
   const draw = (brick) => {
     const [sign, word] = WORDS[brick.state];
     const button = element('button', '', `brick ${brick.state}`);
@@ -246,22 +260,49 @@ function showWall(report) {
     brick.button = button;
     return button;
   };
-  $('wall').className = old.length > MANY ? 'wall many' : 'wall';
-  $('wall').replaceChildren(...old.map(draw));
-  $('added').replaceChildren(...added.map(draw));
+  for (const [id, bricks] of [['wall', fold ? inside : old], ['added', added], ['outside', fold ? outside : []]]) {
+    $(id).className = bricks.length > MANY ? 'wall many' : 'wall';
+    $(id).replaceChildren(...bricks.map(draw));
+    for (const brick of bricks) brick.wall = $(id);
+    if (bricks.length) tabStop($(id), bricks[0].button);
+  }
   $('added-block').hidden = !added.length;
+  $('outside').hidden = true;
+  $('show-outside').hidden = !fold;
+  $('show-outside').setAttribute('aria-expanded', 'false');
+  $('show-outside').textContent = `Show ${outside.length} rules that were not compared`;
   const count = (letter) => old.filter((brick) => brick.state === letter).length;
   const unclear = count('n') ? `, ${count('n')} not cleared` : '';
   const assumed = report.assumptions.length && count('s') ? ' “Same” holds only if the assumptions below do.' : '';
-  $('tally').textContent = `${old.length} old ${old.length === 1 ? 'rule' : 'rules'}: ${count('s')} same, ${count('d')} different, ${count('q')} can’t tell${unclear}.${assumed}`;
+  const apart = outside.length ? ` ${outside.length} more not compared.` : '';
+  $('tally').textContent = `${inside.length} old ${inside.length === 1 ? 'rule' : 'rules'}: ${count('s')} same, ${count('d')} different, ${count('q')} can’t tell${unclear}.${apart}${assumed}`;
+  $('key-x').hidden = !outside.length;
   $('key-n').hidden = !all.some((brick) => brick.state === 'n');
-  const first = all.find((brick) => brick.state === 'd') ?? all.find((brick) => brick.state === 'q' && brick.items.length) ?? all.find((brick) => brick.state === 'n') ?? all[0];
+  const first = all.find((brick) => brick.state === 'd') ?? all.find((brick) => brick.state === 'q' && brick.items.length) ?? all.find((brick) => brick.state === 'n') ?? all.find((brick) => brick.state === 's') ?? all[0];
   if (first) select(first.button, first);
   else $('detail').replaceChildren();
   showBlame(report, all);
 }
 
 const nameOf = (brick) => brick.rule?.name ?? 'no rule';
+
+// Each wall is one stop for the Tab key; the arrow keys move inside it.
+function tabStop(wall, button) {
+  for (const each of wall.children) each.tabIndex = each === button ? 0 : -1;
+}
+
+function moveInWall(wall, event) {
+  const buttons = [...wall.children];
+  const at = buttons.indexOf(event.target);
+  if (at < 0) return;
+  const perRow = buttons.filter((button) => button.offsetTop === buttons[0].offsetTop).length;
+  const step = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: perRow, ArrowUp: -perRow, Home: -at, End: buttons.length - 1 - at }[event.key];
+  if (step === undefined) return;
+  event.preventDefault();
+  const next = buttons[Math.min(buttons.length - 1, Math.max(0, at + step))];
+  tabStop(wall, next);
+  next.focus();
+}
 
 // Next to the verdict: which rules are behind it, so nobody has to search the wall.
 function showBlame(report, all) {
@@ -270,7 +311,7 @@ function showBlame(report, all) {
     const [sign, word] = WORDS[brick.state];
     const button = element('button', `${sign} ${nameOf(brick)} (${brick.side === 'left' ? 'old' : 'new'})`, `blame-rule ${brick.state}`);
     button.type = 'button';
-    button.setAttribute('aria-label', `Show ${brick.side === 'left' ? 'old' : 'new'} rule ${nameOf(brick)}, ${word}`);
+    label(button, `Show ${brick.side === 'left' ? 'old' : 'new'} rule ${nameOf(brick)}, ${word}`);
     button.addEventListener('click', () => {
       select(brick.button, brick);
       const title = $('detail').querySelector('h3');
@@ -295,31 +336,31 @@ function showChanged(report) {
     const buttons = lines.slice(0, LINE_LIMIT).map((number) => {
       const button = element('button', String(number), 'line-number');
       button.type = 'button';
-      button.setAttribute('aria-label', `Show line ${number} of the ${name.toLowerCase()} config`);
+      label(button, `Show line ${number} of the ${name.toLowerCase()} config`);
       button.addEventListener('click', () => showLine(side, number));
       return button;
     });
     const more = lines.length - buttons.length;
-    return group('div', 'blame', element('span', `${name} config, changed lines:`), ...buttons, more ? element('span', `and ${more} more`) : null);
+    return group('div', 'blame', element('span', `${name} config, changed lines:`), ...buttons, more ? element('span', `and ${lines.length >= CHANGED_LIMIT ? 'at least ' : ''}${more} more`) : null);
   }).filter(Boolean);
   $('changed').replaceChildren(...rows);
 }
 
 function showLine(side, number) {
   const first = Math.max(1, number - 2);
-  const shown = state.texts[side].slice(first - 1, number + 2).map((text, i) => `${first + i === number ? '>' : ' '} ${String(first + i).padStart(4)}  ${text}`);
+  const shown = state.texts[side].slice(first - 1, number + 2).map((text, i) => `${first + i === number ? '>' : ' '} ${String(first + i).padStart(4)}  ${short(text)}`);
   const title = `${side === 'left' ? 'Old' : 'New'} config, line ${number}`;
   $('line-view').replaceChildren(element('p', title), element('pre', shown.join('\n')));
-  say(`${title}: ${state.texts[side][number - 1]?.trim() ?? ''}`);
+  say(`${title}: ${short(state.texts[side][number - 1]?.trim() ?? '')}`);
 }
 
 function quote(side, lines) {
   if (!lines.length) return null;
-  const shown = lines.slice(0, QUOTE_LIMIT).map((number) => `${String(number).padStart(4)}  ${state.texts[side][number - 1] ?? ''}`);
+  const shown = lines.slice(0, QUOTE_LIMIT).map((number) => `${String(number).padStart(4)}  ${short(state.texts[side][number - 1] ?? '')}`);
   if (lines.length > QUOTE_LIMIT) shown.push(`      … ${lines.length - QUOTE_LIMIT} more lines`);
   const block = element('pre', shown.join('\n'));
   block.tabIndex = 0;
-  block.setAttribute('aria-label', `Lines from the ${side === 'left' ? 'old' : 'new'} config`);
+  label(block, `Lines from the ${side === 'left' ? 'old' : 'new'} config`);
   return block;
 }
 
@@ -355,12 +396,15 @@ function itemBlock({ item, sure }) {
 
 function select(button, brick) {
   for (const other of document.querySelectorAll('.brick')) other.setAttribute('aria-pressed', String(other === button));
+  if (brick.wall) tabStop(brick.wall, button);
   const [sign, word] = WORDS[brick.state];
   const where = brick.side === 'left' ? 'Old rule' : 'New rule';
   const title = element('h3', `${sign} ${brick.rule ? `${where} ${brick.rule.name}` : 'Not tied to a rule'}: ${word}`);
   const body = brick.items.slice(0, ITEM_LIMIT).map(itemBlock);
   if (brick.items.length > ITEM_LIMIT) body.push(element('p', `${brick.items.length - ITEM_LIMIT} more for this rule: use Copy report to read them all.`, 'muted'));
-  if (!body.length) {
+  if (!body.length && brick.state === 'x') {
+    body.push(element('p', 'This rule is outside the part that was compared, so nothing is known about it.'));
+  } else if (!body.length) {
     body.push(element('p', brick.doubt || 'No difference was found for the traffic this rule decides.'));
     if (brick.rule) body.push(quote(brick.side, brick.rule.lines));
   }
@@ -376,7 +420,7 @@ function showRest(report) {
   fill('unsure', report.unsure.map((item) => item.text));
   fill('blockers', report.blockers);
   fill('assumptions', report.assumptions);
-  fill('unread', report.notUnderstood.map((each) => `${side(each.side)} config, line ${each.line}: ${each.text}`));
+  fill('unread', report.notUnderstood.map((each) => `${side(each.side)} config, line ${each.line}: ${short(each.text)}`));
   const skipped = new Map();
   for (const each of report.notCompared) {
     const text = `${each.what}${each.lines.length ? ` (${each.lines.length === 1 ? 'line' : 'lines'} ${each.lines.slice(0, 12).join(', ')}${each.lines.length > 12 ? ', …' : ''})` : ''}`;
@@ -427,6 +471,13 @@ for (const type of ['dragover', 'drop']) {
   });
 }
 
+for (const id of WALLS) $(id).addEventListener('keydown', (event) => moveInWall($(id), event));
+$('show-outside').addEventListener('click', () => {
+  const open = $('outside').hidden;
+  $('outside').hidden = !open;
+  $('show-outside').setAttribute('aria-expanded', String(open));
+  $('show-outside').textContent = `${open ? 'Hide' : 'Show'} ${$('outside').children.length} rules that were not compared`;
+});
 $('compare').addEventListener('click', compare);
 $('stop').addEventListener('click', () => {
   forget('Stopped. There is no answer.');
