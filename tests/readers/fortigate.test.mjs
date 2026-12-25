@@ -1530,3 +1530,30 @@ test('A: what an interface without IPv6 does with IPv6 is not settled', () => {
   assert.equal(carries('config ip6-extra-addr\nedit 2001:db8::1/64\nnext\nend'), undefined);
   assert.deepEqual(carries('set ip6-address ::/0'), { 6: null });
 });
+
+test('B: only conditions true for some traffic and false for other are real', () => {
+  const more = `config firewall address
+edit "f"\nset type fqdn\nset fqdn "a.example.com"\nnext
+edit "w"\nset type wildcard-fqdn\nset wildcard-fqdn "*.example.com"\nnext
+edit "g"\nset type geography\nset country "US"\nnext
+edit "m"\nset type mac\nset macaddr "00:00:5e:00:53:01"\nnext
+end
+config user local\nedit "ann"\nset type password\nnext\nedit "off"\nset status disable\nnext\nend
+config user group\nedit "staff"\nset member "ann"\nnext\nedit "nobody"\nnext\nend
+config firewall schedule recurring\nedit "work"\nset day monday\nset start 09:00\nset end 17:00\nnext\nend
+config firewall schedule onetime\nedit "once"\nset start 09:00 2026/12/24\nset end 09:00 2026/12/25\nnext\nend`;
+  const real = (from, to) => {
+    const { match } = read(config({ more, policy: policy(base.replace(from, to)) })).stages[0].rules[0];
+    return [...match.destination.conditions, ...match.services.conditions, ...match.conditions.flat()].map((each) => each.real === true);
+  };
+  const dst = (name) => real('set dstaddr "all"', `set dstaddr "${name}"`);
+  assert.deepEqual([dst('f'), dst('w'), dst('g'), dst('m')], [[true], [true], [true], [false]]);
+  const also = (line) => real('set service "ALL"', `set service "ALL"\n${line}`);
+  assert.deepEqual(also('set groups "staff" "nobody" "ghost"'), [true, false, false]);
+  assert.deepEqual(also('set users "ann" "off"'), [true, false]);
+  assert.deepEqual(also('set application 15832'), [true]);
+  assert.deepEqual(real('"always"', '"work"'), [true]);
+  assert.deepEqual(real('"always"', '"once"'), [false]);
+  assert.deepEqual(real('"ALL"', '"NTP"'), [false]);
+  assert.deepEqual(real('set dstaddr "all"', 'set internet-service enable\nset internet-service-name "Google-DNS"'), [true]);
+});
