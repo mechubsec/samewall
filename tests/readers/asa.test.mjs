@@ -706,3 +706,11 @@ access-group A in interface inside`));
   assert.equal(firewall.stages[0].rules[0].unread.length, 1);
   assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]).sort(), [['nat', 'object M: wobble'], ['nat', 'object P: wobble'], ['nat', 'object S: wobble']]);
 });
+
+test('an unknown line under an object whose only NAT rule is inactive is not reported', () => {
+  const firewall = readAsa(config(`object network S
+ host 10.0.0.5
+ wobble
+ nat (inside,outside) static 192.0.2.9 inactive`));
+  assert.deepEqual(firewall.notUnderstood, []);
+});

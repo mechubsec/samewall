@@ -286,17 +286,17 @@ export function readAsa(text, { context } = {}) {
   const fqdn = (version4or6, host, line) => condition(`fqdn:${host.toLowerCase()}`, `FQDN ${host}`, line, { assumption: true, real: true, version: version4or6 });
 
   /** The one line that defines an object. For NAT, lines the reader does not know are reported and passed over. */
-  const bodyOf = (name, object, kind, lenient) => {
+  const bodyOf = (name, object, kind, lenient, record = true) => {
     const known = lenient ? object.body.filter((each) => kind.test(each.text)) : object.body;
     if (known.length !== 1) throw new Unusable(`object ${name} has ${known.length} defining lines`);
-    for (const each of object.body) if (each !== known[0]) strayLines.set(each, name);
+    for (const each of object.body) if (record && each !== known[0]) strayLines.set(each, name);
     return known[0];
   };
 
-  const objectAddresses = (name, lenient = false) => {
+  const objectAddresses = (name, lenient = false, record = true) => {
     const object = objects.get(name);
     if (!object || object.kind !== 'network') throw new Unusable(`undefined network object ${name}`);
-    const { line, text: statement } = bodyOf(name, object, /^(host|subnet|range|fqdn) /, lenient);
+    const { line, text: statement } = bodyOf(name, object, /^(host|subnet|range|fqdn) /, lenient, record);
     const words = statement.split(' ');
     if (words[0] === 'host' && words.length === 2) return { ranges: [addressOf(words[1])], conditions: [] };
     if (words[0] === 'subnet' && words.length <= 3) return { ranges: [addressOf(words[1], words[2])], conditions: [] };
@@ -846,7 +846,7 @@ export function readAsa(text, { context } = {}) {
   // Object NAT: static first, then fewest real addresses, lowest address, object name.
   const count = (object) => {
     try {
-      const { ranges } = objectAddresses(object.name, true);
+      const { ranges } = objectAddresses(object.name, true, false);
       return { size: ranges.reduce((sum, range) => sum + sizeOf(range) + 1n, 0n), low: ranges[0]?.low ?? 0n };
     } catch (error) {
       if (!(error instanceof Unusable)) throw error;
