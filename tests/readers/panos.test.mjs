@@ -886,3 +886,30 @@ test('an application that is an IP protocol never matches another protocol', () 
   const deny = rule('d', { service: m('service-http'), action: 'deny' });
   assert.equal(verdict(config({ rules: rule('r', { application: m('icmp') }) }), config({ rules: deny + rule('r', { application: m('icmp') }) })), 'same');
 });
+
+test('settings that can touch transit packets are listed as not compared', () => {
+  const listed = (more) => read(config(more)).notCompared.map((each) => each.what);
+  const port = (body) => ({ eth: `<entry name="ethernet1/3"><layer3><ip><entry name="10.3.0.1/24"/></ip>${body}</layer3></entry>`, zones: `<entry name="c"><network><layer3>${m('ethernet1/3')}</layer3></network></entry>` });
+  const inRouter = (more, body) => config(more).replace('<routing-table>', `${body}<routing-table>`);
+  for (const [body, what] of [
+    ['<mtu>1400</mtu>', 'MTU'], ['<adjust-tcp-mss><enable>yes</enable></adjust-tcp-mss>', 'TCP MSS'], ['<arp><entry name="10.3.0.9"/></arp>', 'static ARP'],
+    ['<ndp-proxy><enabled>yes</enabled></ndp-proxy>', 'NDP proxy'], ['<bonjour><enable>yes</enable></bonjour>', 'Bonjour'],
+  ]) assert.ok(listed(port(body)).some((each) => each.startsWith(what)), what);
+  assert.ok(read(inRouter({}, '<multicast><enable>yes</enable></multicast>')).notCompared.some((each) => each.what === 'multicast routing'));
+  const route = '<entry name="x"><destination>10.9.0.0/16</destination><interface>ethernet1/1</interface><bfd><profile>default</profile></bfd></entry>';
+  assert.ok(listed({ routes: route }).includes('BFD on route x'));
+  assert.ok(listed({ network: '<dhcp><interface><entry name="ethernet1/2"><relay><ip><enabled>yes</enabled></ip></relay></entry></interface></dhcp>' }).includes('DHCP relay'));
+  assert.ok(listed({ network: '<qos><interface/></qos>' }).includes('QoS on interfaces'));
+  assert.ok(read(config().replace('</deviceconfig>', '<setting><session><tcp-reject-non-syn>no</tcp-reject-non-syn></session></setting></deviceconfig>')).notCompared.some((each) => each.what === 'device setting session'));
+  assert.ok(listed({ vsys: '<global-protect><global-protect-gateway/></global-protect>' }).includes('GlobalProtect'));
+  assert.ok(listed({ rules: rule('q', {}, '<qos><marking><ip-dscp>ef</ip-dscp></marking></qos>') }).includes('QoS marking on rule q'));
+});
+
+test('a setting that decides whether a rule applies or what a name means is read', () => {
+  const ha = '<high-availability><enabled>yes</enabled><group><mode><active-active><device-id>0</device-id></active-active></mode></group></high-availability>';
+  const bound = (value) => config({ nat: natRule('n', `<active-active-device-binding>${value}</active-active-device-binding>`) }).replace('</deviceconfig>', `${ha}</deviceconfig>`);
+  assert.equal(read(bound('1')).dnat[0].unread.length, 1);
+  assert.deepEqual(read(bound('both')).dnat[0].unread, []);
+  const group = (user) => read(config({ rules: rule('r', { 'source-user': m('staff') }), vsys: `<local-user-database><user-group><entry name="staff"><user>${m(user)}</user></entry></user-group></local-user-database>` })).stages[0].rules[0].match.conditions[0][0].key;
+  assert.notEqual(group('ann'), group('bob'));
+});
