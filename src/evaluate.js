@@ -187,6 +187,8 @@ export function evaluate(sets, firewall, side, linkTable, family) {
     else if (each.preference === held[0].preference) held.push(each);
   }
   // What the table gives for one prefix, with steering and learning switched off.
+  // One word of the reason, so no spaces. A tie is only the same as one that shares traffic the same way.
+  const tieWord = firewall.tieKey ? `tie ${JSON.stringify(firewall.tieKey).replaceAll(' ', '\\u0020')}` : 'tie';
   // learnedText is the same with what decides whether a learned route would win.
   const baseOf = (best) => {
     const base = tableSays(best);
@@ -198,7 +200,8 @@ export function evaluate(sets, firewall, side, linkTable, family) {
     if (best.some((each) => each.out !== best[0].out)) return { text: items(best).join(','), kind: 'tie' };
     const hops = [...new Set(best.map((each) => each.nextHop ?? '-'))].sort().join(',');
     const id = ids.get(best[0].out);
-    return { text: `${id} ${hops}`, kind: 'settled', id, nextHop: hops === '-' ? null : hops };
+    // shared: several winners on one link. The link is settled, how they share the traffic is not in the outcome.
+    return { text: `${id} ${hops}`, kind: 'settled', id, nextHop: hops === '-' ? null : hops, shared: hops.includes(',') };
   };
   const byLength = new Map();
   for (const best of byPrefix.values()) {
@@ -240,9 +243,9 @@ export function evaluate(sets, firewall, side, linkTable, family) {
       const beyond = firewall.learnsRoutes.yes ? minus(set, near) : EMPTY;
       for (const [part, learned] of [[minus(set, beyond), false], [beyond, true]]) {
         if (part === EMPTY) continue;
-        const why = [steering, learned && 'learned', base.kind === 'tie' && 'tie'].filter(Boolean);
-        if (why.length) classes.push({ kind: 'unknown', reason: `${why.join(' ')} over ${learned ? base.learnedText : base.text}`, set: part });
-        else classes.push({ kind: base.kind, id: base.id, nextHop: base.nextHop, set: part });
+        const why = [steering, learned && 'learned', base.kind === 'tie' && tieWord].filter(Boolean);
+        if (why.length) classes.push({ kind: 'unknown', reason: `${why.join(' ')} over ${learned ? base.learnedText : base.text}`, set: part, shared: base.shared });
+        else classes.push({ kind: base.kind, id: base.id, nextHop: base.nextHop, set: part, shared: base.shared });
       }
     }
     lookups.set(field, classes);
@@ -510,7 +513,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
     .flatMap((link) => link.addresses.filter((each) => each.family === family).map((each) => is('destination', each.value))));
 
   /** Every decision about the packets of region. Unknown-egress packets are reported to onUnknown. */
-  function* run(region, detailed, onUnknown) {
+  function* run(region, detailed, onUnknown, onShared) {
     const leaf = (set, kind, reason, extra = {}) => ({
       set, rule: null, ruleIndex: null, path: [], dnat: null, snat: null, reason, reasonKey: null, via: null, hop: null, translation: same, ...extra,
       outcome: { kind, egress: null, nextHop: null, destination: same, source: '', ...extra.outcome },
@@ -545,6 +548,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
       for (const each of classes) {
         const part = and(rest, each.set);
         if (part === EMPTY) continue;
+        if (each.shared) onShared?.(part);
         if (each.kind === 'drop') yield leaf(part, 'drop', 'no-route', base);
         else if (each.kind === 'settled') via(each.id, { set: part, hop: each.nextHop, reasonKey: null });
         else {
@@ -616,7 +620,9 @@ export function evaluate(sets, firewall, side, linkTable, family) {
 
   const byKey = new Map();
   const unknown = new Map();
-  for (const each of run(ALL, false, (reason, set) => unknown.set(reason, or(unknown.get(reason) ?? EMPTY, set)))) {
+  let shared = EMPTY; // packets that several routes to one link carry
+  const onUnknown = (reason, set) => unknown.set(reason, or(unknown.get(reason) ?? EMPTY, set));
+  for (const each of run(ALL, false, onUnknown, (set) => { shared = or(shared, set); })) {
     const key = outcomeKey(each.outcome);
     if (!byKey.has(key)) byKey.set(key, { outcome: each.outcome, list: [] });
     byKey.get(key).list.push(each.set);
@@ -631,6 +637,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
   return {
     outcomes: [...byKey].map(([key, { outcome, list }]) => ({ key, outcome, set: anyOf(list) })),
     egressUnknown: [...unknown].map(([key, set]) => ({ key, set })),
+    shared,
     assumptions,
     reals,
     labels,

@@ -9,16 +9,23 @@ Read from `show running-config` of ASA 8.3 or later, routed mode, one context. A
   permit nothing. Outbound lists are a second stage.
 - Equal security levels need `same-security-traffic permit inter-interface`, even when a list permits the traffic.
 - Access lists see real (untranslated) addresses.
-- NAT: manual rules, then object NAT (static first, then fewest addresses, lowest address, object name), then
-  after-auto. First match wins. A rule that names interfaces chooses the egress interface when it translates the
-  destination; with `route-lookup` it applies only where the route table already agrees.
+- NAT, in three sections: manual rules, object NAT (static first, then fewest addresses, lowest address, object
+  name), after-auto ([NAT Basics](https://www.cisco.com/c/en/us/td/docs/security/asa/asa922/configuration/firewall/asa-922-firewall-config/nat-basics.html)).
+  In sections 1 and 3 the first rule in the order written that matches settles source and destination. In section 2
+  they can be translated by two rules, and a match of either ends the search for section 3. A rule that names
+  interfaces chooses the egress interface when it translates the destination; with `route-lookup` it applies only
+  where the route table already agrees. An address written in an object `nat` line takes the netmask of the object's
+  subnet.
 - Reverse-path check of NAT: a new session is dropped when its reply would hit a translating rule that the session
   itself did not. So a packet sent straight to a server's real address is dropped when the server has static or
   dynamic NAT toward that interface.
 
 ## Assumed, not verified
 
-- A source-only manual NAT rule that matches a flow also stops later rules from translating its destination.
+- A manual rule without a destination clause that matches a flow also stops later rules, in any section, from
+  translating its destination.
+  It adds no source to a session whose destination another manual rule translated. Whether such a section 1 rule
+  applies after an object rule translated the destination is not known: "can't tell".
 - In the reverse-path check, the first rule in table order that matches the reply decides, identity rules included.
 - A tracked static route is taken to be up.
 - `lt 1024` includes port 0.
@@ -41,12 +48,23 @@ packet-tracer input outside tcp 192.0.2.9 40000 203.0.113.3 443 detailed
 
 The `Phase: NAT` / `Subtype: rpf-check` entry shows `ALLOW` or `DROP`.
 
-## Lines that can affect forwarding and are not compared
+## Lines that can affect forwarding
 
-- `logging host … tcp/…` without `logging permit-hostdown` refuses new sessions while the server is down.
-- `ip audit … action drop` and `threat-detection … shun` drop by traffic behavior.
-- `crypto map … set reverse-route` adds routes that are not read.
-- `ip verify reverse-path` drops by source address.
+Reported as not understood: `ip audit` lines that drop or
+reset or that are applied to an interface, `threat-detection … shun`, `crypto map … set reverse-route`, a
+`dynamic-access-policy-record` that holds more than its name and priority.
+
+Listed as not compared: a TCP syslog host (which refuses new sessions while it is down), `service-policy`,
+`ip verify reverse-path`, `filter`, proxy ARP.
+
+Passed over, though they can matter:
+
+- `mtu` and `fragment`: packet sizes and fragments are not modeled.
+- `timeout`: how long a session lives is not modeled.
+- `class-map`, `policy-map`: take effect through `service-policy`, which is listed as not compared.
+- Name servers: a rule with an FQDN is compared by the name, and the servers are listed as not compared. Without
+  `dns domain-lookup` on any interface the condition is a different one.
+- `aaa-server`, `ldap`, `group-policy`, `tunnel-group`: who may use a VPN, and as what, is not compared.
 
 ## VPN (`sysopt connection permit-vpn`)
 
@@ -59,6 +77,13 @@ it came through a tunnel, so the reader adds a permit that rests on a condition:
 - Route-based tunnels (VTI): Cisco's documents disagree on whether the bypass applies, so it is conditional too.
 - A `vpn-filter` is not read; its presence is reported as not understood.
 - A cleartext packet that a crypto map would drop is not modeled.
+
+## Ports, VLANs and equal routes
+
+Each link carries the ports, VLAN settings, bundle and bridge-group members under it, and the config carries its
+`zone`, `zone-member` and `maximum-paths` lines. A comparison sees a change there; the reader does not work out what
+it does. A link is down when it, its parent port, or every member of its bundle is shut. A VLAN interface is not
+marked down for its member ports.
 
 ## IPv6 on an interface without it
 
@@ -77,10 +102,12 @@ them is "can't tell" (`carries: null`). IPv4 on an interface without an IPv4 add
   and reported.
 
 - Multiple-context system configs, transparent mode, versions before 8.3.
+- Text shown for a line that is not understood is the place and the first word, if that is an ASA command word the
+  reader lists, never the rest of the line.
 - VRFs: one routing table is read at a time, and every VRF route or interface line is reported as not understood.
 - NAT between IPv4 and IPv6, static NAT between address sets of different shapes, pools with interface fallback,
   NAT to an interface address that comes from DHCP: listed as not understood.
-- `established`, `aaa` on through traffic, traffic zones, `per-user-override`: listed as not understood.
+- `established`, `aaa` on through traffic, traffic zones, bridge groups, `per-user-override`: listed as not understood.
 - Downloadable and per-user access lists from an AAA server are not in the config.
 - Inspection (`service-policy`), including the extra connections it opens, proxy ARP, reverse-path verification
   and which traffic a tunnel encrypts are not compared.

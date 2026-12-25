@@ -155,6 +155,7 @@ function compareFamily(context, family, maxNodes, onProgress) {
   const drops = { left: where('left', isDrop), right: where('right', isDrop) };
 
   if (and(or(forwards.left, forwards.right), domain) !== EMPTY) context.passes = true;
+  if (and(or(and(a.shared, forwards.left), and(b.shared, forwards.right)), domain) !== EMPTY) context.shared = true;
 
   // Whose egress is unknown, and whether both sides leave it unknown for the same reason.
   const unknown = { left: new Map(a.egressUnknown.map((each) => [each.key, each.set])), right: new Map(b.egressUnknown.map((each) => [each.key, each.set])) };
@@ -539,10 +540,11 @@ function reasonsFor(context, space, { both, left, right, separate }) {
 
 /** The causes in a reason key: see rule e of oracle.js. */
 const causesOf = (reason) => {
-  if (reason === null) return { steering: '', learned: false, tie: false };
+  if (reason === null) return { steering: '', learned: false, tie: null };
   const why = reason.slice(0, reason.lastIndexOf(' over '));
-  const rest = why.replace(/(^| )tie$/, '');
-  return { steering: rest.replace(/(^| )learned$/, ''), learned: /(^| )learned$/.test(rest), tie: rest !== why };
+  const tie = /(^| )tie( "[^ ]*")?$/.exec(why);
+  const rest = tie ? why.slice(0, tie.index) : why;
+  return { steering: rest.replace(/(^| )learned$/, ''), learned: /(^| )learned$/.test(rest), tie: tie ? tie[2] ?? '' : null };
 };
 
 const reasonWords = (left, right) => {
@@ -556,8 +558,11 @@ const reasonWords = (left, right) => {
   if (fresh.steering) return 'the new side steers traffic';
   if (old.learned && fresh.learned) return 'the static routes below the learned ones differ';
   if (old.learned || fresh.learned) return 'routes are learned on one side only';
-  if (old.tie && fresh.tie) return 'equal routes leave the link open, and they differ between the sides';
-  return `equal routes leave the link open on the ${old.tie ? 'old' : 'new'} side`;
+  if (old.tie !== null && fresh.tie !== null) {
+    if (old.tie !== fresh.tie) return 'the two sides share traffic over equal routes differently';
+    return 'equal routes leave the link open, and they differ between the sides';
+  }
+  return `equal routes leave the link open on the ${old.tie !== null ? 'old' : 'new'} side`;
 };
 
 /** The services of a set as text, and the set of everything that text names. */
@@ -615,7 +620,7 @@ const SHOWN_CONDITIONS = 3;
  * A line marked exact holds for every packet it shows, whatever the conditions it does not name.
  */
 function conditionsOf(space, group, set, mode) {
-  const { sets, a, b, apart, compared } = space;
+  const { sets, a, b, apart, compared, domain } = space;
   const { EMPTY, ALL, and, minus } = sets;
   const nothing = { phrase: '', when: [], exact: true };
   if (group.isUnsure) return nothing;
@@ -623,11 +628,16 @@ function conditionsOf(space, group, set, mode) {
   // The packets of the line, and where (packet, conditions) its effect happens.
   const forget = (each) => (group.separate ? sets.forSome(each, 'egress') : each);
   const fields = forget(sets.forSome(set, 'conditions'));
-  const under = (side, key) => {
-    const held = compared[side].get(key)?.set ?? EMPTY;
-    return group.separate ? forget(and(held, apart)) : held;
+  const under = (side, key) => compared[side].get(key)?.set ?? EMPTY;
+  // Where each side takes its own egress, its outcome must be one of the line's whichever link that is.
+  const whatever = (side, at) => {
+    const keys = new Set([...group.effects.values()].map((pair) => pair[at]));
+    const of = (wanted) => forget(and(sets.any([...compared[side].values()].filter((each) => keys.has(each.key) === wanted).map((each) => each.set)), and(apart, domain)));
+    return minus(of(true), of(false));
   };
-  const effect = sets.any([...group.effects.values()].map(([old, fresh]) => and(under('left', old), under('right', fresh))));
+  const effect = group.separate
+    ? and(whatever('left', 0), whatever('right', 1))
+    : sets.any([...group.effects.values()].map(([old, fresh]) => and(under('left', old), under('right', fresh))));
   if (minus(fields, effect) === EMPTY) return nothing;
 
   // Under "one real condition", a line's packets hold under one of a few: those are alternatives.
@@ -691,6 +701,7 @@ function conditionsOf(space, group, set, mode) {
   const shown = parts.slice(0, SHOWN_CONDITIONS);
   const phrases = [...shown.map((each) => each.phrase), ...rest];
   const real = (name) => [a, b].some((each) => each.reals.has(name)) && [a, b].every((each) => each.reals.get(name) !== false);
+  if (!phrases.length) return { ...nothing, exact: proven };
   return {
     phrase: phrases.every((each) => each.startsWith('depending')) ? joined(phrases) : `when ${joined(phrases)}`,
     when: [...shown.map((each) => each.entry), ...rest],
@@ -994,7 +1005,9 @@ function changedLines(texts) {
     const lines = new Map();
     String(texts[side]).split(/\r\n?|\n/).forEach((raw, index) => {
       const line = raw.trim().replace(/\s+/g, ' ');
-      if (line) lines.set(line, [...(lines.get(line) ?? []), index + 1]);
+      if (!line) return;
+      if (!lines.has(line)) lines.set(line, []);
+      lines.get(line).push(index + 1);
     });
     return lines;
   });
@@ -1008,13 +1021,14 @@ function structureOf(firewall, ids) {
   const row = (name) => (name === 'drop' ? name : ids.get(name) ?? null);
   const parts = {
     links: firewall.links.filter((link) => ids.has(link.name))
-      .map(({ name, kind, enabled, addresses, dynamicAddress, carries }) => ({ id: ids.get(name), kind, enabled, addresses, dynamicAddress, carries }))
+      .map(({ name, kind, enabled, addresses, dynamicAddress, carries, attachment }) => ({ id: ids.get(name), kind, enabled, addresses, dynamicAddress, carries, attachment }))
       .sort((one, other) => one.id - other.id),
     routes: firewall.routes.map(({ family, prefix, out, nextHop, preference }) => ({ family, prefix, to: row(out), nextHop, preference })),
     learns: [firewall.learnsRoutes.yes, firewall.learnsRoutes.key],
     steers: [firewall.steersTraffic.yes, firewall.steersTraffic.key],
     dnat: firewall.dnat,
     stages: firewall.stages,
+    ties: firewall.tieKey ?? '',
     snat: firewall.snat,
   };
   const display = new Set(['name', 'lines', 'label', 'line', 'text', 'assumption']);
@@ -1033,13 +1047,16 @@ function blockersOf(context, left, right, map) {
   const { table, ids, firewalls } = context;
   const blockers = [];
   if (!table.rows.some((row) => row.left !== null && row.right !== null)) blockers.push('no link of one config is paired with a link of the other, so no traffic was compared');
-  for (const problem of map.problems) blockers.push(`line ${problem.line} of the link map cannot be read: ${problem.text}`);
+  for (const problem of map.problems) blockers.push(`line ${problem.line} of the link map is not \`old = new\``);
   blockers.push(...table.problems);
   for (const row of table.rows) {
     if (row.how !== null) continue;
     const [side, word] = row.left !== null ? ['left', 'old'] : ['right', 'new'];
     blockers.push(`link ${row[side]} of the ${word} config has no partner in the other config`);
   }
+
+  // Equal routes to one link leave the egress known, so no reason carries how they share the traffic.
+  if (context.shared && (left.tieKey ?? '') !== (right.tieKey ?? '')) blockers.push('the two sides share traffic over equal routes to one link differently');
 
   // A statement outside any rule, or an unread NAT rule, needs an equal and shared partner on the other side.
   const matched = []; // the old side's entries that have one
@@ -1053,32 +1070,37 @@ function blockersOf(context, left, right, map) {
       return false;
     });
   };
-  for (const [word, mine, theirs] of [['old', left, right], ['new', right, left]]) {
-    const alone = unmatched(mine.notUnderstood, theirs.notUnderstood);
-    for (const entry of alone) {
-      if (!theirs.notUnderstood.some((other) => other.text === entry.text && other.key !== entry.key)) {
-        blockers.push(`line ${entry.line} of the ${word} config was not understood: ${entry.text}`);
-      } else if (word === 'old') blockers.push(`${entry.text} (line ${entry.line}) is on both sides, but it or something it depends on differs`);
+  // Every entry left over gets a blocker. Two of them with one text are named as one statement that differs;
+  // the text picks the wording only, never whether something is said.
+  const blockAlone = (old, fresh, entryOf, said) => {
+    const spare = [...fresh];
+    for (const item of old) {
+      const { text, key, line } = entryOf(item);
+      const at = spare.findIndex((other) => entryOf(other).text === text && entryOf(other).key !== key);
+      if (at === -1) blockers.push(said('old', item));
+      else blockers.push(`${text} (old line ${line}, new line ${entryOf(spare.splice(at, 1)[0]).line}) is on both sides, but it or something it depends on differs`);
     }
-    if (alone.length) lonely = true;
-    if (word === 'old') matched.push(...mine.notUnderstood.filter((entry) => !alone.includes(entry)));
-  }
+    for (const item of spare) blockers.push(said('new', item));
+  };
+  const aloneOld = unmatched(left.notUnderstood, right.notUnderstood);
+  const aloneNew = unmatched(right.notUnderstood, left.notUnderstood);
+  blockAlone(aloneOld, aloneNew, (entry) => entry, (word, { line, text }) => `line ${line} of the ${word} config was not understood: ${text}`);
+  if (aloneOld.length || aloneNew.length) lonely = true;
+  matched.push(...left.notUnderstood.filter((entry) => !aloneOld.includes(entry)));
   // An unread NAT rule that does nothing would otherwise be invisible in the sets.
   for (const list of ['dnat', 'snat']) {
     const [old, fresh] = SIDES.map((side) => firewalls[side][list].filter((rule) => rule.unread.length > 0)
       .map((rule) => ({ rule, name: unreadVariable(side, 'match', rule, ids[side], firewalls[side]) })));
-    for (const [word, mine, theirs] of [['old', old, fresh], ['new', fresh, old]]) {
-      for (const { rule, name } of mine) {
-        if (theirs.some((other) => other.name === name)) {
-          if (word === 'old') matched.push(rule.unread[0]);
-          continue;
-        }
-        lonely = true;
-        const { line, text, key } = rule.unread[0];
-        if (!theirs.some((other) => other.rule.unread[0].text === text && other.rule.unread[0].key !== key)) blockers.push(`NAT rule ${rule.name} of the ${word} config was not fully understood (line ${line}: ${text})`);
-        else if (word === 'old') blockers.push(`${text} (line ${line}) is on both sides, but it or something it depends on differs`);
-      }
-    }
+    const spare = [...fresh];
+    const oldAlone = old.filter(({ rule, name }) => {
+      const at = spare.findIndex((other) => other.name === name);
+      if (at === -1) return true;
+      spare.splice(at, 1);
+      matched.push(rule.unread[0]);
+      return false;
+    });
+    blockAlone(oldAlone, spare, (item) => item.rule.unread[0], (word, { rule }) => `NAT rule ${rule.name} of the ${word} config was not fully understood (line ${rule.unread[0].line}: ${rule.unread[0].text})`);
+    if (oldAlone.length || spare.length) lonely = true;
   }
   // Equal on both sides is not enough: it may act on exactly the traffic that another change touches.
   if (!lonely && matched.length && structureOf(firewalls.left, ids.left) !== structureOf(firewalls.right, ids.right)) {
@@ -1124,6 +1146,35 @@ function notComparedOf(context, side, firewall) {
   return list.map(({ what, lines }) => ({ side, what, lines }));
 }
 
+/**
+ * Whether paired links hang on the same port and VLAN. One vendor spells that the same way on both sides; across
+ * vendors only the VLAN number compares. The key is config text and is never shown.
+ */
+function attachments({ table }, left, right) {
+  const assumptions = [];
+  const lines = { left: [], right: [] };
+  let pairs = 0;
+  const oneVendor = left.vendor === right.vendor;
+  for (const row of table.rows) {
+    if (row.left === null || row.right === null) continue;
+    const [old, fresh] = [[left, row.left], [right, row.right]].map(([firewall, name]) => firewall.links.find((link) => link.name === name)?.attachment);
+    pairs++;
+    if (!oneVendor) {
+      lines.left.push(...old?.lines ?? []);
+      lines.right.push(...fresh?.lines ?? []);
+    }
+    if (oneVendor ? old?.key === fresh?.key : !(Number.isInteger(old?.vlan) && Number.isInteger(fresh?.vlan) && old.vlan !== fresh.vlan)) continue;
+    const where = [['old', old], ['new', fresh]].map(([word, each]) => [word, lineList(each?.lines ?? []).slice(2, -1)])
+      .filter(([, list]) => list).map(([word, list]) => `${word} ${list}`);
+    assumptions.push(`${row.left} and ${row.right} are the same network, although the port or VLAN is not the same${where.length ? ` (${where.join('; ')})` : ''}`);
+  }
+  // Across vendors the spelling of a port says nothing, so this is always left open, with or without lines to show.
+  const sides = SIDES.filter((side) => lines[side].length);
+  const notCompared = oneVendor || !pairs ? [] : (sides.length ? sides : ['left'])
+    .map((side) => ({ side, what: 'which port and VLAN each link uses', lines: lines[side] }));
+  return { assumptions, notCompared };
+}
+
 const ORDER = { opened: 0, closed: 1, changed: 2 };
 const spread = (difference) => (difference.services[0] === 'any' ? 1e9 : difference.services.length) * 1000
   + (difference.sources[0] === 'any' || difference.destinations[0] === 'any' ? 999 : difference.sources.length + difference.destinations.length);
@@ -1135,6 +1186,7 @@ function buildReport(context, left, right, map, contexts) {
   differences.sort(byUrgency);
   unsure.sort(byUrgency);
   const blockers = blockersOf(context, left, right, map);
+  const hung = attachments(context, left, right);
   // Names mean one thing within a vendor. What routing protocols deliver is only known equal when the keys are.
   const assumptions = left.vendor === right.vendor ? [] : [...context.assumptions].sort().map((label) => `${label} means the same on both sides`);
   const learnKey = (firewall, side) => firewall.learnsRoutes.key || `${side}!`;
@@ -1143,6 +1195,8 @@ function buildReport(context, left, right, map, contexts) {
       .filter(([, lines]) => lines).map(([word, lines]) => `${word} ${lines}`);
     assumptions.push(`both firewalls learn the same routes${where.length ? ` (${where.join('; ')})` : ''}`);
   }
+
+  assumptions.push(...hung.assumptions);
 
   // "Same" about nothing is worthless.
   const nothing = !context.different && !context.passes;
@@ -1170,11 +1224,10 @@ function buildReport(context, left, right, map, contexts) {
     headline = `Cannot tell whether these two firewalls are the same: ${[reason, blocked].filter(Boolean).join('; ')}.`;
   } else if (assumptions.length) headline = 'Same, if these assumptions hold.';
 
-  // compared: some pair of links of this comparison can meet the rule, and no part of it was left out as a whole.
+  // compared: some pair of links of this comparison can meet the rule. A note on a part of a rule does not take it out.
   const side = (firewall, which) => {
     const paired = new Set(table.rows.filter((row) => row.left !== null && row.right !== null).map((row) => row.id));
     const meets = (list, wanted) => list === 'any' || list.some((name) => wanted(context.ids[which].get(name)));
-    const left = new Set(firewall.notCompared.flatMap((entry) => entry.lines));
     return {
       name: firewall.name,
       vendor: firewall.vendor,
@@ -1182,7 +1235,7 @@ function buildReport(context, left, right, map, contexts) {
         name: rule.name,
         lines: rule.lines,
         action: rule.action,
-        compared: meets(rule.in, (id) => paired.has(id)) && meets(rule.out, (id) => id !== undefined) && !(rule.lines.length && rule.lines.every((line) => left.has(line))),
+        compared: meets(rule.in, (id) => paired.has(id)) && meets(rule.out, (id) => id !== undefined),
       })),
     };
   };
@@ -1202,6 +1255,7 @@ function buildReport(context, left, right, map, contexts) {
     notCompared: [
       ...notComparedOf(context, 'left', left),
       ...notComparedOf(context, 'right', right),
+      ...hung.notCompared,
       ...(context.sameLink ? [{ side: context.sameLink, what: 'traffic that enters and leaves by the same link', lines: [] }] : []),
     ],
     checked: context.checked,

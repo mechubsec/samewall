@@ -89,6 +89,8 @@ import { formatRange, widthOf } from './ip.js';
  * @property {{family: 4|6, value: bigint, length: number}[]} addresses  first of each family is primary
  * @property {boolean} dynamicAddress  DHCP, PPPoE or negotiated
  * @property {boolean} enabled
+ * @property {{key: string, vlan: number|null, lines: number[]}} [attachment]  key: the text of everything that decides which
+ *   wire and VLAN the link hangs on; never shown. vlan: null when untagged or not certain.
  * @property {{4?: boolean|null, 6?: boolean|null}} [carries]  false: packets of this IP version that arrive on the link are
  *   dropped. null: not settled, so a condition. A missing value means true.
  * @property {number[]} lines
@@ -110,6 +112,7 @@ import { formatRange, widthOf } from './ip.js';
  *   DHCP, PPPoE or router advertisement. key: the whole config but what surely cannot
  *   change what is learned (rules, NAT, objects, logging, remarks), starting with the vendor; '' when nothing is learned. A missing key never equals another.
  * @property {{yes: boolean, why: string, key: string, lines: number[]}} steersTraffic  key: normalized text
+ * @property {string} [tieKey]  everything that decides how equal routes share traffic, starting with the vendor; never shown
  * @property {DestinationRule[]} dnat  first match wins
  * @property {{rules: Rule[], otherwise: {in: string[]|'any', out: string[]|'any', action: 'permit'|'drop'}[]}[]} stages
  *   a packet must pass every stage. otherwise: first match wins, and the last entry covers any to any
@@ -141,7 +144,7 @@ export const anyMatch = () => ({
 export const newFirewall = (vendor) => ({
   vendor, name: '', links: [], routes: [],
   learnsRoutes: { yes: false, why: '', key: '', lines: [] }, steersTraffic: { yes: false, why: '', key: '', lines: [] },
-  dnat: [], stages: [], snat: [], notUnderstood: [], notCompared: [],
+  tieKey: '', dnat: [], stages: [], snat: [], notUnderstood: [], notCompared: [],
 });
 
 /** Error a reader throws when it cannot read a config at all. contexts: names the user must choose from. */
@@ -336,12 +339,17 @@ export function checkModel(firewall) {
     need(['port', 'tunnel'].includes(link.kind) && typeof link.enabled === 'boolean' && typeof link.dynamicAddress === 'boolean', `link ${link.name}`, 'has bad fields');
     need(link.carries === undefined || [4, 6].every((family) => [true, false, null, undefined].includes(link.carries[family])), `link ${link.name}`, 'has a bad carries');
     lines(link.lines, `link ${link.name}`);
+    if (link.attachment === undefined) continue;
+    const { key, vlan } = link.attachment;
+    need(typeof key === 'string' && (vlan === null || Number.isInteger(vlan)), `link ${link.name}`, 'has a bad attachment');
+    lines(link.attachment.lines, `link ${link.name}`);
   }
   firewall.routes.forEach((route, i) => {
     need(route.out === 'drop' || names.has(route.out), `routes[${i}]`, `goes out of an unknown link ${route.out}`);
     need(route.prefix.family === route.family && Number.isFinite(route.preference), `routes[${i}]`, 'has bad fields');
     lines(route.lines, `routes[${i}]`);
   });
+  need(firewall.tieKey === undefined || typeof firewall.tieKey === 'string', 'tieKey', 'is not text');
   unique(firewall.dnat, 'dnat');
   for (const rule of firewall.dnat) {
     const path = `dnat ${rule.name}`;
