@@ -80,6 +80,19 @@ test('a bad map line is a problem, and its links are not paired another way', ()
   assert.deepEqual(twice.problems, ['line 1 of the link map: a link appears on more than one line', 'line 2 of the link map: a link appears on more than one line']);
 });
 
+test('a link that none and another line both use pairs nothing', () => {
+  const left = firewall('srx', [link('a', ['10.0.0.1/24'])]);
+  const right = firewall('asa', [link('x', ['10.0.0.2/24'])]);
+  for (const mapText of ['x = none\na = x', 'a = x\nx = none', 'a = none\na = x']) {
+    const table = pair(left, right, mapText);
+    assert.deepEqual(rows(table), [['a', null, null], [null, 'x', null]], mapText);
+    assert.equal(table.problems.length, 2, mapText);
+  }
+  // The same name on both sides is two links: the old one is gone and the new one is taken.
+  const renamed = pair(firewall('srx', [link('x'), link('a', ['10.0.0.1/24'])]), right, 'x = none\na = x');
+  assert.deepEqual([rows(renamed), renamed.problems], [[['x', null, 'gone'], ['a', 'x', 'map']], []]);
+});
+
 test('more than 255 rows is an error', () => {
   const many = Array.from({ length: 256 }, (_, i) => link(`l${i}`, [], { zone: 'z' }));
   assert.throws(() => pair(firewall('srx', many), firewall('srx', many)), /more than 255 links/);

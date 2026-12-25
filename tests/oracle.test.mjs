@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseIp, parsePrefix, rangeOf } from '../src/ip.js';
-import { anyMatch, checkModel, newFirewall } from '../src/model.js';
+import { anyMatch, checkModel, newFirewall, unreadVariable } from '../src/model.js';
 import { outcomeOf } from '../src/oracle.js';
 
 const ip = (text) => parseIp(text).value;
@@ -40,6 +40,8 @@ const packet = (from, source, to, extra = {}) => ({
 });
 const on = (...names) => ({ conditions: new Map(names.map((name) => [name, true])) });
 const run = (box, each) => outcomeOf(box, 'left', ids, each);
+const unreadOn = (box, unreadRule, ...whats) => on(...whats.map((what) => unreadVariable('left', what, unreadRule, ids, box)));
+const originalEgress = (reason, row) => `rule original egress ${reason} ${row}`;
 
 const same = { offset: 0n, portOffset: 0 };
 const dropped = { kind: 'drop', egress: null, nextHop: null, destination: same, source: '' };
@@ -50,14 +52,14 @@ const toServer = { offset: ip('10.1.20.10') - ip('203.0.113.3'), portOffset: 0 }
 
 test('decision 1: the first dnat rule that matches wins, and unread rules follow their variables', () => {
   const box = firewall({ dnat: [dnatRule('one'), dnatRule('two', { map: [piece('203.0.113.3', '10.1.20.20')] })] });
-  assert.deepEqual(run(box, inbound), { outcome: forward('dmz', null, { destination: toServer }), egressUnknown: false, rule: 'all', dnat: 'one', snat: null });
+  assert.deepEqual(run(box, inbound), { outcome: forward('dmz', null, { destination: toServer }), egressReason: null, rule: 'all', dnat: 'one', snat: null });
   assert.equal(run(box, packet('lan', '10.1.10.5', '203.0.113.3')).dnat, null);
 
   const unsure = firewall({ dnat: [dnatRule('odd', { in: ['dmz'], unread: [unreadLine] })] });
   assert.equal(run(unsure, inbound).dnat, null);
-  const matched = run(unsure, { ...inbound, ...on('left! rule odd match') });
+  const matched = run(unsure, { ...inbound, ...unreadOn(unsure, unsure.dnat[0], 'match') });
   assert.deepEqual([matched.dnat, matched.outcome.kind], ['odd', 'same-link']);
-  const translated = run(unsure, { ...inbound, ...on('left! rule odd match', 'left! rule odd action') });
+  const translated = run(unsure, { ...inbound, ...unreadOn(unsure, unsure.dnat[0], 'match', 'action') });
   assert.deepEqual(translated.outcome, forward('dmz', null, { destination: toServer }));
 });
 
@@ -77,7 +79,7 @@ test('decision 2: ports move with the address, and an empty map changes nothing'
 
 test('decision 3: an untranslated packet for an address of the firewall is self', () => {
   assert.deepEqual(run(firewall(), packet('lan', '10.1.10.5', '10.1.20.1')), {
-    outcome: { kind: 'self', egress: null, nextHop: null, destination: same, source: '' }, egressUnknown: false, rule: null, dnat: null, snat: null,
+    outcome: { kind: 'self', egress: null, nextHop: null, destination: same, source: '' }, egressReason: null, rule: null, dnat: null, snat: null,
   });
 });
 
@@ -88,20 +90,20 @@ test('decision 4: longest prefix, then lowest preference', () => {
   ] });
   assert.deepEqual(run(box, packet('wan', '203.0.113.5', '198.51.100.7')).outcome, forward('lan', '10.1.10.254'));
   assert.deepEqual(run(box, packet('lan', '10.1.10.5', '10.1.20.9')).outcome, forward('dmz'));
-  assert.deepEqual(run(box, packet('lan', '10.1.10.5', '192.0.2.9')), { outcome: dropped, egressUnknown: false, rule: null, dnat: null, snat: null });
+  assert.deepEqual(run(box, packet('lan', '10.1.10.5', '192.0.2.9')), { outcome: dropped, egressReason: null, rule: null, dnat: null, snat: null });
   assert.deepEqual(run(firewall({ routes: [] }), outbound).outcome, dropped);
 });
 
 test('decision 4: ties, steering and learned routes leave the egress to the packet; forcesOut does not', () => {
   const tie = firewall({ routes: [route('0.0.0.0/0', 'wan', '203.0.113.1'), route('0.0.0.0/0', 'dmz', '10.1.20.254')] });
-  assert.deepEqual(run(tie, { ...outbound, egress: 2 }), { outcome: forward('dmz'), egressUnknown: true, rule: 'all', dnat: null, snat: null });
+  assert.deepEqual(run(tie, { ...outbound, egress: 2 }), { outcome: forward('dmz'), egressReason: 'tie over 0 203.0.113.1,2 10.1.20.254', rule: 'all', dnat: null, snat: null });
   const twoHops = firewall({ routes: [route('0.0.0.0/0', 'wan', '203.0.113.4'), route('0.0.0.0/0', 'wan', '203.0.113.1')] });
   assert.deepEqual(run(twoHops, outbound).outcome, forward('wan', '203.0.113.1,203.0.113.4'));
   const learns = firewall({ learnsRoutes: { yes: true, why: 'bgp' } });
-  assert.equal(run(learns, outbound).egressUnknown, true);
-  assert.equal(run(learns, packet('lan', '10.1.10.5', '10.1.20.9')).egressUnknown, false);
+  assert.equal(run(learns, outbound).egressReason, 'learned over 0 203.0.113.1');
+  assert.equal(run(learns, packet('lan', '10.1.10.5', '10.1.20.9')).egressReason, null);
   const steers = firewall({ steersTraffic: { yes: true, why: 'sdwan', key: 'x', lines: [1] } });
-  assert.equal(run(steers, packet('lan', '10.1.10.5', '10.1.20.9', { egress: 2 })).egressUnknown, true);
+  assert.equal(run(steers, packet('lan', '10.1.10.5', '10.1.20.9', { egress: 2 })).egressReason, 'steering x over 2 -');
   const forced = firewall({ dnat: [dnatRule('one', { forcesOut: 'lan' })] });
   assert.deepEqual(run(forced, inbound).outcome, forward('lan', null, { destination: toServer }));
 });
@@ -127,8 +129,8 @@ test('decision 6: first match in every stage, then otherwise, and unread rules f
 
   const odd = firewall({ rules: [rule('odd', { in: ['dmz'], action: 'drop', unread: [unreadLine] })] });
   assert.equal(run(odd, outbound).rule, null);
-  assert.equal(run(odd, { ...outbound, ...on('left! rule odd match') }).outcome.kind, 'drop');
-  assert.equal(run(odd, { ...outbound, ...on('left! rule odd match', 'left! rule odd action') }).outcome.kind, 'forward');
+  assert.equal(run(odd, { ...outbound, ...unreadOn(odd, odd.stages[0].rules[0], 'match') }).outcome.kind, 'drop');
+  assert.equal(run(odd, { ...outbound, ...unreadOn(odd, odd.stages[0].rules[0], 'match', 'action') }).outcome.kind, 'forward');
 });
 
 test('decision 6: negation, service terms, ICMP, rule conditions and families', () => {
@@ -176,7 +178,7 @@ test('decision 6: destination view, its condition place, and Match.dnat', () => 
 test('decision 7: the rule translation comes first, then the first snat rule', () => {
   const pool = { kind: 'pool', ranges: [range('192.0.2.8/30')], map: [] };
   const egress = snatRule('iface', { kind: 'egress-address' });
-  assert.deepEqual(run(firewall({ snat: [egress] }), outbound), { outcome: forward('wan', '203.0.113.1', { source: '203.0.113.2' }), egressUnknown: false, rule: 'all', dnat: null, snat: 'iface' });
+  assert.deepEqual(run(firewall({ snat: [egress] }), outbound), { outcome: forward('wan', '203.0.113.1', { source: '203.0.113.2' }), egressReason: null, rule: 'all', dnat: null, snat: 'iface' });
   const own = run(firewall({ rules: [rule('r', { snat: pool })], snat: [egress] }), outbound);
   assert.deepEqual([own.outcome.source, own.snat], ['192.0.2.8/30', null]);
   assert.equal(run(firewall({ snat: [snatRule('keep', { kind: 'none' }), egress] }), outbound).outcome.source, '');
@@ -195,8 +197,35 @@ test('decision 7: an original out view looks at the route before translation', (
   assert.equal(run(by('final'), fromLan).outcome.source, '');
 });
 
-test('an unsettled original route that a rule asked about makes the egress unknown', () => {
+test('an unknown egress carries what the static routes say below it', () => {
+  const steers = { yes: true, why: 'pbr', key: 'x', lines: [1] };
+  const reason = (extra, each = outbound) => run(firewall(extra), each).egressReason;
+  const learns = { learnsRoutes: { yes: true, why: 'bgp' } };
+  assert.equal(reason({ ...learns, routes: [route('198.51.100.0/24', 'drop')] }), 'learned over drop');
+  assert.equal(reason({ ...learns, routes: [] }), 'learned over drop');
+  assert.equal(reason({ ...learns, routes: [route('198.51.100.0/24', 'dmz', '10.1.20.254'), route('0.0.0.0/0', 'wan', '203.0.113.1')] }), 'learned over 2 10.1.20.254');
+  assert.equal(reason({ steersTraffic: steers }), 'steering x over 0 203.0.113.1');
+  assert.equal(reason({ ...learns, steersTraffic: steers }), 'steering x over 0 203.0.113.1');
+  assert.equal(reason({ steersTraffic: { ...steers, key: '' } }), 'steering left! over 0 203.0.113.1');
+  assert.equal(reason({ routes: [route('198.51.100.0/24', 'drop'), route('198.51.100.0/24', 'dmz')] }), 'tie over 2 -,drop');
+  // A packet that never gets to a lookup has no reason.
+  assert.equal(reason({ steersTraffic: steers }, packet('lan', '10.1.10.5', '10.1.20.1')), null);
+});
+
+test('the unknown link of the untranslated destination is a variable, not packet.egress', () => {
   const box = firewall({ learnsRoutes: { yes: true, why: 'ospf' }, dnat: [dnatRule('one', { in: 'any', originalOut: ['wan'], match: match({ destinationView: 'original' }), map: [piece('198.51.100.7', '10.1.20.10')] })] });
-  const result = run(box, { ...outbound, egress: 0 });
-  assert.deepEqual([result.dnat, result.outcome.egress, result.egressUnknown], ['one', 2, true]);
+  const without = run(box, { ...outbound, egress: 0 });
+  assert.deepEqual([without.dnat, without.egressReason], [null, 'learned over 0 203.0.113.1']);
+  const withIt = run(box, { ...outbound, ...on(originalEgress('learned over 0 203.0.113.1', 0)) });
+  assert.deepEqual([withIt.dnat, withIt.outcome.egress, withIt.egressReason], ['one', 2, null]);
+  assert.equal(run(box, { ...outbound, ...on(originalEgress('learned over 0 203.0.113.1', 2)) }).dnat, null);
+});
+
+test('an unread variable is shared only by the same whole rule', () => {
+  const shared = { ...unreadLine, shared: true };
+  const box = (source) => firewall({ rules: [rule('odd', { match: match({ source: addresses(source) }), unread: [shared] })] });
+  const narrow = box('10.1.10.0/24');
+  const each = { ...outbound, ...unreadOn(narrow, narrow.stages[0].rules[0], 'match', 'action') };
+  assert.equal(run(narrow, each).outcome.kind, 'forward');
+  assert.equal(run(box('10.0.0.0/8'), each).outcome.kind, 'drop');
 });

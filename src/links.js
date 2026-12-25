@@ -71,22 +71,24 @@ export function pairLinks(left, right, entries) {
     if (rightName !== null) fresh.done.add(rightName);
   };
 
-  const unique = [...new Map(entries.map((entry) => [JSON.stringify([entry.left, entry.right]), entry])).values()];
-  const count = (key, name) => unique.filter((entry) => entry[key] === name).length;
+  // A "none" line names the old config's link, or the new one's if only that has the name. Settle which before
+  // counting, so that it collides with another line about the same link.
+  const unique = [...new Map(entries.map((entry) => [JSON.stringify([entry.left, entry.right]), entry])).values()]
+    .map(({ left: name, right: other, line }) => (other === null && !old.links.has(name) && fresh.links.has(name)
+      ? { left: null, right: name, line }
+      : { left: name, right: other, line }));
+  const count = (key, name) => (name === null ? 0 : unique.filter((entry) => entry[key] === name).length);
   for (const entry of unique) {
     const complain = (why) => {
       problems.push(`line ${entry.line} of the link map: ${why}`);
-      old.held.add(entry.left);
+      if (entry.left !== null) old.held.add(entry.left);
       if (entry.right !== null) fresh.held.add(entry.right);
     };
-    if (count('left', entry.left) > 1 || (entry.right !== null && count('right', entry.right) > 1)) complain('a link appears on more than one line');
-    else if (entry.right === null) {
-      if (old.links.has(entry.left)) add(entry.left, null, 'gone');
-      else if (fresh.links.has(entry.left)) add(null, entry.left, 'gone');
-      else complain(`neither config has a link ${entry.left}`);
-    } else if (!old.links.has(entry.left)) complain(`the old config has no link ${entry.left}`);
-    else if (!fresh.links.has(entry.right)) complain(`the new config has no link ${entry.right}`);
-    else add(entry.left, entry.right, 'map');
+    if (count('left', entry.left) > 1 || count('right', entry.right) > 1) complain('a link appears on more than one line');
+    else if (entry.left !== null && !old.links.has(entry.left)) {
+      complain(entry.right === null ? `neither config has a link ${entry.left}` : `the old config has no link ${entry.left}`);
+    } else if (entry.right !== null && !fresh.links.has(entry.right)) complain(`the new config has no link ${entry.right}`);
+    else add(entry.left, entry.right, entry.left === null || entry.right === null ? 'gone' : 'map');
   }
 
   const open = (side) => [...side.links.values()].filter((link) => !side.done.has(link.name));

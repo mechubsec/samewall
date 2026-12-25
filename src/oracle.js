@@ -14,15 +14,24 @@
 //     is the distinct next hops, sorted and joined by ',' ('-' for none; null if that is all there is).
 //  d. learnsRoutes: the egress is unknown unless a connected subnet holds the destination.
 //     steersTraffic: unknown for every destination. forcesOut beats both.
-//  e. An unknown egress is packet.egress, with nextHop null.
-//  f. The original-destination lookup (originalOut, outView 'original') is the same lookup on the untranslated
-//     address; forcesOut plays no part. 'drop' or no route is in no list. Unknown means packet.egress. It is
-//     asked only when a list is not 'any' and everything else about the rule already matched; if it is unknown
-//     then, egressUnknown is true even when the final egress is settled.
-//  g. egressUnknown is also true when step 4 finds no settled egress, whatever happens to the packet later.
+//  e. Every unknown lookup has a reason key, `${why} over ${base}`.
+//     why: `steering ${steersTraffic.key}` if it steers (with an empty key `steering ${side}!`); else 'learned'
+//     if rule d applies to learnsRoutes; else 'tie'.
+//     base: the same lookup with steering and learning off: 'drop' (a drop route or no route);
+//     `${row id} ${nextHop ?? '-'}` for one link, with nextHop as in rule c; or for a tie the distinct
+//     `${row id} ${nextHop ?? '-'}` and 'drop' of the tied routes, one per route, sorted as strings, joined by ','.
+//  f. An unknown egress is packet.egress, with nextHop null, and egressReason is its reason key. egressReason
+//     is null when the egress is settled or the packet never gets to the step 4 lookup. It stays set when the
+//     packet is then dropped or is same-link.
+//  g. The original-destination lookup (originalOut, outView 'original') is the same lookup on the untranslated
+//     address; forcesOut plays no part. 'drop' or no route is in no list. When it is unknown, packet.egress is
+//     not used: a list holds the link when, for one of its row ids, the variable
+//     variableName(side, 'rule', { key: `original egress ${reason} ${row id}`, shared: true }) is true.
+//     It does not set egressReason. It is asked only when a list is not 'any' and everything else about the
+//     rule already matched.
 // NAT
-//  h. An unread rule (dnat, stage or snat) matches when any of its entries' "match" variables is true, and by
-//     nothing else: not its in, out, families or match. It translates or permits when any "action" variable is true.
+//  h. An unread rule (dnat, stage or snat) matches when unreadVariable(side, 'match', ...) is true, and by
+//     nothing else: not its in, out, families or match. It translates or permits when the 'action' variable is true.
 //  i. A matching snat rule that is unread and does not "act" leaves the source unchanged and ends the search.
 //     A matching dnat rule ends the search whether or not it translates.
 //  j. A dnat rule "translated" the packet when it matched (and acts), its family is the packet's, and the
@@ -43,24 +52,24 @@
 //     snat: the matching snat rule, null when rule.snat was used.
 
 import { widthOf } from './ip.js';
-import { PORT_PROTOCOLS, sourceText, variableName } from './model.js';
+import { PORT_PROTOCOLS, sourceText, unreadVariable, variableName } from './model.js';
 
 const inList = (list, name) => list === 'any' || list.includes(name);
 
 /**
  * The outcome of one packet. packet.ingress and packet.egress are row ids; linkIds maps link names to them.
- * @returns {{outcome: import('./model.js').Outcome, egressUnknown: boolean, rule: string|null, dnat: string|null, snat: string|null}}
+ * @returns {{outcome: import('./model.js').Outcome, egressReason: string|null, rule: string|null, dnat: string|null, snat: string|null}}
  */
 export function outcomeOf(firewall, side, linkIds, packet) {
   const { family } = packet;
   const linkAt = (id) => firewall.links.find((link) => linkIds.get(link.name) === id);
   const holds = (place, condition) => packet.conditions.get(variableName(side, place, condition)) === true;
-  const unreadHolds = (rule, what) => rule.unread.some((entry) => holds('rule', { key: `${entry.key} ${what}`, shared: entry.shared }));
+  const unreadHolds = (rule, what) => packet.conditions.get(unreadVariable(side, what, rule, linkIds, firewall)) === true;
   const acts = (rule) => rule.unread.length === 0 || unreadHolds(rule, 'action');
 
   const ingressLink = linkAt(packet.ingress);
   const ingressName = ingressLink?.name;
-  const result = { egressUnknown: false, rule: null, dnat: null, snat: null };
+  const result = { egressReason: null, rule: null, dnat: null, snat: null };
   const done = (kind, extra = {}) => ({
     outcome: { kind, egress: null, nextHop: null, destination: { offset: 0n, portOffset: 0 }, source: '', ...extra },
     ...result,
@@ -105,9 +114,9 @@ export function outcomeOf(firewall, side, linkIds, packet) {
     return match.conditions.every((list) => list.some((condition) => holds('rule', condition)));
   };
 
-  // Longest prefix, then lowest preference. Returns {unknown}, or {out, nextHop} with out a link name or 'drop'.
+  // Longest prefix, then lowest preference. Returns {out, nextHop} with out a link name or 'drop',
+  // or {reason} when the egress is unknown.
   const lookup = (address) => {
-    if (firewall.steersTraffic.yes) return { unknown: true };
     const holdsAddress = (prefix) => {
       if (prefix.family !== family) return false;
       const hostBits = BigInt(widthOf(family) - prefix.length);
@@ -120,27 +129,37 @@ export function outcomeOf(firewall, side, linkIds, packet) {
         if (holdsAddress(prefix)) candidates.push({ length: prefix.length, preference: 0, out: link.name, nextHop: null });
       }
     }
-    if (firewall.learnsRoutes.yes && candidates.length === 0) return { unknown: true };
+    const learned = firewall.learnsRoutes.yes && candidates.length === 0;
     for (const route of firewall.routes) {
       const usable = route.out === 'drop' || firewall.links.some((link) => link.name === route.out && link.enabled);
       if (usable && holdsAddress(route.prefix)) candidates.push({ length: route.prefix.length, preference: route.preference, out: route.out, nextHop: route.nextHop });
     }
-    if (candidates.length === 0) return { out: 'drop', nextHop: null };
     const length = Math.max(...candidates.map((each) => each.length));
     const longest = candidates.filter((each) => each.length === length);
     const preference = Math.min(...longest.map((each) => each.preference));
     const best = longest.filter((each) => each.preference === preference);
-    if (best.some((each) => each.out !== best[0].out)) return { unknown: true };
-    const nextHops = [...new Set(best.map((each) => each.nextHop ?? '-'))].sort().join(',');
-    return { out: best[0].out, nextHop: nextHops === '-' ? null : nextHops };
+
+    // What the table itself says. It is part of the reason, so that unknown egresses over different tables differ.
+    const out = best[0]?.out ?? 'drop';
+    const tie = best.some((each) => each.out !== out);
+    const hops = [...new Set(best.map((each) => each.nextHop ?? '-'))].sort().join(',');
+    const spell = (each) => (each.out === 'drop' ? 'drop' : `${linkIds.get(each.out)} ${each.nextHop ?? '-'}`);
+    let base = out === 'drop' ? 'drop' : `${linkIds.get(out)} ${hops}`;
+    if (tie) base = [...new Set(best.map(spell))].sort().join(',');
+
+    const { steersTraffic } = firewall;
+    let why = tie ? 'tie' : null;
+    if (learned) why = 'learned';
+    if (steersTraffic.yes) why = `steering ${steersTraffic.key || `${side}!`}`;
+    if (why) return { reason: `${why} over ${base}` };
+    return { out, nextHop: out === 'drop' || hops === '-' ? null : hops };
   };
 
   const originalOutMatches = (list) => {
     if (list === 'any') return true;
     const route = lookup(packet.destination);
-    if (!route.unknown) return list.includes(route.out);
-    result.egressUnknown = true;
-    return list.includes(linkAt(packet.egress)?.name);
+    if (!route.reason) return list.includes(route.out);
+    return list.some((name) => holds('rule', { key: `original egress ${route.reason} ${linkIds.get(name)}`, shared: true }));
   };
 
   // Decisions 1 and 2.
@@ -170,9 +189,9 @@ export function outcomeOf(firewall, side, linkIds, packet) {
 
   // Decision 4.
   const route = forcesOut === null ? lookup(destination) : { out: forcesOut, nextHop: null };
-  if (route.unknown) result.egressUnknown = true;
+  result.egressReason = route.reason ?? null;
   if (route.out === 'drop') return done('drop');
-  const egress = route.unknown ? packet.egress : linkIds.get(route.out);
+  const egress = route.reason ? packet.egress : linkIds.get(route.out);
 
   // Decision 5.
   if (egress === packet.ingress) return done('same-link');
@@ -229,7 +248,7 @@ export function outcomeOf(firewall, side, linkIds, packet) {
 
   return done('forward', {
     egress,
-    nextHop: route.unknown ? null : route.nextHop,
+    nextHop: route.reason ? null : route.nextHop,
     destination: { offset: destination - packet.destination, portOffset: destinationPort - packet.destinationPort },
     source: source === single(packet.source) ? '' : source,
   });
