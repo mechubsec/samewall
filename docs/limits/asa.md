@@ -62,6 +62,10 @@ it came through a tunnel, so the reader adds a permit that rests on a condition:
 
 ## Not read
 
+- Two `nat` lines for one object: Cisco's NAT guide allows one and does not say what a second does. The later one
+  is read and the earlier one is reported as not understood. A second interface with the same `nameif` is skipped
+  and reported.
+
 - Multiple-context system configs, transparent mode, versions before 8.3.
 - VRFs: one routing table is read at a time, and every VRF route or interface line is reported as not understood.
 - NAT between IPv4 and IPv6, static NAT between address sets of different shapes, pools with interface fallback,

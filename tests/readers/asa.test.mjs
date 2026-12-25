@@ -611,3 +611,40 @@ username x password y
 logging enable
 `, spare(' description ospf area 9\n')), base);
 });
+
+test('two nat lines for one object: the later one is read and the other is reported', () => {
+  const twice = `object network S
+ host 10.0.0.5
+ nat (inside,outside) static 192.0.2.8
+ nat (inside,outside) static 192.0.2.9`;
+  const blocks = twice.replace(' nat (inside,outside) static 192.0.2.9', 'object network S\n nat (inside,outside) static 192.0.2.9');
+  for (const text of [twice, blocks]) {
+    const firewall = readAsa(config(text));
+    assert.deepEqual(firewall.snat.map((rule) => formatIp({ family: 4, value: rule.to.map[0].toLow })), ['192.0.2.9']);
+    assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]), [['nat', 'nat (inside,outside) static 192.0.2.8']]);
+  }
+});
+
+test('config text never ends in "bad model"', () => {
+  const odd = [
+    'interface GigabitEthernet0/3\n nameif inside\n security-level 100',
+    'access-list A extended permit tcp any any range 80 70\naccess-group A in interface inside',
+    'object network S\n host 10.0.0.5\n nat (inside,outside) static 192.0.2.8 service ip 1 2',
+    'route outside 10.9.0.0 255.255.0.0 192.0.2.254 ' + '9'.repeat(400),
+  ];
+  for (const extra of odd) {
+    const firewall = readAsa(config(extra));
+    const reported = firewall.notUnderstood.length + firewall.stages[0].rules.filter((rule) => rule.unread.length).length;
+    assert.ok(reported > 0, extra);
+  }
+  const lines = office.split('\n');
+  lines.forEach((_, i) => {
+    for (const changed of [lines.toSpliced(i, 1), lines.toSpliced(i, 0, lines[i])]) {
+      try {
+        readAsa(changed.join('\n'));
+      } catch (error) {
+        assert.ok(error instanceof ReaderError, `line ${i + 1}: ${error.message}`);
+      }
+    }
+  });
+});
