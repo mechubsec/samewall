@@ -573,3 +573,13 @@ test('metadata streaming on a zone pair is inspection', () => {
   assert.deepEqual(firewall.notUnderstood, []);
   assert.deepEqual(firewall.notCompared.map((each) => each.what), ['inspection: metadata streaming from trust to untrust']);
 });
+
+test('source NAT from junos-host is traffic of the firewall itself', () => {
+  const firewall = small(`set security nat source rule-set own from zone junos-host
+set security nat source rule-set own to zone untrust
+set security nat source rule-set own rule r match source-address 0.0.0.0/0
+set security nat source rule-set own rule r then source-nat interface
+`);
+  assert.deepEqual(firewall.snat, []);
+  assert.deepEqual(firewall.notCompared, [{ what: 'traffic from the firewall itself (source NAT from junos-host)', lines: [6, 7, 8, 9] }]);
+});

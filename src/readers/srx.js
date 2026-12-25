@@ -1286,6 +1286,11 @@ function poolTranslation(state, raw, match, problems) {
 
 function buildNat(state) {
   const { firewall } = state;
+  for (const set of state.model.nat.source.ruleSets.values()) {
+    if (!set.from.some((each) => each.type === 'zone' && each.name === 'junos-host')) continue;
+    const lines = [...set.from, ...set.to].map((each) => each.line).concat([...set.rules.values()].flatMap((rule) => rule.lines));
+    firewall.notCompared.push({ what: 'traffic from the firewall itself (source NAT from junos-host)', lines: [...new Set(lines)].sort((a, b) => a - b) });
+  }
   const names = new Set();
   const unique = (name, kind) => {
     const chosen = names.has(name) ? `${name} (${kind})` : name;
