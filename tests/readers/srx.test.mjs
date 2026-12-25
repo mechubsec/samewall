@@ -112,7 +112,7 @@ ${policy('apps', '', 'source-address any destination-address any application any
   const settled = rulesOf(firewall).slice(-3);
   assert.deepEqual(settled.map((rule) => rule.name), ['trust to untrust/web', 'trust to untrust/apps', 'global/everyone']);
   assert.equal(rulesOf(firewall).length, 15);
-  assert.deepEqual(settled[1].match.conditions, [[{ key: 'app:https', label: 'application https', shared: true, assumption: true, lines: [8, 9] }]]);
+  assert.deepEqual(settled[1].match.conditions, [[{ key: 'app:https', label: 'application https', shared: true, assumption: true, real: true, lines: [8, 9] }]]);
   const zoned = ['ge-0/0/0.0', 'ge-0/0/1.0'];
   assert.deepEqual(settled[2].in.slice().sort(), zoned);
   assert.deepEqual(firewall.stages[0].otherwise.map((each) => [each.in === 'any' ? 'any' : each.in.slice().sort(), each.action]), [[zoned, 'permit'], ['any', 'drop']]);
@@ -241,7 +241,7 @@ test('statements outside rules that are not understood are listed with their sco
   assert.deepEqual(scopes('set shiny on'), ['policy']);
   assert.deepEqual(scopes('set security forwarding-options family inet6 mode shiny'), ['policy']);
   assert.deepEqual(scopes('set interfaces ge-0/0/1 unit 0 family shiny'), ['links']);
-  assert.deepEqual(scopes('set security nat source rule-set r from zone trust shiny'), ['nat', 'nat']);
+  assert.deepEqual(scopes('set security nat source rule-set r from zone trust shiny'), ['nat']);
   assert.deepEqual(scopes('set apply-groups extra\nset groups extra security policies default-policy permit-all'), []);
   assert.deepEqual(scopes('set apply-groups extra'), ['policy']);
   assert.deepEqual(scopes('set apply-groups node0\nset groups node0 system host-name a'), []);
@@ -873,6 +873,9 @@ set routing-options autonomous-system 65000
   const key = (text) => small(text).learnsRoutes.key;
   const first = key(base);
   assert.ok(first.startsWith('srx:'));
+  // The protocol statements and the DHCP client, by line; BASE is four lines long.
+  const at = BASE.split('\n').length;
+  assert.deepEqual(small('set protocols ospf area 0.0.0.0 interface ge-0/0/1.0\nset interfaces ge-0/0/2 unit 0 family inet dhcp\n').learnsRoutes.lines, [at, at + 1]);
   for (const [from, to] of [['then accept', 'then reject'], ['10.9.0.0/16', '10.8.0.0/16'], ['neighbor 203.0.113.1', 'neighbor 203.0.113.3'],
     ['area 0.0.0.0', 'area 0.0.0.1'], ['autonomous-system 65000', 'autonomous-system 65009']]) {
     assert.notEqual(key(base.replace(from, to)), first, to);
@@ -890,7 +893,7 @@ ${policy('unrelated')}`;
   assert.equal(key(grouped), first);
   const lan = 'set interfaces ge-0/0/2 unit 0 family inet dhcp';
   assert.notEqual(key(`${lan}\n`), key(`${lan} metric 5\n`));
-  assert.deepEqual(small('set routing-options static route 10.5.0.0/16 next-hop 203.0.113.1\n').learnsRoutes, { yes: false, why: '', key: '' });
+  assert.deepEqual(small('set routing-options static route 10.5.0.0/16 next-hop 203.0.113.1\n').learnsRoutes, { yes: false, why: '', key: '', lines: [] });
 });
 
 test('rib-group import policies keep their order; community definitions have none', () => {
@@ -965,4 +968,75 @@ test('policy order: what is not settled has both outcomes, and policies of one k
   // "drop-untranslated" is part of the effect.
   const effect = small(route + rule('a', 'permit', any) + rule('t', 'permit destination-address drop-untranslated', 'application any'));
   assert.ok(rulesOf(effect).some((each) => each.match.conditions.flat().some((one) => one.key === 'srx:policy order 1')));
+});
+
+test('a link says which IP versions it takes', () => {
+  const carries = (more, name = 'ge-0/0/1.0') => small(more).links.find((link) => link.name === name).carries;
+  assert.deepEqual(carries(''), { 4: true, 6: false });
+  assert.deepEqual(carries('set interfaces ge-0/0/1 unit 0 family inet6\n'), { 4: true, 6: true });
+  assert.deepEqual(carries('set interfaces ge-0/0/1 unit 0 family inet6\nset security forwarding-options family inet6 mode drop\n'), { 4: true, 6: false });
+  assert.deepEqual(carries('set security zones security-zone trust interfaces st0.0\n', 'st0.0'), { 4: false, 6: false });
+  // A group that was not applied could have given the family.
+  assert.deepEqual(carries('set apply-groups nowhere\n'), { 4: true, 6: null });
+});
+
+test('only conditions that split traffic independently are marked real', () => {
+  const text = `set security address-book global address web dns-name www.example.com
+set schedulers scheduler work daily start-time 08:00 stop-time 17:00
+set schedulers scheduler once start-date 2026-12-31.08:00 stop-date 2026-12-31.17:00
+${policy('d', '', 'source-address lan destination-address web application any dynamic-application junos:SSH')}${policy('g', '', 'source-address any destination-address any application any dynamic-application junos:web')}${policy('u', '', 'source-address any destination-address any application any source-identity [ alice authenticated-user ]')}${policy('w', 'scheduler-name work')}${policy('o', 'scheduler-name once')}`;
+  const found = new Map();
+  for (const rule of rulesOf(small(text))) {
+    for (const each of [...rule.match.destination.conditions, ...rule.match.conditions.flat()]) found.set(each.key.replace(/:once=.*/, ':once'), Boolean(each.real));
+  }
+  const real = [...found].filter(([, is]) => is).map(([key]) => key).sort();
+  assert.deepEqual(real, ['app:ssh', 'fqdn:www.example.com', 'schedule:daily=08:00-17:00', 'srx:user:alice']);
+  assert.deepEqual([...found].filter(([, is]) => !is).map(([key]) => key.replace(/srx:policy order \d/, 'order')).filter((key) => key !== 'order').sort(),
+    ['schedule:once', 'srx:app:junos:web', 'srx:user:authenticated-user']);
+});
+
+test('an unknown option on a route or a NAT rule keeps what was read', () => {
+  for (const line of ['route 10.5.0.0/16 shiny next-hop 203.0.113.1', 'route 10.5.0.0/16 next-hop 203.0.113.1 shiny',
+    'route 10.5.0.0/16 qualified-next-hop 203.0.113.1 shiny 5']) {
+    const firewall = small(`set routing-options static ${line}\n`);
+    assert.equal(firewall.routes.length, 1, line);
+    assert.ok(firewall.notUnderstood.some((each) => each.scope === 'routes'), line);
+  }
+  const source = (more) => small(`set security nat source pool p address 192.0.2.1/32
+set security nat source rule-set r from zone trust
+set security nat source rule-set r to zone untrust
+set security nat source rule-set r rule a match source-address 10.0.1.0/24
+${more}`);
+  for (const then of ['pool p shiny', 'interface shiny', 'off shiny']) {
+    const [rule] = source(`set security nat source rule-set r rule a then source-nat ${then}\n`).snat;
+    assert.deepEqual([rule.to.kind, rule.unread.length > 0], [then.startsWith('pool') ? 'pool' : then.startsWith('interface') ? 'egress-address' : 'none', true], then);
+    assert.equal(rule.unread.some((each) => /no action/.test(each.text)), false, then);
+  }
+  const from = small(`set security nat source rule-set r from zone trust shiny
+set security nat source rule-set r to zone untrust shiny
+set security nat source rule-set r rule a match source-address 10.0.1.0/24
+set security nat source rule-set r rule a then source-nat interface
+`);
+  assert.equal(from.snat.length, 1);
+  assert.ok(from.notUnderstood.some((each) => each.scope === 'nat'));
+  const fixed = small(`set security nat static rule-set s from zone untrust
+set security nat static rule-set s rule a match destination-address 192.0.2.9/32
+set security nat static rule-set s rule a then static-nat prefix shiny 10.0.1.9/32
+`);
+  assert.equal(fixed.dnat[0].map.length, 1);
+  assert.equal(fixed.snat.length, 1);
+  assert.ok(fixed.dnat[0].unread.length > 0);
+});
+
+test('system settings that might decide whether a peer comes up are in the learned-route key', () => {
+  const base = 'set protocols ospf area 0.0.0.0 interface ge-0/0/1.0\n';
+  const key = (more) => small(base + more).learnsRoutes.key;
+  const first = key('');
+  for (const line of ['system default-address-selection', 'system processes routing disable', 'system internet-options no-source-quench']) {
+    assert.notEqual(key(`set ${line}\n`), first, line);
+  }
+  for (const line of ['system host-name x', 'system login user a class super-user', 'system syslog host 192.0.2.4 any any', 'system ntp server 192.0.2.5',
+    'system time-zone UTC', 'system services ssh', 'system name-server 192.0.2.53']) assert.equal(key(`set ${line}\n`), first, line);
+  // Also where it stands in a group that is otherwise harmless.
+  assert.notEqual(key('set groups m system default-address-selection\nset apply-groups m\n'), first);
 });
