@@ -384,3 +384,13 @@ test('an unreadable NAT rule is the same only with the same NAT table', () => {
   assert.equal(key([bad, other]), key([bad, other]));
   assert.notEqual(key([bad, other]), key([other, bad]));
 });
+
+test('everyday management lines are not reported, and cut-through proxy is', () => {
+  const quiet = readAsa(config(`aaa authentication ssh console LOCAL
+aaa authentication login-history
+object-group-search access-control
+asp rule-engine transactional-commit access-group
+no mac-address auto`));
+  assert.deepEqual(quiet.notUnderstood, []);
+  assert.equal(readAsa(config('aaa authentication match A inside LOCAL')).notUnderstood.length, 1);
+});

@@ -29,7 +29,7 @@ const ICMP6 = table(`unreachable:1 packet-too-big:2 time-exceeded:3 parameter-pr
 const NO_EFFECT = new RegExp(`^(no )?(${[
   'hostname', 'domain-name', 'enable', 'passwd', 'password', 'names', 'name', 'boot', 'ftp', 'clock', 'time-range',
   'dns', 'pager', 'logging', 'mtu', 'failover', 'monitor-interface', 'icmp', 'asdm', 'timeout', 'dynamic-access-policy-record',
-  'user-identity', 'aaa-server', 'aaa authentication (ssh|telnet|http|serial|enable) ', 'aaa authorization (command|exec)',
+  'user-identity', 'aaa-server', 'aaa authentication (ssh|telnet|http|serial|enable|login-history|secure-http-client)', 'object-group-search', 'asp', 'aaa authorization (command|exec)',
   'aaa accounting', 'aaa local', 'aaa proxy-limit', 'http', 'snmp', 'snmp-server', 'service', 'telnet', 'ssh', 'console', 'management-access',
   'threat-detection', 'ntp', 'ssl', 'group-policy', 'username', 'tunnel-group', 'class-map', 'policy-map', 'prompt',
   'call-home', 'fragment', 'regex', 'crashinfo', 'terminal', 'privilege', 'banner', 'dhcpd', 'dhcprelay', 'dhcp-client',
