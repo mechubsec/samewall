@@ -30,7 +30,8 @@ What the reader does not judge, or judges on weaker evidence. Unless said above,
 ## Routing instances
 
 One instance is compared at a time. A policy, NAT rule set or route-sharing statement that joins it to another is listed as not
-understood, and counts only when it differs between the two configs. Policies wholly in other instances are listed as not compared.
+understood. It does not count when both configs are identical in structure, so that the statement means the same on both sides. Policies wholly in other
+instances are listed as not compared.
 
 ## Not compared
 
@@ -38,6 +39,15 @@ understood, and counts only when it differs between the two configs. Policies wh
 - `security flow` settings, apart from `aging`, `tcp-initial-timeout` and `time-wait-state`: some decide whether a packet passes,
   such as `allow-dns-reply` and `tcp-session no-syn-check`. They are listed, and `drop-matching-*` is not understood.
 - `security alg` settings.
+
+## Passed over, though they can matter
+
+The report does not mention these. Each one acts on something samewall does not model.
+
+- `persistent-nat`, `address-persistent` and the port allocation of pools: which pool address and port a session gets.
+- `tcp-rst` in a zone and `policy-rematch`: replies and existing sessions.
+- `security ike`, `pki`, `macsec`, `dynamic-vpn` and `remote-access`: whether a tunnel or a peer comes up. All tunnels are taken to be up.
+- `security dynamic-address` and `user-identification`: where a named condition gets its members.
 
 ## Assumptions
 
