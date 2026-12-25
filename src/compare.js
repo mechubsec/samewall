@@ -653,7 +653,15 @@ function describe(context, space, group, domain, mode) {
   let when = [];
   const labelsOf = (names) => names.map((name) => labelledBy(space, name));
   if (mode?.names) {
-    const held = mode.names.map((name) => [name, sets.forSome(and(set, sets.variable(name)), 'conditions')]).filter(([, fields]) => fields !== EMPTY);
+    // Exactly one of these is true in every member: take them off one by one. Trying each name on each line is far slower.
+    const found = new Set();
+    for (let rest = set; rest !== EMPTY;) {
+      const { conditions } = sets.pick(rest);
+      const name = mode.names.find((each) => conditions.get(each));
+      found.add(name);
+      rest = sets.minus(rest, sets.variable(name));
+    }
+    const held = mode.names.filter((name) => found.has(name)).map((name) => [name, sets.forSome(and(set, sets.variable(name)), 'conditions')]);
     when = labelsOf(held.map(([name]) => name));
     phrase = `when ${when.length < 3 ? when.join(' or ') : `${when.slice(0, -1).join(', ')} or ${when.at(-1)}`} applies`;
     // "Hosts" would claim every host for every one of the conditions.
