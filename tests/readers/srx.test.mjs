@@ -108,10 +108,13 @@ test('zone pair rules come before global rules, and dynamic applications last in
 set security policies global policy everyone then deny
 ${policy('apps', '', 'source-address any destination-address any application any dynamic-application junos:HTTPS')}${policy('web')}set security policies default-policy permit-all
 `);
-  assert.deepEqual(rulesOf(firewall).map((rule) => rule.name), ['trust to untrust/web', 'trust to untrust/apps', 'global/everyone']);
-  assert.deepEqual(rulesOf(firewall)[1].match.conditions, [[{ key: 'app:https', label: 'application https', shared: true, assumption: true, lines: [8, 9] }]]);
+  // The order without a condition comes last; before it, one copy for each other order.
+  const settled = rulesOf(firewall).slice(-3);
+  assert.deepEqual(settled.map((rule) => rule.name), ['trust to untrust/web', 'trust to untrust/apps', 'global/everyone']);
+  assert.equal(rulesOf(firewall).length, 15);
+  assert.deepEqual(settled[1].match.conditions, [[{ key: 'app:https', label: 'application https', shared: true, assumption: true, lines: [8, 9] }]]);
   const zoned = ['ge-0/0/0.0', 'ge-0/0/1.0'];
-  assert.deepEqual(rulesOf(firewall)[2].in.slice().sort(), zoned);
+  assert.deepEqual(settled[2].in.slice().sort(), zoned);
   assert.deepEqual(firewall.stages[0].otherwise.map((each) => [each.in === 'any' ? 'any' : each.in.slice().sort(), each.action]), [[zoned, 'permit'], ['any', 'drop']]);
 });
 
@@ -231,7 +234,7 @@ test('statements outside rules that are not understood are listed with their sco
   const scopes = (text) => small(text).notUnderstood.map((each) => each.scope);
   assert.deepEqual(scopes('set interfaces ge-0/0/1 unit 0 family inet shiny'), ['links']);
   assert.deepEqual(scopes('set security zones security-zone trust shiny'), ['links']);
-  assert.deepEqual(scopes('set routing-options static route 10.5.0.0/16 next-table other.inet.0'), ['routes', 'routes']);
+  assert.deepEqual(scopes('set routing-options static route 10.5.0.0/16 next-table other.inet.0'), ['routes', 'routes', 'routes']);
   assert.deepEqual(scopes('set routing-options static route 10.5.0.0/16 next-hop 192.0.2.99'), ['routes']);
   assert.deepEqual(scopes('set security nat shiny'), ['nat']);
   assert.deepEqual(scopes('set security shiny on'), ['policy']);
@@ -239,7 +242,8 @@ test('statements outside rules that are not understood are listed with their sco
   assert.deepEqual(scopes('set security forwarding-options family inet6 mode shiny'), ['policy']);
   assert.deepEqual(scopes('set interfaces ge-0/0/1 unit 0 family shiny'), ['links']);
   assert.deepEqual(scopes('set security nat source rule-set r from zone trust shiny'), ['nat', 'nat']);
-  assert.deepEqual(scopes('set apply-groups extra\nset groups extra security policies default-policy permit-all'), ['policy']);
+  assert.deepEqual(scopes('set apply-groups extra\nset groups extra security policies default-policy permit-all'), []);
+  assert.deepEqual(scopes('set apply-groups extra'), ['policy']);
   assert.deepEqual(scopes('set apply-groups node0\nset groups node0 system host-name a'), []);
   assert.deepEqual(scopes(policy('p', '', undefined, 'trust', 'nowhere')), ['policy']);
 });
@@ -312,7 +316,7 @@ set interfaces ge-0/0/2 unit 0 family inet dhcp
 set protocols ospf area 0 interface ge-0/0/1.0
 `);
   assert.deepEqual(firewall.routes.map((route) => [route.out, route.nextHop, route.preference]), [['drop', null, 5], ['ge-0/0/0.0', '203.0.113.1', 7]]);
-  assert.deepEqual(firewall.learnsRoutes, { yes: true, why: 'DHCP or a negotiated address, OSPF' });
+  assert.deepEqual({ yes: firewall.learnsRoutes.yes, why: firewall.learnsRoutes.why }, { yes: true, why: 'DHCP or a negotiated address, OSPF' });
   assert.equal(firewall.links.find((link) => link.name === 'ge-0/0/2.0').dynamicAddress, true);
 });
 
@@ -503,4 +507,462 @@ ${policy('p', '', 'source-address A destination-address any application any')}`)
 test('a schedule says that the clock is not compared', () => {
   const firewall = small(`set system time-zone Europe/Oslo\nset schedulers scheduler s daily all-day\n${policy('p', 'scheduler-name s')}`);
   assert.deepEqual(firewall.notCompared, [{ what: 'the clock and time zone, which decide when schedules apply', lines: [6] }]);
+});
+
+// ---------------------------------------------------------------- device check, fix round 2
+
+// The LAN is in the main instance, the WAN and a lab network are in routers of their own.
+const SPLIT = `set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.2/29
+set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24
+set interfaces ge-0/0/2 unit 0 family inet address 10.0.2.1/24
+set routing-instances wan instance-type virtual-router
+set routing-instances wan interface ge-0/0/0.0
+set routing-instances lab instance-type virtual-router
+set routing-instances lab interface ge-0/0/2.0
+set security zones security-zone untrust interfaces ge-0/0/0.0
+set security zones security-zone trust interfaces ge-0/0/1.0
+set security zones security-zone lab interfaces ge-0/0/2.0
+set security address-book global address lan 10.0.1.0/24
+`;
+const split = (more, context = 'default') => read(SPLIT + more, { context });
+const keys = (firewall, scope = 'policy') => firewall.notUnderstood.filter((each) => each.scope === scope).map((each) => each.key).sort();
+const rulePair = (name, action, from, to, match = 'source-address any destination-address any application any') => {
+  const head = `set security policies from-zone ${from} to-zone ${to} policy ${name}`;
+  return `${head} match ${match}\n${head} then ${action}\n`;
+};
+
+test('a policy to a zone in another routing instance is not lost', () => {
+  for (const context of ['default', 'wan']) {
+    const permit = split(rulePair('out', 'permit', 'trust', 'untrust'), context);
+    const deny = split(rulePair('out', 'deny', 'trust', 'untrust'), context);
+    assert.equal(keys(permit).length, 1, context);
+    assert.notDeepEqual(keys(permit), keys(deny), context);
+    assert.deepEqual(keys(permit), keys(split(rulePair('out', 'permit', 'trust', 'untrust'), context)));
+    assert.match(permit.notUnderstood[0].text, /out.*routing instance/);
+  }
+  // Order among such policies is part of what they mean.
+  const two = (first, second) => keys(split(rulePair(first, first === 'a' ? 'permit' : 'deny', 'trust', 'untrust') + rulePair(second, second === 'a' ? 'permit' : 'deny', 'trust', 'untrust')));
+  assert.notDeepEqual(two('a', 'b'), two('b', 'a'));
+  // What the policy names is in the key.
+  const named = rulePair('out', 'permit', 'trust', 'untrust', 'source-address lan destination-address any application any');
+  assert.notDeepEqual(keys(split(named)), keys(split(`${named}set security address-book global address lan 10.0.3.0/24\n`)));
+  // A global rule for every zone crosses too, and so does a default permit.
+  assert.equal(keys(split('set security policies global policy g match source-address any destination-address any application any\nset security policies global policy g then deny\n')).length, 1);
+  assert.equal(keys(split('set security policies default-policy permit-all\n')).length, 1);
+});
+
+test('a policy wholly in another instance is named as not compared, once for each instance', () => {
+  const firewall = split(rulePair('a', 'permit', 'lab', 'lab') + rulePair('b', 'deny', 'lab', 'lab'));
+  assert.deepEqual(keys(firewall), []);
+  assert.deepEqual(firewall.notCompared, [{ what: 'routing instance lab, compare it on its own', lines: [12, 13, 14, 15] }]);
+});
+
+test('NAT rule sets and route leaking between instances are not lost', () => {
+  const nat = (action) => `set security nat source rule-set s from zone trust
+set security nat source rule-set s to zone untrust
+set security nat source rule-set s rule r match source-address 0.0.0.0/0
+set security nat source rule-set s rule r then source-nat ${action}
+`;
+  assert.equal(keys(split(nat('off')), 'nat').length, 1);
+  assert.notDeepEqual(keys(split(nat('off')), 'nat'), keys(split(nat('interface')), 'nat'));
+  assert.deepEqual(keys(split(nat('off'), 'lab'), 'nat'), []);
+  for (const leak of ['set routing-options static route 10.7.0.0/16 next-table wan.inet.0', 'set routing-options rib-groups g import-rib [ inet.0 wan.inet.0 ]',
+    'set routing-options instance-import from-wan', 'set routing-instances wan routing-options interface-routes rib-group inet g']) {
+    assert.ok(keys(split(`${leak}\n`), 'routes').length > 0, leak);
+  }
+});
+
+test('metadata streaming on a zone pair is inspection', () => {
+  const firewall = small('set security policies from-zone trust to-zone untrust application-services security-metadata-streaming-policy m\n');
+  assert.deepEqual(firewall.notUnderstood, []);
+  assert.deepEqual(firewall.notCompared.map((each) => each.what), ['inspection: metadata streaming from trust to untrust']);
+});
+
+test('source NAT from junos-host is traffic of the firewall itself', () => {
+  const firewall = small(`set security nat source rule-set own from zone junos-host
+set security nat source rule-set own to zone untrust
+set security nat source rule-set own rule r match source-address 0.0.0.0/0
+set security nat source rule-set own rule r then source-nat interface
+`);
+  assert.deepEqual(firewall.snat, []);
+  assert.deepEqual(firewall.notCompared, [{ what: 'traffic from the firewall itself (source NAT from junos-host)', lines: [6, 7, 8, 9] }]);
+});
+
+const ADVICE = /show configuration \| display inheritance \| no-more/;
+const GROUPS = `set groups apps applications application web protocol tcp
+set groups apps applications application web destination-port 8080
+set groups logs security policies from-zone <*> to-zone <*> policy <*> then log session-close
+set apply-groups [ apps logs ]
+`;
+const WEB = policy('p', '', 'source-address lan destination-address any application web');
+
+test('apply-groups: what a group adds is read, at the line of the group statement', () => {
+  const firewall = small(GROUPS + WEB);
+  assert.deepEqual(firewall.notUnderstood, []);
+  const [rule] = rulesOf(firewall);
+  assert.deepEqual([rule.unread, services(rule.match.services), rule.lines.includes(8)], [[], '6/8080-8080', true]);
+  assert.deepEqual(firewall.notCompared.map((each) => each.what), ['logging']);
+  // A config printed with its inheritance reads the same before and after.
+  const printed = `${GROUPS}set applications application web protocol tcp\nset applications application web destination-port 8080\n${WEB}set security policies from-zone trust to-zone untrust policy p then log session-close\n`;
+  assert.equal(linesLess(small(printed).stages), linesLess(firewall.stages));
+  assert.deepEqual(small(printed).notUnderstood, []);
+  const curly = `interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } }
+security { zones { security-zone trust { interfaces { ge-0/0/1.0; } } }
+## 'web' was inherited from group 'apps'
+}`;
+  assert.deepEqual(read(curly).notUnderstood, []);
+});
+
+test('apply-groups: wildcards, nesting, precedence and except', () => {
+  const nested = `set groups outer apply-groups inner
+set groups inner applications application web destination-port 8080
+set groups outer applications application web protocol tcp
+set apply-groups outer
+`;
+  assert.equal(services(rulesOf(small(nested + WEB))[0].match.services), '6/8080-8080');
+  const except = `${GROUPS}set security policies from-zone trust to-zone untrust apply-groups-except logs\n`;
+  assert.deepEqual(small(except + WEB).notCompared, []);
+  // A group applied where it is named, not above.
+  const local = `set groups d security policies from-zone trust to-zone untrust policy p then deny
+set security policies from-zone trust to-zone untrust policy p apply-groups d
+set security policies from-zone trust to-zone untrust policy p match source-address any destination-address any application any
+`;
+  assert.deepEqual([only(local).action, only(local).unread], ['drop', []]);
+});
+
+test('apply-groups: what is not certain is reported with advice, not guessed', () => {
+  const cases = [
+    // another value for a leaf that takes one
+    `set groups g applications application web destination-port 9090\nset applications application web protocol tcp\nset applications application web destination-port 8080\nset apply-groups g\n`,
+    // the other choice
+    `set groups g security policies from-zone trust to-zone untrust policy p then deny\nset apply-groups g\n`,
+    // a policy the config does not have: where it goes in the order is not known
+    `set groups g security policies from-zone trust to-zone untrust policy new then deny\nset apply-groups g\n`,
+    `set apply-groups nowhere\n`,
+    'set apply-groups "${node}"\n',
+    `set groups g applications application "<ap[0-9]>" destination-port 1\nset apply-groups g\n`,
+  ];
+  for (const text of cases) {
+    const found = small(text + WEB).notUnderstood;
+    assert.ok(found.length > 0, text);
+    assert.match(found[0].text, ADVICE, text);
+  }
+  const rule = rulesOf(small(`${cases[1]}${WEB}`)).at(-1);
+  assert.equal(rule.action, 'permit');
+});
+
+test('a simple interface-range is expanded', () => {
+  const range = `set interfaces interface-range lan member ge-0/0/5
+set interfaces interface-range lan member-range ge-0/0/6 to ge-0/0/7
+set interfaces interface-range lan unit 0 family inet filter input f
+set security zones security-zone trust interfaces ge-0/0/6.0
+`;
+  const firewall = small(range);
+  assert.deepEqual(firewall.notUnderstood, []);
+  assert.deepEqual(firewall.stages[1].rules.map((rule) => rule.in[0]).sort(), ['ge-0/0/5.0', 'ge-0/0/6.0', 'ge-0/0/7.0']);
+  const odd = small('set interfaces interface-range lan member "ge-0/0/[1-3]"\nset interfaces interface-range lan unit 0 family inet mtu 1500\n');
+  assert.match(odd.notUnderstood[0].text, ADVICE);
+});
+
+// ---------------------------------------------------------------- fix round 3
+
+const allKeys = (firewall) => [
+  ...firewall.notUnderstood.map((each) => `${each.scope} ${each.key}`),
+  ...firewall.stages.flatMap((stage) => stage.rules.flatMap((rule) => rule.unread.map((each) => `${rule.name} ${each.key}`))),
+  firewall.steersTraffic.key,
+].sort();
+const keysOf = (more) => allKeys(small(more));
+// A rule nobody can read, so that there is a key to look at.
+const ODD = policy('odd', 'match shiny x');
+
+test('a key keeps the order of what has an order', () => {
+  const rule = (name, action) => `set groups g security policies from-zone trust to-zone untrust policy ${name} match source-address any destination-address any application any
+set groups g security policies from-zone trust to-zone untrust policy ${name} then ${action}
+`;
+  assert.notDeepEqual(keysOf(`${rule('p1', 'deny')}${rule('p2', 'permit')}set apply-groups g\n`), keysOf(`${rule('p2', 'permit')}${rule('p1', 'deny')}set apply-groups g\n`));
+  const lists = (order) => `${rule('p1', 'deny').replace(/groups g/g, 'groups a')}${rule('p2', 'permit').replace(/groups g/g, 'groups b')}set apply-groups [ ${order} ]\n`;
+  assert.notDeepEqual(keysOf(lists('a b')), keysOf(lists('b a')));
+  const term = (name, then) => `set firewall family inet filter f term ${name} then ${then}\n`;
+  const filtered = 'set interfaces ge-0/0/1 unit 0 family inet filter input f\n';
+  assert.notDeepEqual(keysOf(filtered + term('a', 'discard') + term('b', 'accept')), keysOf(filtered + term('b', 'accept') + term('a', 'discard')));
+  const old = (name, then) => `set firewall filter f term ${name} then ${then}\n`;
+  assert.notDeepEqual(keysOf(filtered + old('a', 'discard') + old('b', 'accept')), keysOf(filtered + old('b', 'accept') + old('a', 'discard')));
+  const inputs = (list) => `set interfaces ge-0/0/1 unit 0 family inet filter input-list [ ${list} ]\n`;
+  assert.notDeepEqual(keysOf(inputs('f g')), keysOf(inputs('g f')));
+  // The order of addresses in the book means nothing.
+  const two = ['set security address-book global address x 10.0.7.0/24\n', 'set security address-book global address y 10.0.8.0/24\n'];
+  assert.deepEqual(keysOf(ODD + two[0] + two[1]), keysOf(ODD + two[1] + two[0]));
+});
+
+test('apply-groups-except also stops the groups nested inside the excluded one', () => {
+  const nested = `set groups H security policies default-policy permit-all
+set groups G security policies apply-groups H
+set apply-groups G
+`;
+  assert.equal(small(nested).stages[0].otherwise.length, 2);
+  const excepted = small(`${nested}set security policies apply-groups-except G\n`);
+  assert.equal(excepted.stages[0].otherwise.length, 1);
+});
+
+test('a wildcard with brackets is one word, quoted or not', () => {
+  for (const pattern of ['<ge-[0-9]*>', '"<ge-[0-9]*>"', '<[a-z]*>']) {
+    const set = `set groups g interfaces ${pattern} unit 0 family inet filter input f\nset interfaces ge-0/0/1 apply-groups g\n`;
+    assert.ok(small(set).notUnderstood.some((each) => ADVICE.test(each.text)), pattern);
+    const curly = `groups { g { interfaces { ${pattern} { unit 0 { family inet { filter { input f; } } } } } } }
+interfaces { ge-0/0/1 { apply-groups g; unit 0 { family inet { address 10.0.1.1/24; } } } }
+security { zones { security-zone trust { interfaces { ge-0/0/1.0; } } } }`;
+    assert.ok(read(curly).notUnderstood.some((each) => ADVICE.test(each.text)), pattern);
+  }
+});
+
+test('a plain export and an inherited export give the same keys where the groups are certain', () => {
+  const grouped = `set groups g security address-book global address extra 10.0.7.0/24
+set groups g security zones security-zone trust host-inbound-traffic system-services ssh
+set groups g routing-options static route 10.5.0.0/16 next-hop 192.0.2.99
+set groups node0 system host-name a
+set groups node1 system host-name b
+set apply-groups "\${node}"
+set apply-groups g
+`;
+  const inherited = `set routing-options static route 10.5.0.0/16 next-hop 192.0.2.99
+set security address-book global address extra 10.0.7.0/24
+set security zones security-zone trust host-inbound-traffic system-services ssh
+`;
+  const filtered = `${ODD}set interfaces ge-0/0/1 unit 0 family inet filter input f\nset firewall family inet filter f term t then routing-instance other\n`;
+  assert.deepEqual(keysOf(grouped + filtered), keysOf(inherited + filtered));
+  assert.equal(keysOf(grouped + filtered).length, 4);
+  // With a group that cannot be applied in full, the two stay apart.
+  assert.notDeepEqual(keysOf(`set apply-groups nowhere\n${filtered}`), keysOf(filtered));
+});
+
+test('named lists take what a group adds beside what is there', () => {
+  const firewall = small(`set groups g interfaces ge-0/0/1 unit 0 family inet address 10.0.3.1/24
+set groups g interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8::3/64
+set groups g interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8::4/64
+set groups g security zones security-zone trust interfaces ge-0/0/5.0
+set groups g security zones security-zone trust host-inbound-traffic system-services ping
+set groups g security nat source pool o address 192.0.2.2/32
+set groups g routing-options static route 10.5.0.0/16 qualified-next-hop 203.0.113.3 preference 7
+set security zones security-zone trust host-inbound-traffic system-services ssh
+set security nat source pool o address 192.0.2.1/32
+set routing-options static route 10.5.0.0/16 qualified-next-hop 203.0.113.1 preference 6
+set apply-groups g
+`);
+  assert.deepEqual(firewall.notUnderstood, []);
+  const lan = firewall.links.find((link) => link.name === 'ge-0/0/1.0');
+  assert.equal(lan.addresses.length, 4);
+  assert.equal(firewall.links.find((link) => link.name === 'ge-0/0/5.0').zone, 'trust');
+  assert.equal(firewall.routes.length, 2);
+});
+
+test('groups: node, undefined, deactivated, apply-path and curly inheritance comments', () => {
+  const deny = 'set groups g security policies default-policy permit-all\nset apply-groups g\n';
+  const reported = (text) => small(text).notUnderstood.some((each) => ADVICE.test(each.text));
+  assert.equal(reported('set groups node0 security policies default-policy permit-all\nset apply-groups "${node}"\n'), true);
+  assert.equal(reported('set apply-groups nowhere\n'), true);
+  assert.equal(small(deny).stages[0].otherwise.length, 2);
+  for (const off of ['deactivate apply-groups g\n', 'deactivate apply-groups\n']) {
+    const firewall = small(deny + off);
+    assert.deepEqual([firewall.stages[0].otherwise.length, firewall.notUnderstood], [1, []], off);
+  }
+  const gone = small(`${deny}deactivate groups g\n`);
+  assert.equal(gone.stages[0].otherwise.length, 1);
+  // What a prefix list takes from elsewhere in the config is in the key with everything else.
+  const path = (server) => `set policy-options prefix-list p apply-path "system ntp server <*>"\nset system ntp server ${server}\nset interfaces ge-0/0/1 unit 0 family inet filter input f\nset firewall family inet filter f term t from prefix-list p\n`;
+  assert.notDeepEqual(keysOf(path('192.0.2.1')), keysOf(path('192.0.2.2')));
+  const curly = `## Last commit: 2026-12-24 by admin
+interfaces {
+    ##
+    ## 'ge-0/0/1' was inherited from group 'g'
+    ##
+    ge-0/0/1 { unit 0 { family inet { ## '10.0.1.1/24' was inherited from group 'g'
+        address 10.0.1.1/24; } } }
+}
+security { zones { security-zone trust { interfaces { ge-0/0/1.0; } } } }`;
+  assert.deepEqual([read(curly).notUnderstood, read(curly).links[0].addresses.length], [[], 1]);
+});
+
+// ---------------------------------------------------------------- fix round 4
+
+test('the order of route-sharing policy lists is in the key', () => {
+  for (const list of ['routing-options instance-import', 'routing-options instance-export', 'routing-instances v vrf-import', 'routing-instances v vrf-export']) {
+    const keys = (order) => keysOf(`${ODD}set ${list} [ ${order} ]\n`);
+    assert.notDeepEqual(keys('p1 p2'), keys('p2 p1'), list);
+  }
+});
+
+test('a group adding to a leaf list is reported however the set line is written', () => {
+  const head = 'set security policies from-zone trust to-zone untrust policy m';
+  const group = 'set groups g security policies from-zone trust to-zone untrust policy m match application junos-ssh\nset apply-groups g\n';
+  const chained = small(`${head} match source-address any destination-address any application junos-http\n${head} then permit\n${group}`);
+  assert.ok(chained.notUnderstood.some((each) => ADVICE.test(each.text)));
+  assert.deepEqual(services(chained.stages[0].rules[0].match.services), "6/80-80");
+  // Written in one line or three, it is the same rule.
+  const split = small(`${head} match source-address any\n${head} match destination-address any\n${head} match application junos-http\n${head} then permit\n`);
+  const joined = small(`${head} match source-address any destination-address any application junos-http then permit\n`);
+  assert.deepEqual(linesLess(joined.stages), linesLess(split.stages));
+});
+
+test('inside one term or rule the order of statements does not change a key', () => {
+  const filtered = `${ODD}set interfaces ge-0/0/1 unit 0 family inet filter input f\n`;
+  const from = 'set firewall family inet filter f term a from protocol tcp\n';
+  const then = 'set firewall family inet filter f term a then discard\n';
+  const next = 'set firewall family inet filter f term b then accept\n';
+  assert.deepEqual(keysOf(filtered + from + then + next), keysOf(filtered + then + from + next));
+  // Between the terms it still does.
+  assert.notDeepEqual(keysOf(filtered + from + then + next), keysOf(filtered + next + from + then));
+  // Community actions are applied in the order written.
+  const action = (verb) => `set policy-options policy-statement s term a then community ${verb}\n`;
+  assert.notDeepEqual(keysOf(filtered + action('add x') + action('delete y')), keysOf(filtered + action('delete y') + action('add x')));
+});
+
+test('many nested groups finish at once, and a group that applies itself ends', () => {
+  let chain = 'set apply-groups g0\n';
+  for (let i = 0; i < 40; i++) {
+    chain += `set groups g${i} security policies apply-groups g${i + 1}\nset groups g${i} security policies apply-groups g${i + 2}\n`;
+  }
+  chain += 'set groups g40 security policies default-policy permit-all\nset groups g41 security policies default-policy permit-all\n';
+  const excepts = Array.from({ length: 40 }, (_, i) => `set security zones apply-groups-except g${i}\n`).join('');
+  const inPath = Array.from({ length: 40 }, (_, i) => `set security apply-groups-except x${i}\nset security policies apply-groups-except g${i + 100}\n`).join('');
+  const start = Date.now();
+  assert.equal(small(chain).stages[0].otherwise.length, 2);
+  assert.equal(small(chain + excepts + inPath).stages[0].otherwise.length, 2);
+  // Every group on every path is named by an except somewhere else: the work is still bounded.
+  assert.ok(small(chain + excepts));
+  assert.ok(Date.now() - start < 2000);
+  assert.ok(small('set apply-groups g\nset groups g security policies apply-groups g\nset groups g security policies default-policy permit-all\n'));
+});
+
+test('junos-host policies say which way, and an explicit primary address stays first', () => {
+  const host = (from, to) => `set security policies from-zone ${from} to-zone ${to} policy h match source-address any destination-address any application any
+set security policies from-zone ${from} to-zone ${to} policy h then permit
+`;
+  const what = (firewall) => firewall.notCompared.map((each) => each.what).filter((each) => each.includes('junos-host'));
+  assert.deepEqual(what(small(host('junos-host', 'untrust'))), ['traffic from the firewall itself (junos-host policies)']);
+  assert.deepEqual(what(small(host('trust', 'junos-host'))), ['traffic to the firewall itself (junos-host policies)']);
+  const global = 'set security policies global policy h match source-address any destination-address any application any from-zone junos-host\nset security policies global policy h then permit\n';
+  assert.deepEqual(what(small(global)), ['traffic from the firewall itself (junos-host policies)']);
+  const primary = small(`set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24 primary
+set groups g interfaces ge-0/0/1 unit 0 family inet address 10.0.0.5/24 primary
+set apply-groups g
+`);
+  assert.deepEqual(primary.links.find((link) => link.name === 'ge-0/0/1.0').addresses[0], small('').links.find((link) => link.name === 'ge-0/0/1.0').addresses[0]);
+});
+
+test('name resolution is listed as not compared when a DNS name address is used', () => {
+  const named = `set security address-book global address web dns-name www.example.com
+${policy('n', 'match source-address any destination-address web application any')}`;
+  const listed = (more) => small(named + more).notCompared.some((each) => each.what.startsWith('name resolution'));
+  assert.equal(listed('set system name-server 192.0.2.53\n'), true);
+  assert.equal(listed('set system static-host-mapping www.example.com inet 192.0.2.80\n'), true);
+  assert.equal(listed('set groups g system name-server 192.0.2.53\nset apply-groups g\n'), true);
+  assert.equal(listed(''), false);
+  assert.equal(small('set system name-server 192.0.2.53\n').notCompared.some((each) => each.what.startsWith('name resolution')), false);
+});
+
+test('learned routes have a key over everything that decides what is learned', () => {
+  const base = `set protocols bgp group g type external
+set protocols bgp group g import in
+set protocols bgp group g neighbor 203.0.113.1 peer-as 65001
+set protocols ospf area 0.0.0.0 interface ge-0/0/1.0
+set policy-options policy-statement in term a from prefix-list p
+set policy-options policy-statement in term a then accept
+set policy-options prefix-list p 10.9.0.0/16
+set routing-options autonomous-system 65000
+`;
+  const key = (text) => small(text).learnsRoutes.key;
+  const first = key(base);
+  assert.ok(first.startsWith('srx:'));
+  for (const [from, to] of [['then accept', 'then reject'], ['10.9.0.0/16', '10.8.0.0/16'], ['neighbor 203.0.113.1', 'neighbor 203.0.113.3'],
+    ['area 0.0.0.0', 'area 0.0.0.1'], ['autonomous-system 65000', 'autonomous-system 65009']]) {
+    assert.notEqual(key(base.replace(from, to)), first, to);
+  }
+  const irrelevant = `set protocols bgp group g description upstream
+set protocols bgp traceoptions flag all
+set security address-book global address other 10.0.7.0/24
+set security nat source pool o address 192.0.2.2/32
+set applications application x protocol tcp destination-port 7
+set system login user someone class super-user
+set snmp location here
+${policy('unrelated')}`;
+  assert.equal(key(base + irrelevant), first);
+  const grouped = base.replace('set protocols bgp group g import in\n', 'set groups x protocols bgp group g import in\nset apply-groups x\n');
+  assert.equal(key(grouped), first);
+  const lan = 'set interfaces ge-0/0/2 unit 0 family inet dhcp';
+  assert.notEqual(key(`${lan}\n`), key(`${lan} metric 5\n`));
+  assert.deepEqual(small('set routing-options static route 10.5.0.0/16 next-hop 203.0.113.1\n').learnsRoutes, { yes: false, why: '', key: '' });
+});
+
+test('rib-group import policies keep their order; community definitions have none', () => {
+  const list = (order) => keysOf(`${ODD}set routing-options rib-groups r import-policy [ ${order} ]\n`);
+  assert.notDeepEqual(list('p1 p2'), list('p2 p1'));
+  const a = 'set policy-options community a members 65000:1\n';
+  const b = 'set policy-options community b members 65000:2\n';
+  assert.deepEqual(keysOf(ODD + a + b), keysOf(ODD + b + a));
+});
+
+test('the learned-route key holds everything that might change what is learned', () => {
+  const base = 'set protocols ospf area 0.0.0.0 interface ge-0/0/1.0\n';
+  const key = (more) => small(base + more).learnsRoutes.key;
+  const first = key('');
+  for (const line of [
+    'interfaces ge-0/0/1 unit 0 family iso address 49.0001.0100.0100.0001.00', 'interfaces ge-0/0/1 mtu 9000', 'interfaces ge-0/0/1 unit 0 vlan-id 7',
+    'security authentication-key-chains key-chain k key 1 secret x', 'security ike gateway g address 192.0.2.7', 'security ipsec vpn v establish-tunnels immediately',
+    'firewall family inet filter protect term t then discard', 'interfaces lo0 unit 0 family inet filter input protect',
+    'routing-options static route 10.5.0.0/16 next-hop 203.0.113.1', 'policy-options policy-statement description then reject',
+    'system services dhcp-local-server group g interface ge-0/0/1.0', 'chassis aggregated-devices ethernet device-count 2',
+    'security policies from-zone junos-host to-zone trust policy h then deny',
+    'security policies global policy h match to-zone junos-host',
+  ]) assert.notEqual(key(`set ${line}\n`), first, line);
+  for (const line of ['interfaces ge-0/0/1 description uplink', 'interfaces ge-0/0/1 unit 0 description uplink', 'routing-options traceoptions flag all',
+    'security ike traceoptions flag all']) assert.equal(key(`set ${line}\n`), first, line);
+  // A junos-host policy reads the address books.
+  const host = 'set security policies from-zone junos-host to-zone trust policy h match source-address a\n';
+  assert.notEqual(key(`${host}set security address-book global address a 10.0.7.0/24\n`), key(`${host}set security address-book global address a 10.0.8.0/24\n`));
+  // A group that is otherwise harmless still counts for what it says about DHCP.
+  const grouped = (value) => `set groups m system services dhcp-local-server group g interface ${value}\nset apply-groups m\n`;
+  assert.notEqual(key(grouped('ge-0/0/1.0')), key(grouped('ge-0/0/2.0')));
+});
+
+/** Every outcome a packet can have over the order questions, with the given applications detected. */
+const orderOutcomes = (text, destinationPort, apps) => {
+  const firewall = small(text);
+  const linkIds = new Map(firewall.links.map((link, id) => [link.name, id]));
+  const kinds = new Set();
+  for (let bits = 0; bits < 16; bits++) {
+    const conditions = new Map(apps.map((app) => [`rule ${app}`, true]));
+    for (let i = 0; i < 4; i++) conditions.set(`rule srx:policy order ${i + 1}`, Boolean(bits & (1 << i)));
+    kinds.add(outcomeOf(firewall, 'left', linkIds, {
+      ingress: linkIds.get('ge-0/0/1.0'), egress: 0, family: 4, protocol: 6, source: parseIp('10.0.1.5').value, sourcePort: 40000,
+      destination: parseIp('198.51.100.7').value, destinationPort, conditions,
+    }).outcome.kind);
+  }
+  return [...kinds].sort().join();
+};
+
+test('policy order: what is not settled has both outcomes, and policies of one kind keep their places', () => {
+  const rule = (name, action, match, from = 'trust') => {
+    const head = from === 'global' ? `set security policies global policy ${name}` : `set security policies from-zone trust to-zone untrust policy ${name}`;
+    return `${head} match source-address any destination-address any ${match}\n${head} then ${action}\n`;
+  };
+  const ssh = 'application any dynamic-application junos:SSH';
+  const any = 'application any dynamic-application any';
+  const route = 'set routing-options static route 198.51.100.0/24 next-hop 203.0.113.1\n';
+  // Traditional before unified, or as written.
+  const written = route + rule('block', 'deny', 'application any dynamic-application junos:FACEBOOK') + rule('all', 'permit', 'application any');
+  assert.equal(orderOutcomes(written, 443, ['srx:app:junos:FACEBOOK']), 'drop,forward');
+  assert.equal(orderOutcomes(written, 443, []), 'forward');
+  // "any" as traditional or as unified.
+  const wildcard = route + rule('a', 'permit', any) + rule('t', 'deny', 'application any');
+  assert.equal(orderOutcomes(wildcard, 80, []), 'drop,forward');
+  // Zone pair before or after global: SSH is denied before it is permitted, whatever the order.
+  const zones = route + rule('no', 'deny', ssh) + rule('yes', 'permit', ssh) + rule('web', 'permit', 'application junos-https', 'global');
+  assert.equal(orderOutcomes(zones, 22, ['app:ssh']), 'drop');
+  assert.equal(orderOutcomes(zones, 443, ['app:ssh']), 'drop,forward');
+  // Where no order could matter, the rules are written once.
+  const settled = small(route + rule('a', 'permit', ssh) + rule('t', 'permit', 'application any'));
+  assert.deepEqual(rulesOf(settled).map((each) => each.name), ['trust to untrust/t', 'trust to untrust/a']);
+  // "drop-untranslated" is part of the effect.
+  const effect = small(route + rule('a', 'permit', any) + rule('t', 'permit destination-address drop-untranslated', 'application any'));
+  assert.ok(rulesOf(effect).some((each) => each.match.conditions.flat().some((one) => one.key === 'srx:policy order 1')));
 });

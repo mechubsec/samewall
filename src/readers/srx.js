@@ -175,7 +175,7 @@ function setStatements(lines) {
     const line = index + 1;
     const text = raw.replace(PROMPT, '').trim();
     if (NOISE.test(text) || text.startsWith('#')) return;
-    const words = text.match(/"(?:[^"\\]|\\.)*"|\[|\]|[^\s[\]"]+|"/g) ?? [];
+    const words = text.match(/"(?:[^"\\]|\\.)*"|<[^<>\s;{}"]*>|\[|\]|[^\s[\]"]+|"/g) ?? [];
     const verb = words.shift();
     if (EDIT_VERBS.has(verb)) throw new ReaderError(`Line ${line} is a "${verb}" command. Paste the output of "show configuration", not the commands that change it.`);
     const expanded = words.includes('"') ? null : expandLists(words);
@@ -203,7 +203,7 @@ function curlyStatements(lines) {
     const text = raw.replace(PROMPT, '');
     return NOISE.test(text) ? '' : text;
   }).join('\n');
-  const lexer = /\/\*[\s\S]*?\*\/|#[^\n]*|"(?:[^"\\\n]|\\.)*"|[{}[\];]|\n|[^\s{}[\];"]+|"/g;
+  const lexer = /\/\*[\s\S]*?\*\/|#[^\n]*|"(?:[^"\\\n]|\\.)*"|<[^<>\s;{}"]*>|[{}[\];]|\n|[^\s{}[\];"]+|"/g;
   const statements = [];
   const bad = [];
   const stack = [];
@@ -310,7 +310,9 @@ const newModel = () => ({
 });
 
 // The place is the whole statement path: in curly form the line alone does not say which rule it sits in.
-const lost = (context, scope) => context.model.outside.push({ line: context.line, text: context.text, place: context.tokens.join(' '), scope });
+const lost = (context, scope) => context.model.outside.push({
+  line: context.line, text: context.unexpanded ? `${context.text} ${ADVICE}` : context.text, place: context.tokens.join(' '), scope,
+});
 const spoil = (context, object) => object.broken.push({ line: context.line, text: context.text });
 const note = (context, what) => entry(context.model.notCompared, what, () => new Set()).add(context.line);
 
@@ -318,7 +320,8 @@ function addInterface(context, tokens) {
   const { model, line } = context;
   const [rawName, ...rest] = tokens;
   if (rawName === 'traceoptions') return;
-  if (rawName === 'interface-range') return lost(context, 'links');
+  // inherit() has already copied a simple range to its ports.
+  if (rawName === 'interface-range') return context.unexpanded ? lost(context, 'links') : undefined;
   const unit = rest[0] === 'unit' ? rest[1] : null;
   const name = unit === null ? rawName : `${rawName}.${unit}`;
   const [key, ...args] = unit === null ? rest : rest.slice(2);
@@ -440,7 +443,7 @@ const newRule = () => ({ match: new Map(), flags: new Set(), action: null, sched
 
 /** The body of a policy, after its name. One statement may carry several criteria. */
 function addPolicyBody(context, rule, tokens) {
-  rule.lines.push(context.line);
+  if (!rule.lines.includes(context.line)) rule.lines.push(context.line);
   rule.texts.push(context.tokens.join(' '));
   let at = 0;
   let section = null;
@@ -477,7 +480,8 @@ function addPolicy(context, tokens) {
   const [first, ...rest] = tokens;
   if (first === 'from-zone' && rest[1] === 'to-zone' && rest[3] === 'policy' && rest[4] !== undefined) {
     const [from, , to, , name, ...body] = rest;
-    if (from === 'junos-host' || to === 'junos-host') return note(context, 'traffic to the firewall itself (junos-host policies)');
+    if (from === 'junos-host') return note(context, 'traffic from the firewall itself (junos-host policies)');
+    if (to === 'junos-host') return note(context, 'traffic to the firewall itself (junos-host policies)');
     if (from === 'any' || to === 'any') return lost(context, 'policy');
     const pair = entry(model.pairs, `${from} ${to}`, () => ({ from, to, rules: new Map() }));
     return addPolicyBody(context, entry(pair.rules, name, newRule), body);
@@ -486,6 +490,10 @@ function addPolicy(context, tokens) {
   if (first === 'default-policy' && (rest[0] === 'permit-all' || rest[0] === 'deny-all') && rest.length === 1) {
     model.defaultAction = rest[0] === 'permit-all' ? 'permit' : 'drop';
     return;
+  }
+  // Streaming what a zone pair's sessions look like to a service is inspection: it decides nothing here.
+  if (first === 'from-zone' && rest[1] === 'to-zone' && rest[3] === 'application-services' && rest[4] === 'security-metadata-streaming-policy' && rest.length === 6) {
+    return note(context, `inspection: metadata streaming from ${rest[0]} to ${rest[2]}`);
   }
   if (['policy-rematch', 'stats', 'traceoptions', 'pre-id-default-policy'].includes(first)) return;
   lost(context, 'policy');
@@ -666,7 +674,7 @@ function addNat(context, tokens) {
   }
   if (key !== 'rule' || args[0] === undefined) return lost(context, 'nat');
   const rule = entry(ruleSet.rules, args[0], () => ({ match: new Map(), then: {}, lines: [], texts: [], broken: [] }));
-  rule.lines.push(line);
+  if (!rule.lines.includes(line)) rule.lines.push(line);
   rule.texts.push(context.tokens.join(' '));
   const [part, ...body] = args.slice(1);
   if (part === undefined || part === 'description') return;
@@ -729,8 +737,9 @@ function addRoute(context, instance, family, tokens) {
   const prefix = parsePrefix(destination);
   if (!prefix || (prefix.family === 4) !== (family === 'inet')) return lost(context, 'routes');
   let target = model.routes.find((known) => known.instance === instance && known.prefix.family === prefix.family && known.prefix.value === prefix.value && known.prefix.length === prefix.length);
-  if (!target) model.routes.push(target = { instance, prefix, preference: 5, hops: new Map(), drop: false, lines: [], text: context.text });
+  if (!target) model.routes.push(target = { instance, prefix, preference: 5, hops: new Map(), drop: false, lines: [], text: context.text, said: [] });
   target.lines.push(line);
+  target.said.push(context.tokens.join(' '));
   const hop = (name) => entry(target.hops, name, () => ({ preference: null, via: null }));
   let at = 0;
   while (at < rest.length) {
@@ -805,14 +814,16 @@ const harmlessGroup = (groups, name) => {
     || (tokens[2] === 'interfaces' && MANAGEMENT_PORT.test(tokens[3] ?? '')));
 };
 
-function addStatement(context, tokens, groups) {
+/** Statements that carry routes from one routing table to another. */
+const LEAKS = words('next-table rib-group rib-groups instance-import instance-export import-rib');
+
+function addStatement(context, tokens) {
   const { model, line } = context;
   const [top, ...rest] = tokens;
   if (top === 'groups') return;
-  if (directive(tokens, 'apply-groups') || directive(tokens, 'apply-groups-except')) {
-    if (!harmlessGroup(groups, tokens.at(-1))) lost(context, 'policy');
-    return;
-  }
+  if (['routing-options', 'routing-instances', 'protocols'].includes(top) && tokens.some((word) => LEAKS.has(word))) lost(context, 'routes');
+  // inherit() has already applied the group.
+  if (isDirective(tokens)) return context.unexpanded ? lost(context, 'policy') : undefined;
   if (tokens.includes('apply-macro')) return;
   if (top === 'security') return addSecurity(context, rest);
   if (top === 'interfaces') return rest.length ? addInterface(context, rest) : undefined;
@@ -891,7 +902,298 @@ function scheduleCondition(state, name, body, lines) {
   return condition(`srx:schedule:${state.model.timeZone} ${[...body].sort().join('; ')}`, `schedule ${name}`, lines);
 }
 
+// ---------------------------------------------------------------- inheritance
+
+/** Choices of which a statement holds one. */
+const EXCLUSIVE = [words('permit deny reject'), words('next-hop discard reject next-table qualified-next-hop receive'),
+  words('off pool interface prefix prefix-name nptv6-prefix inet'), words('permit-all deny-all')];
+
+/** True when the token at `at` stands where one of several choices goes. */
+const choiceAt = (tokens, at) => ['then', 'source-nat', 'destination-nat', 'static-nat', 'default-policy'].includes(tokens[at - 1]) || tokens[at - 2] === 'route';
+
+const ADVICE = '-- export with "show configuration | display inheritance | no-more"';
+
+const prefixKey = (tokens, length) => tokens.slice(0, length).join('\u0000');
+
+/** What the config holds: for every path, which words follow it and who put them there. */
+function newTree() {
+  const next = new Map();
+  const whole = new Set();
+  return {
+    next,
+    has: (tokens) => whole.has(prefixKey(tokens, tokens.length)),
+    add(tokens, origin) {
+      whole.add(prefixKey(tokens, tokens.length));
+      tokens.forEach((word, i) => entry(entry(next, prefixKey(tokens, i), () => new Map()), word, () => new Set()).add(origin));
+    },
+    /** The words after a path that someone other than `origin` put there. */
+    others(tokens, length, origin) {
+      return [...(next.get(prefixKey(tokens, length)) ?? [])].filter(([, origins]) => origins.size > 1 || !origins.has(origin)).map(([word]) => word);
+    },
+  };
+}
+
+/** True when the last token names one entry of a list, so that an entry from a group stands beside the others. */
+function isListEntry(tokens) {
+  const [a, b, c, d] = tokens;
+  const [before3, before2, before] = tokens.slice(-4);
+  if (['address', 'address-set', 'application', 'application-set'].includes(before) && ['address-set', 'application-set'].includes(before3)) return true;
+  if (before === 'qualified-next-hop') return true;
+  if (a === 'interfaces') return before === 'address' && (before2 === 'inet' || before2 === 'inet6');
+  if (a === 'routing-instances') return tokens.length === 4 && c === 'interface';
+  if (a === 'policy-options') return tokens.length === 4 && b === 'prefix-list';
+  if (a !== 'security') return false;
+  if (b === 'nat') return c === 'source' && d === 'pool' && before === 'address';
+  if (b !== 'zones') return false;
+  if (before === 'interfaces') return before3 === 'security-zone';
+  return (before === 'system-services' || before === 'protocols') && before2 === 'host-inbound-traffic';
+}
+
+/** Whether adding an inherited statement is certain to mean what Junos means by it. */
+function certain(tree, tokens, origin) {
+  const last = tokens.length - 1;
+  // The place a statement's own value goes must be empty, except where each word is a thing of its own.
+  const flag = tokens[last] === 'count' || tokens[last - 1] === 'log';
+  if (!isListEntry(tokens) && !flag && tree.others(tokens, last, origin).some((word) => word !== tokens[last])) return false;
+  if (tokens.some((word, at) => choiceAt(tokens, at) && EXCLUSIVE.some((choices) => choices.has(word)
+    && tree.others(tokens, at, origin).some((other) => other !== word && choices.has(other))))) return false;
+  // An address has one value, however it is written.
+  const address = tokens.includes('address-book') ? tokens.indexOf('address', tokens.indexOf('address-book') + 1) : -1;
+  if (address >= 0 && tree.others(tokens, address + 2, origin).length) return false;
+  // A group's primary address must not take the place of one the config itself marks.
+  if (tokens[0] === 'interfaces' && tokens[last] === 'primary'
+    && [...(tree.next.get(prefixKey(tokens, last - 1))?.keys() ?? [])].some((address) => tree.others([...tokens.slice(0, last - 1), address], last, origin).includes('primary'))) return false;
+  // Where a new term would go among the terms already there is not known.
+  const term = tokens.indexOf('term');
+  if ((tokens[0] === 'firewall' || tokens[0] === 'policy-options') && term >= 0
+    && !tree.next.has(prefixKey(tokens, term + 2)) && tree.others(tokens, term + 1, origin).length) return false;
+  // Where a new policy or NAT rule would go in the order is not known.
+  if (tokens[0] !== 'security' || (tokens[1] !== 'policies' && tokens[1] !== 'nat')) return true;
+  const rule = tokens.indexOf(tokens[1] === 'nat' ? 'rule' : 'policy', 2);
+  return rule < 0 || tree.next.has(prefixKey(tokens, rule + 2));
+}
+
+/** A name pattern such as `<*>` or `<ge-*>` as a regular expression, or null when it is more than * and ?. */
+function patternOf(word) {
+  const inner = word.slice(1, -1);
+  if (/[[\]{}]/.test(inner)) return null;
+  return new RegExp(`^${inner.replace(/[.+^$()|\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`);
+}
+
+const isPattern = (word) => word.startsWith('<') && word.endsWith('>');
+
+/** Where a group's statement lands when the group is applied at `path`: none, one or several places; null if not certain. */
+function landing(tree, path, body) {
+  if (body.length <= path.length) return [];
+  let places = [[]];
+  for (const [i, word] of body.entries()) {
+    const pattern = isPattern(word) ? patternOf(word) : undefined;
+    if (pattern === null) return null;
+    if (i < path.length) {
+      if (pattern ? !pattern.test(path[i]) : word !== path[i]) return [];
+      places = places.map((place) => [...place, path[i]]);
+      continue;
+    }
+    // A pattern beyond the apply point only fills in what is there; it creates nothing.
+    places = places.flatMap((place) => (pattern
+      ? [...(tree.next.get(prefixKey(place, place.length))?.keys() ?? [])].filter((name) => pattern.test(name)).map((name) => [...place, name])
+      : [[...place, word]]));
+  }
+  return places;
+}
+
+const isDirective = (tokens) => directive(tokens, 'apply-groups') || directive(tokens, 'apply-groups-except');
+
+const MAX_POINTS = 1000;
+
+/** The ports of a simple interface-range, or null. */
+function rangeMembers(statements) {
+  const members = [];
+  for (const { tokens } of statements) {
+    const [, , , key, first, to, last, extra] = tokens;
+    if (key === 'member' && first !== undefined && to === undefined && !/[[\]*?<>]/.test(first)) members.push(first);
+    else if (key === 'member-range') {
+      const from = /^(\D+-\d+\/\d+\/)(\d+)$/.exec(first ?? '');
+      const upTo = /^(\D+-\d+\/\d+\/)(\d+)$/.exec(last ?? '');
+      if (to !== 'to' || extra !== undefined || !from || !upTo || from[1] !== upTo[1] || Number(upTo[2]) < Number(from[2]) || upTo[2] - from[2] > 200) return null;
+      for (let port = Number(from[2]); port <= Number(upTo[2]); port++) members.push(`${from[1]}${port}`);
+    } else if (key === 'member') return null;
+  }
+  return members;
+}
+
+const ATTRIBUTES = new Set([...MATCH_LISTS, ...words('source-address-name destination-address-name source-port destination-port protocol')]);
+
+/** A hand-written `match a x b y` as one statement for each attribute, so that each is weighed on its own. */
+function oneAttributeEach(statement) {
+  const { tokens } = statement;
+  const at = tokens.indexOf('match');
+  const inRule = tokens.includes('security') && (tokens[at - 2] === 'policy' || tokens[at - 2] === 'rule');
+  if (at < 0 || !inRule) return [statement];
+  const head = tokens.slice(0, at + 1);
+  const parts = [];
+  let next = at + 1;
+  while (next < tokens.length) {
+    const width = EXCLUSIONS.has(tokens[next]) ? 1 : !ATTRIBUTES.has(tokens[next]) ? 0 : tokens[next + 2] === 'to' ? 4 : 2;
+    if (!width || next + width > tokens.length) break;
+    parts.push([...head, ...tokens.slice(next, next + width)]);
+    next += width;
+  }
+  if (!parts.length) return [statement];
+  if (next < tokens.length) parts.push([...(tokens[next] === 'then' ? tokens.slice(0, at) : head), ...tokens.slice(next)]);
+  return parts.map((part) => ({ ...statement, tokens: part }));
+}
+
+/**
+ * Add what apply-groups and interface-range put into the config, where that is certain. What the config says
+ * itself always stays. A statement that could not be applied in full is marked `unexpanded`.
+ */
+function inherit(statements) {
+  const groups = new Map();
+  const ranges = new Map();
+  const except = [];
+  const points = [];
+  const tree = newTree();
+  const own = statements.filter((each) => each.tokens[0] !== 'groups');
+  for (const each of statements) if (each.tokens[0] === 'groups') entry(groups, each.tokens[1], () => []).push(each);
+  const note = (tokens, source) => {
+    const at = tokens.length - 2;
+    if (tokens[at] === 'apply-groups-except') except.push({ path: tokens.slice(0, at), group: tokens.at(-1) });
+    else points.push({ path: tokens.slice(0, at), group: tokens.at(-1), source });
+  };
+  for (const each of own) {
+    if (isDirective(each.tokens)) note(each.tokens, each);
+    else tree.add(each.tokens, '');
+    if (each.tokens[0] === 'interfaces' && each.tokens[1] === 'interface-range' && each.tokens[2] !== undefined) entry(ranges, each.tokens[2], () => []).push(each);
+  }
+
+  const added = [];
+  const failed = new Set();
+  const pointKey = ({ path, group, via = [] }) => [...path, '', group, '', ...via].join(' ');
+  const seen = new Set(points.map(pointKey));
+  const harmless = [...groups.values()].flat();
+  const add = (tokens, origin, from) => {
+    if (tree.has(tokens)) return false;
+    if (!certain(tree, tokens, origin)) { failed.add(from.source); return false; }
+    tree.add(tokens, origin);
+    const statement = { tokens, line: from.line, text: from.text };
+    added.push(statement);
+    if (tokens[0] === 'interfaces' && tokens[1] === 'interface-range') entry(ranges, tokens[2], () => []).push(statement);
+    return true;
+  };
+
+  // Groups can apply groups and fill interface ranges, so go round until nothing new turns up.
+  for (let changed = true; changed;) {
+    changed = false;
+    // What is applied deeper down takes precedence.
+    for (const point of [...points].sort((a, b) => b.path.length - a.path.length)) {
+      const { path, group, source, via = [] } = point;
+      // Each cluster node applies its own group.
+      const stands = group === '${node}' ? ['node0', 'node1'].filter((name) => groups.has(name)) : [group];
+      if (stands.length && stands.every((name) => harmlessGroup(harmless, name))) continue;
+      // Only a group that an except at, above or below this place names has to be remembered on the way down.
+      const matters = except.some((off) => off.group === group && off.path.every((word, i) => i >= path.length || word === path[i]));
+      const chain = matters && !via.includes(group) ? [...via, group].sort() : via;
+      const here = new Set([...via, group]);
+      const excluded = (tokens) => except.some((off) => here.has(off.group) && off.path.every((word, i) => word === tokens[i]));
+      if (!groups.has(group) || group.includes('${')) { failed.add(source); continue; }
+      for (const each of groups.get(group)) {
+        const body = each.tokens.slice(2);
+        const places = landing(tree, path, body);
+        if (places === null || directive(body, 'apply-groups-except')) { failed.add(source); continue; }
+        for (const tokens of places) {
+          if (directive(tokens, 'apply-groups')) {
+            const nested = { path: tokens.slice(0, -2), group: tokens.at(-1), source, via: chain };
+            const key = pointKey(nested);
+            if (excluded(nested.path) || seen.has(key)) continue;
+            // shortcut: many excepted names can still multiply the chains; past this the group counts as not applied.
+            if (points.length >= MAX_POINTS) { failed.add(source); continue; }
+            seen.add(key);
+            points.push(nested);
+            changed = true;
+          } else if (!excluded(tokens)) {
+            changed = add(tokens, `${group} at ${path.join(' ')}`, { line: each.line, text: each.text, source }) || changed;
+          }
+        }
+      }
+    }
+    for (const [name, list] of ranges) {
+      const members = rangeMembers(list);
+      if (!members) { for (const each of list) failed.add(each); continue; }
+      for (const each of list) {
+        const rest = each.tokens.slice(3);
+        if (!rest.length || rest[0] === 'member' || rest[0] === 'member-range' || isDirective(each.tokens)) continue;
+        for (const member of members) changed = add(['interfaces', member, ...rest], `range ${name}`, { line: each.line, text: each.text, source: each }) || changed;
+      }
+    }
+  }
+  return [...statements, ...added].map((each) => (failed.has(each) ? { ...each, unexpanded: true } : each));
+}
+
 // ---------------------------------------------------------------- build
+
+/** The routing instances that the interfaces of a list of {type, name} are in; every one of them for no list. */
+function instancesOf({ model }, entries) {
+  const at = (name) => model.instanceOf.get(name) ?? 'default';
+  const zoned = [...model.zones.values()].flatMap((zone) => [...zone.interfaces.keys()]).filter((name) => !MANAGEMENT_PORT.test(name));
+  if (!entries.length) return new Set(zoned.map(at));
+  return new Set(entries.flatMap(({ type, name }) => {
+    if (type === 'interface') return [at(name)];
+    if (type === 'routing-instance') return [instanceName(name)];
+    return [...(model.zones.get(name)?.interfaces.keys() ?? [])].map(at);
+  }));
+}
+
+/**
+ * One instance is read at a time, so what joins it to another, or lies wholly in others, must not just vanish.
+ * `from` and `to` are the instances at each end; `place` says where the statement sits and all it holds.
+ */
+function acrossInstances(state, { from, to, lines, what, place, scope }) {
+  const all = new Set([...from, ...to]);
+  if (!from.size || !to.size || (all.size === 1 && all.has(state.instance))) return;
+  if (all.has(state.instance)) {
+    state.firewall.notUnderstood.push({ ...state.unread({ line: lines[0], text: `${what} joins routing instance ${state.instance} to another` }, place), scope });
+    return;
+  }
+  for (const instance of all) {
+    const seen = entry(state.elsewhere, instance, () => new Set());
+    for (const line of lines) seen.add(line);
+  }
+}
+
+/** Every policy and NAT rule set, held against the routing instances of the links it names. */
+function checkInstances(state) {
+  const { model } = state;
+  const zones = (names) => names.filter((name) => name !== 'any' && name !== 'junos-host').map((name) => ({ type: 'zone', name }));
+  const policy = (name, raw, from, to, position) => acrossInstances(state, {
+    from: instancesOf(state, from), to: instancesOf(state, to), lines: raw.lines, what: `policy ${name}`, scope: 'policy',
+    // Which of two such policies comes first matters, so the position is part of the place.
+    place: `${position}\n${name}\n${[...raw.texts].sort().join('\n')}`,
+  });
+  for (const { from, to, rules } of model.pairs.values()) {
+    [...rules].forEach(([name, raw], position) => policy(name, raw, zones([from]), zones([to]), `${from} ${to} ${position}`));
+  }
+  [...model.global].forEach(([name, raw], position) => policy(name, raw,
+    zones([...(raw.match.get('from-zone') ?? [])]), zones([...(raw.match.get('to-zone') ?? [])]), `global ${position}`));
+  if (model.defaultAction === 'permit') {
+    const everywhere = instancesOf(state, []);
+    acrossInstances(state, { from: everywhere, to: everywhere, lines: [1], what: 'the default permit', scope: 'policy', place: 'default-policy permit-all' });
+  }
+  for (const [kind, { ruleSets }] of Object.entries(model.nat)) {
+    for (const set of ruleSets.values()) {
+      const rules = [...set.rules.values()];
+      if (!rules.length || !set.from.length) continue;
+      acrossInstances(state, {
+        // Without "to" (static NAT also works backwards) the other end may be anywhere.
+        from: instancesOf(state, set.from), to: instancesOf(state, set.to), lines: rules.flatMap((rule) => rule.lines),
+        what: `${kind} NAT rule set ${set.name}`, scope: 'nat', place: [kind, set.name, ...[...set.texts].sort(), ...rules.flatMap((rule) => [...rule.texts].sort())].join('\n'),
+      });
+    }
+  }
+  for (const [instance, lines] of state.elsewhere) {
+    state.firewall.notCompared.push({ what: `routing instance ${instance}, compare it on its own`, lines: [...lines].sort((a, b) => a - b) });
+  }
+}
 
 /** Two FNV-1a lanes: a short stand-in for a long text, and it works in a browser too. */
 function hash(text) {
@@ -907,10 +1209,93 @@ function hash(text) {
 const isRuleText = ({ tokens: [top, section, third, fourth] }) => top === 'security'
   && ((section === 'policies' && (third === 'from-zone' || third === 'global')) || (section === 'nat' && fourth === 'rule-set'));
 
+/** Words followed by the name of an entry whose place among its neighbours matters. */
+const ORDERED = words('policy rule term rule-set input-list output-list import export import-rib import-policy instance-import instance-export vrf-import vrf-export apply-groups apply-groups-except community');
+
+/** Numbers are places in an ordered list; everything else is compared as text. */
+function compareWords(a, b) {
+  for (let i = 0; i < a.length && i < b.length; i++) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return a.length - b.length;
+}
+
+/**
+ * Statements as one text that does not depend on the order they are written in, except between the entries of an
+ * ordered list, which stand in the order they first appear.
+ */
+function canonical(statements) {
+  const first = new Map();
+  return statements.map(({ tokens }, index) => ({
+    whole: tokens.join(' '),
+    key: tokens.map((word, i) => {
+      // `policy-options community` defines names in no order; only the actions under `then` have one.
+      if (!ORDERED.has(tokens[i - 1]) || (tokens[i - 1] === 'community' && !tokens.slice(0, i - 1).includes('then'))) return word;
+      // A community action is a verb and a name, and the two together are the entry.
+      const path = tokens.slice(0, tokens[i - 1] === 'community' ? i + 2 : i + 1).join(' ');
+      if (!first.has(path)) first.set(path, index);
+      return first.get(path);
+    }),
+  })).sort((a, b) => compareWords(a.key, b.key)).map((each) => each.whole).join('\n');
+}
+
+/** What says how the config is put together, or cannot change what is forwarded. */
+const isBookkeeping = ({ tokens }) => ['groups', 'system', 'snmp', 'chassis'].includes(tokens[0]) || isDirective(tokens)
+  || (tokens[0] === 'interfaces' && (tokens[1] === 'interface-range' || MANAGEMENT_PORT.test(tokens[1] ?? '')));
+
+/**
+ * The statements that keys are made from. Where every group and range was applied, they are left out, so that
+ * a plain export reads like a `| display inheritance` one. An apply-path may read anything, so it keeps all.
+ */
+function keyed(statements) {
+  const whole = !statements.some((each) => each.unexpanded || each.tokens.includes('apply-path'));
+  return statements.filter((each) => each.tokens[0] !== 'version' && each.tokens[1] !== 'host-name' && !(whole && isBookkeeping(each)));
+}
+
+/** Where a description or a trace setting stands, below any routing instance. The word elsewhere may be a name. */
+const QUIET = [/^interfaces \S+ (unit \S+ )?description /, /^interfaces traceoptions /, /^protocols bgp (group \S+ (neighbor \S+ )?)?description /,
+  /^protocols bgp (group \S+ (neighbor \S+ )?)?traceoptions /, /^protocols \S+ traceoptions /, /^routing-options traceoptions /, /^description /,
+  /^security (\S+ )?traceoptions /, /^security (ike|ipsec) \S+ \S+ description /, /^security zones security-zone \S+ description /];
+
+/** Whether a policy statement belongs to a policy for traffic to or from the firewall itself. */
+function hostPolicies(statements) {
+  const names = new Set(statements.filter(({ tokens }) => tokens[1] === 'policies' && tokens[2] === 'global' && tokens.includes('junos-host')).map(({ tokens }) => tokens[4]));
+  return ({ tokens }) => (tokens[2] === 'global' ? names.has(tokens[4]) : tokens[3] === 'junos-host' || tokens[5] === 'junos-host');
+}
+
+/**
+ * The statements that may decide which routes are learned: all of them, apart from those that surely cannot.
+ */
+function learningStatements(statements) {
+  const own = keyed(statements).filter(({ tokens }) => tokens[0] !== 'system' && tokens[0] !== 'chassis' && tokens[0] !== 'interfaces');
+  // keyed() leaves out what a learned route may depend on, and what stands in a group that was not expanded.
+  const inHarmless = statements.filter(({ tokens }) => tokens[0] === 'groups' && harmlessGroup(statements.filter((each) => each.tokens[0] === 'groups'), tokens[1]))
+    .map((each) => ({ ...each, tokens: each.tokens.slice(2) }));
+  // As in keyed(), a range or a group that was applied in full says nothing more.
+  const whole = !statements.some((each) => each.unexpanded || each.tokens.includes('apply-path'));
+  const rest = [...statements, ...inHarmless].filter(({ tokens }) => (tokens[0] === 'chassis' || tokens[0] === 'interfaces'
+    || (tokens[0] === 'system' && tokens[1] === 'services' && tokens[2]?.startsWith('dhcp')))
+    && !(whole && (isDirective(tokens) || tokens[1] === 'interface-range')));
+  // An apply-path fills a prefix list from anywhere in the config.
+  if (statements.some(({ tokens }) => tokens.includes('apply-path'))) return statements;
+  const host = hostPolicies(statements);
+  const reads = statements.some((each) => each.tokens[0] === 'security' && each.tokens[1] === 'policies' && host(each));
+  return [...own, ...rest].filter((each) => {
+    const [top, second, third, fourth] = each.tokens;
+    if (QUIET.some((place) => place.test(`${each.tokens.slice(top === 'routing-instances' ? 2 : 0).join(' ')} `))) return false;
+    // A management port learns nothing unless it takes its address from a server.
+    if (top === 'interfaces') return !MANAGEMENT_PORT.test(second ?? '') || each.tokens.some((word) => NEGOTIATED.has(word));
+    if (top === 'security' && second === 'policies') return (third !== 'from-zone' && third !== 'global') || host(each);
+    if (top === 'security' && second === 'nat') return false;
+    if (reads) return true;
+    if (top === 'applications' || top === 'schedulers') return false;
+    return !(top === 'security' && (second === 'address-book' || (second === 'zones' && third === 'security-zone' && each.tokens[4] === 'address-book' && fourth)));
+  });
+}
+
 /** Keys that are equal on two sides only if the statement, its rule and every definition are the same text. */
-function unreadMaker(statements) {
-  const definitions = hash(statements.filter((each) => !isRuleText(each) && each.tokens[0] !== 'version' && each.tokens[1] !== 'host-name')
-    .map((each) => each.tokens.join(' ')).sort().join('\n'));
+function unreadMaker(definitionText) {
+  const definitions = hash(definitionText);
   return ({ line, text }, place = text) => ({ line, text, shared: true, key: `srx:${hash(`${definitions}\n${place}`)}` });
 }
 
@@ -937,7 +1322,7 @@ function resolveAddress(state, books, name, into, lines, seen = new Set()) {
   const address = book.addresses.get(name);
   into.problems.push(...address.broken);
   if (address.type === 'range') into.ranges.push(address.range);
-  else if (address.type === 'fqdn') into.conditions.push(condition(`fqdn:${address.fqdn}`, `FQDN ${address.fqdn}`, lines, { assumption: true }));
+  else if (address.type === 'fqdn' && (state.usesDnsNames = true)) into.conditions.push(condition(`fqdn:${address.fqdn}`, `FQDN ${address.fqdn}`, lines, { assumption: true }));
   else if (address.type === 'wildcard') into.conditions.push(condition(`srx:wildcard:${address.wildcard}`, `wildcard address ${address.wildcard}`, lines));
   else if (!address.broken.length) into.problems.push({ line: lines[0], text: `address ${name} has no value` });
 }
@@ -1072,6 +1457,72 @@ function policyRules(state, name, raw, from, to) {
   return [{ ...rule, name: `${name} (${refused === 'none' ? 'untranslated' : 'translated'} destination)`, match: { ...rule.match, dnat: refused }, action: 'drop' }, rule];
 }
 
+/**
+ * The orders Junos may try policies in. Juniper says that a policy without a dynamic application, or with "none",
+ * ends the lookup wherever it stands ("dynamic-application (Security Policies)"), other material that policies are
+ * tried as written. Where "any" stands, and whether a zone pair's policies for applications come before a global
+ * policy without one, is not said. The last one is the order without a condition.
+ */
+const ORDERS = [
+  { label: 'the policies are tried as written', written: true },
+  { label: '"any" counts as an application, global policies without one come before zone policies for applications', anyEndsLookup: false, globalFirst: true },
+  { label: '"any" counts as no application, global policies without one come before zone policies for applications', anyEndsLookup: true, globalFirst: true },
+  { label: '"any" counts as no application, zone policies come before global ones', anyEndsLookup: true, globalFirst: false },
+  { label: '', anyEndsLookup: false, globalFirst: false },
+];
+
+const isUnified = (raw) => raw.match.has('dynamic-application') && !raw.match.get('dynamic-application').has('none');
+
+/** The policies, given as written (zone pairs, then global), in one of the orders. Each kind keeps its own order. */
+function ordered(entries, { written, anyEndsLookup, globalFirst }) {
+  if (written) return entries;
+  const rank = ({ raw, global }) => {
+    const unified = isUnified(raw) && !(anyEndsLookup && raw.match.get('dynamic-application').has('any'));
+    if (global) return unified ? 3 : globalFirst ? 1 : 2;
+    return unified ? (globalFirst ? 2 : 1) : 0;
+  };
+  return [...entries].sort((a, b) => rank(a) - rank(b));
+}
+
+/** What a policy does with a session. An unread one could do anything, so it is like no other. */
+function effectOf({ raw, made }) {
+  if (made.some((each) => each.unread.length)) return made[0].name;
+  const then = raw.texts.flatMap((text) => (text.includes(' then ') ? [text.slice(text.indexOf(' then ') + 6)] : []));
+  return JSON.stringify([raw.action, ...then.filter((each) => !/^(log|count)\b/.test(each)).sort()]);
+}
+
+// Addresses and services are not weighed: two policies for the same zones are taken to overlap.
+const sharesZone = (a, b) => a === null || b === null || [...a].some((zone) => b.has(zone));
+
+/** Whether an order can decide anything differently from the one without a condition. */
+function orderMatters(entries) {
+  const places = ORDERS.map((order) => new Map(ordered(entries, order).map((each, place) => [each, place])));
+  const usual = places.at(-1);
+  const effects = new Map(entries.map((each) => [each, effectOf(each)]));
+  // Policies without a dynamic application keep their order among themselves in every order.
+  return entries.some((one) => isUnified(one.raw) && entries.some((other) => effects.get(one) !== effects.get(other)
+    && sharesZone(one.from, other.from) && sharesZone(one.to, other.to)
+    && places.some((place) => (place.get(one) < place.get(other)) !== (usual.get(one) < usual.get(other)))));
+}
+
+/**
+ * The rules of the policies. Where the order is not settled and matters, every order is written out in turn, each
+ * under a condition that both sides share, so that first match follows exactly one of them.
+ */
+function inPolicyOrder(entries) {
+  const usual = ordered(entries, ORDERS.at(-1)).flatMap((each) => each.made);
+  if (!orderMatters(entries)) return usual;
+  const copies = ORDERS.slice(0, -1).flatMap((order, i) => ordered(entries, order).flatMap((each) => each.made.map((rule) => ({
+    ...rule,
+    name: `${rule.name} (policy order ${i + 1})`,
+    match: {
+      ...rule.match,
+      conditions: [...rule.match.conditions, [condition(`srx:policy order ${i + 1}`, `Junos policy order is not settled; here ${order.label}`, rule.lines)]],
+    },
+  }))));
+  return [...copies, ...usual];
+}
+
 const CONTEXT_RANK = ['interface', 'zone', 'routing-instance'];
 const rankOf = (entries) => (entries.length ? Math.min(...entries.map((each) => CONTEXT_RANK.indexOf(each.type))) : CONTEXT_RANK.length);
 
@@ -1100,7 +1551,7 @@ function fallThrough(state, sets, current) {
   let pieces = [{ in: current.in, out: current.out, conditions: [] }];
   for (const other of sets) {
     if (other.rank >= current.rank || !other.set.rules.size) continue;
-    const text = [other, current].flatMap(({ set }) => [set.name, ...set.texts, ...[...set.rules.values()].flatMap((rule) => rule.texts)]);
+    const text = [other, current].flatMap(({ set }) => [set.name, ...[...set.texts].sort(), ...[...set.rules.values()].flatMap((rule) => [...rule.texts].sort())]);
     const { key } = state.unread({ line: 0, text: '' }, `fall-through ${text.join('\n')}`);
     const extra = [condition(`srx:nat-fallthrough:${key}`, `a less specific NAT rule set (${current.set.name}) is still tried after ${other.set.name}`, [])];
     pieces = pieces.flatMap((piece) => {
@@ -1215,6 +1666,11 @@ function poolTranslation(state, raw, match, problems) {
 
 function buildNat(state) {
   const { firewall } = state;
+  for (const set of state.model.nat.source.ruleSets.values()) {
+    if (!set.from.some((each) => each.type === 'zone' && each.name === 'junos-host')) continue;
+    const lines = [...set.from, ...set.to].map((each) => each.line).concat([...set.rules.values()].flatMap((rule) => rule.lines));
+    firewall.notCompared.push({ what: 'traffic from the firewall itself (source NAT from junos-host)', lines: [...new Set(lines)].sort((a, b) => a - b) });
+  }
   const names = new Set();
   const unique = (name, kind) => {
     const chosen = names.has(name) ? `${name} (${kind})` : name;
@@ -1347,7 +1803,7 @@ function buildLinks(state) {
 
 function buildRoutes(state) {
   const { model, firewall } = state;
-  const unknown = (route, text) => firewall.notUnderstood.push({ ...state.unread({ line: route.lines[0], text: `${text}: ${route.text}` }), scope: 'routes' });
+  const unknown = (route, text) => firewall.notUnderstood.push({ ...state.unread({ line: route.lines[0], text: `${text}: ${route.text}` }, `${text}: ${[...route.said].sort().join('\n')}`), scope: 'routes' });
   const connected = (address) => firewall.links.find((link) => link.enabled && link.addresses.some((prefix) => inside(prefix, address.family, address.value)));
   for (const route of model.routes.filter((each) => each.instance === state.instance)) {
     const { prefix, lines } = route;
@@ -1455,20 +1911,21 @@ function selectContext(statements, context) {
 export function readSrx(text, { context } = {}) {
   const parsed = statementsOf(String(text).replace(/^\uFEFF/, ''));
   if (parsed.truncated) throw new ReaderError('This config is cut off: a { block is never closed.');
-  const { statements, instance } = selectContext(parsed.statements, context);
+  const { statements, instance } = selectContext(inherit(parsed.statements.flatMap(oneAttributeEach)), context);
   const model = newModel();
-  const groups = statements.filter((each) => each.tokens[0] === 'groups');
-  for (const { tokens, line, text: source } of statements) addStatement({ model, line, text: source, tokens }, tokens, groups);
+  for (const { tokens, line, text: source, unexpanded } of statements) addStatement({ model, line, text: source, tokens, unexpanded }, tokens);
   if (![...model.zones.values()].some((zone) => zone.interfaces.size)) {
     throw new ReaderError('No security zone with an interface was found. Paste the whole output of "show configuration".');
   }
 
   const firewall = newFirewall('srx');
   firewall.name = model.name;
-  const unread = unreadMaker(statements);
-  const digest = (start) => hash(statements.filter((each) => each.tokens.join(' ').startsWith(start)).map((each) => each.tokens.join(' ')).sort().join('\n'));
+  const defining = keyed(statements);
+  const definitionText = canonical(defining.filter((each) => !isRuleText(each)));
+  const unread = unreadMaker(definitionText);
+  const digest = (start) => hash(canonical(defining.filter((each) => each.tokens.join(' ').startsWith(start))));
   const state = {
-    model, firewall, unread, instance, links: [], everything: statements.map((each) => each.tokens.join(' ')).join('\n'),
+    model, firewall, unread, instance, links: [], elsewhere: new Map(), everything: canonical(defining),
     feedDefinitions: digest('security dynamic-address'),
     categoryDefinitions: `${digest('security utm')}:${digest('security content-security')}`,
     profileDefinitions: digest('services user-identification'),
@@ -1483,6 +1940,7 @@ export function readSrx(text, { context } = {}) {
   buildLinks(state);
   buildRoutes(state);
   buildSelectorRoutes(state);
+  checkInstances(state);
   state.forwardsV6 = model.inet6 !== 'drop' && firewall.links.some((link) => link.addresses.some((each) => each.family === 6));
   buildNat(state);
   // The model cannot say "translates to something unknown", so an unread NAT rule also blocks "same" from outside.
@@ -1499,24 +1957,32 @@ export function readSrx(text, { context } = {}) {
   state.fromZones = (criteria) => named(criteria, 'from-zone');
   state.toZones = (criteria) => named(criteria, 'to-zone');
 
-  // Within one context, rules that match a dynamic application come last.
-  const ordered = (rules) => [...rules].sort(([, a], [, b]) => Number(a.match.has('dynamic-application')) - Number(b.match.has('dynamic-application')));
   const rules = [];
   const first = ipv6Rule(state);
   if (first) rules.push(first);
+  const entries = [];
   for (const { from, to, rules: list } of model.pairs.values()) {
     checkZones(state, [from, to], list.values().next().value.lines[0], 'policy');
-    for (const [name, raw] of ordered(list)) rules.push(...policyRules(state, `${from} to ${to}/${name}`, raw, from, to));
+    for (const [name, raw] of list) {
+      entries.push({ raw, global: false, from: new Set([from]), to: new Set([to]), made: policyRules(state, `${from} to ${to}/${name}`, raw, from, to) });
+    }
   }
-  for (const [name, raw] of ordered(model.global)) {
+  const zonesIn = (raw, field) => (!raw.match.has(field) || raw.match.get(field).has('any') ? null : raw.match.get(field));
+  for (const [name, raw] of model.global) {
     const toZones = [...(raw.match.get('to-zone') ?? [])];
     if (toZones.length && toZones.every((zone) => zone === 'junos-host')) {
       firewall.notCompared.push({ what: 'traffic to the firewall itself (junos-host policies)', lines: raw.lines });
       continue;
     }
-    checkZones(state, [...(raw.match.get('from-zone') ?? []), ...(raw.match.get('to-zone') ?? [])], raw.lines[0], 'policy');
-    rules.push(...policyRules(state, `global/${name}`, raw, null, null));
+    const fromZones = [...(raw.match.get('from-zone') ?? [])];
+    if (fromZones.length && fromZones.every((zone) => zone === 'junos-host')) {
+      firewall.notCompared.push({ what: 'traffic from the firewall itself (junos-host policies)', lines: raw.lines });
+      continue;
+    }
+    checkZones(state, [...fromZones, ...toZones], raw.lines[0], 'policy');
+    entries.push({ raw, global: true, from: zonesIn(raw, 'from-zone'), to: zonesIn(raw, 'to-zone'), made: policyRules(state, `global/${name}`, raw, null, null) });
   }
+  rules.push(...inPolicyOrder(entries));
   // Interfaces outside every zone forward nothing, whatever the default policy says.
   const zoned = zoneLinks(state, everyZone);
   const otherwise = [{ in: 'any', out: 'any', action: 'drop' }];
@@ -1530,16 +1996,24 @@ export function readSrx(text, { context } = {}) {
   firewall.stages.push({ rules, otherwise });
   buildFilters(state, statements);
   noteProxyArp(state);
+  const resolvers = statements.filter(({ tokens }) => {
+    const at = tokens[0] === 'groups' ? 2 : 0;
+    return tokens[at] === 'system' && (tokens[at + 1] === 'name-server' || tokens[at + 1] === 'static-host-mapping');
+  });
+  if (state.usesDnsNames && resolvers.length) {
+    firewall.notCompared.push({ what: 'name resolution (name servers, static-host-mapping), which decides what a DNS name address matches', lines: resolvers.map((each) => each.line) });
+  }
   if (model.scheduleLines.length) {
     firewall.notCompared.push({ what: 'the clock and time zone, which decide when schedules apply', lines: model.timeZoneLines.length ? model.timeZoneLines : model.scheduleLines });
   }
 
   const dynamic = [...new Set(model.dynamic)];
-  if (dynamic.length) firewall.learnsRoutes = { yes: true, why: dynamic.join(', ') };
+  const learnedKey = dynamic.length ? `srx:${hash(canonical(learningStatements(statements)))}` : '';
+  firewall.learnsRoutes = { yes: dynamic.length > 0, why: dynamic.join(', '), key: learnedKey };
   if (model.steering.length) {
     firewall.steersTraffic = {
       yes: true, why: 'filter-based or application-based forwarding', lines: model.steering.map((each) => each.line),
-      key: `srx:${hash(statements.filter((each) => !isRuleText(each)).map((each) => each.tokens.join(' ')).sort().join('\n'))}`,
+      key: `srx:${hash(definitionText)}`,
     };
   }
   for (const [what, lines] of model.notCompared) firewall.notCompared.push({ what, lines: [...lines] });
