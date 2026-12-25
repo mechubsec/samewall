@@ -139,10 +139,10 @@ for (const sample of srxSamples) {
         ? `through ${out.egress} to ${out.destIp}:${protocol === 'icmp' ? '-' : out.destPort} from ${out.sourceIp}`
         : walked.verdict;
       const mine = ourAnswer(firewall, names, family, packet, outcome);
-      // Host-inbound traffic is outside what samewall compares.
       // samewall does not compare traffic that leaves by the link it came in on.
       if (mine === 'same-link' && theirAnswer === 'dropped') tally.sameLink++;
-      else if (mine === 'host' && theirAnswer === 'dropped' && /host-inbound/i.test(JSON.stringify(walked.steps))) tally.hostInbound++;
+      // Nor what becomes of traffic for the firewall itself: packetwalk also drops it on an unzoned or wrong-version link.
+      else if (mine === 'host' && theirAnswer === 'dropped') tally.hostInbound++;
       else if (mine === theirAnswer) tally.agreed++;
       else {
         const kind = `packetwalk "${walked.verdict}", samewall "${mine.split(' ')[0]}": ${walked.summary}`;
@@ -153,7 +153,7 @@ for (const sample of srxSamples) {
   }
   const total = [...differences.values()].reduce((sum, each) => sum + each.count, 0);
   disagreements += total;
-  console.log(`  ${sample.name}: ${tally.agreed} agree, ${total} disagree, ${tally.unknown} not settled by one of the two, ${tally.hostInbound} host-inbound and ${tally.sameLink} same-link (not compared)`);
+  console.log(`  ${sample.name}: ${tally.agreed} agree, ${total} disagree, ${tally.unknown} not settled by one of the two, ${tally.hostInbound} for the firewall itself and ${tally.sameLink} same-link (not compared)`);
   for (const [kind, { count, input, mine, theirAnswer }] of [...differences].slice(0, 8)) {
     console.log(`    ${count}× ${kind}\n       ${JSON.stringify(input)}\n       samewall: ${mine}\n       packetwalk: ${theirAnswer}`);
   }
