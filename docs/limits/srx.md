@@ -30,6 +30,12 @@ What the reader does not judge, or judges on weaker evidence. Unless said above,
 One instance is compared at a time. A policy, NAT rule set or route-sharing statement that joins it to another is listed as not
 understood, and counts only when it differs between the two configs. Policies wholly in other instances are listed as not compared.
 
+## Not compared
+
+- `security flow` settings, apart from `aging`, `tcp-initial-timeout` and `time-wait-state`: some decide whether a packet passes,
+  such as `allow-dns-reply` and `tcp-session no-syn-check`. They are listed, and `drop-matching-*` is not understood.
+- `security alg` settings.
+
 ## Assumptions
 
 - The port and VLAN a link hangs on are compared as text (for an `irb`, its VLAN, that VLAN's ports and their layer 2

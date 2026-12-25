@@ -305,7 +305,7 @@ const words = (text) => new Set(text.split(' '));
 
 // Top level sections with no effect on which packets are forwarded where.
 const TOP_IGNORED = words('version groups system chassis snmp forwarding-options policy-options class-of-service firewall access event-options poe vlans switch-options ethernet-switching-options virtual-chassis wlan accounting-options smtp multi-chassis bridge-domains schedulers protocols');
-const SECURITY_IGNORED = words('application-firewall application-tracking idp utm ike pki log certificates authentication-key-chains dynamic-address dynamic-application dynamic-vpn flow gprs intelligence intrusion-prevention ssh-known-hosts tcp-encap traceoptions user-identification advanced-anti-malware metadata-streaming forwarding-process resource-manager analysis datapath-debug macsec security-intelligence anti-virus content-security web-filtering cloud ngfw remote-access packet-capture screen');
+const SECURITY_IGNORED = words('application-firewall application-tracking idp utm ike pki log certificates authentication-key-chains dynamic-address dynamic-application dynamic-vpn gprs intelligence intrusion-prevention ssh-known-hosts tcp-encap traceoptions user-identification advanced-anti-malware metadata-streaming forwarding-process resource-manager analysis datapath-debug macsec security-intelligence anti-virus content-security web-filtering cloud ngfw remote-access packet-capture screen');
 const INTERFACE_IGNORED = words('description mtu vlan-tagging flexible-vlan-tagging native-vlan-id encapsulation gigether-options ether-options redundant-ether-options fabric-options aggregated-ether-options optics-options serial-options t1-options dsl-options cellular-options poe speed link-mode duplex auto-negotiation no-auto-negotiation per-unit-scheduler hierarchical-scheduler traps no-traps framing hold-time');
 const UNIT_IGNORED = words('description vlan-id vlan-tags traps no-traps bandwidth encapsulation point-to-point multipoint accept-source-mac per-session-scheduler hold-time proxy-arp arp-resp inner-vlan-id vlan-id-list');
 const FAMILY_IGNORED = words('mtu sampling no-redirects tcp-mss accounting no-neighbor-learn dad-disable nd6-stale-time dad-attempts');
@@ -757,6 +757,11 @@ function addSecurity(context, tokens) {
     return;
   }
   if (section === 'flow' && rest.some((word) => word.startsWith('drop-matching-'))) return lost(context, 'policy');
+  if (section === 'flow') {
+    // Only session timeouts are known to leave packets alone (CLI reference, "aging" and "tcp-session").
+    if (rest[0] === 'aging' || (rest[0] === 'tcp-session' && (rest[1] === 'tcp-initial-timeout' || rest[1] === 'time-wait-state'))) return;
+    return note(context, 'flow settings, such as SYN checks and unrequested DNS replies');
+  }
   if (section === 'alg') return note(context, 'ALG settings');
   if (section === 'screen') return note(context, 'screens and DoS settings');
   if (section === 'log') return note(context, 'logging');

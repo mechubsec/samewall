@@ -1195,3 +1195,15 @@ test('an invented statement beside any line of the sample shows no value', () =>
     });
   }
 });
+
+test('flow settings are listed as not compared, apart from those that only time sessions out', () => {
+  const listed = (more) => small(more).notCompared.filter((each) => each.what === 'flow settings, such as SYN checks and unrequested DNS replies');
+  for (const line of ['allow-dns-reply', 'tcp-session no-syn-check', 'tcp-session rst-invalidate-session', 'allow-embedded-icmp', 'shiny', 'tcp-mss all-tcp mss 1300']) {
+    assert.equal(listed(`set security flow ${line}\n`).length, 1, line);
+  }
+  const both = listed('set security flow allow-dns-reply\nset security flow tcp-session no-syn-check\n');
+  assert.deepEqual([both.length, both[0].lines.length], [1, 2]);
+  for (const line of ['aging early-ageout 10', 'tcp-session tcp-initial-timeout 30', 'tcp-session time-wait-state session-timeout 60']) {
+    assert.equal(listed(`set security flow ${line}\n`).length, 0, line);
+  }
+});
