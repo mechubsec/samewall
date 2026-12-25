@@ -29,6 +29,8 @@ understood, and counts only when it differs between the two configs. Policies wh
 
 ## Assumptions
 
+- An address by DNS name is a condition named after its text, so name servers and `static-host-mapping`, which decide what it
+  resolves to, are not compared.
 - An IPsec tunnel with a traffic selector is taken to be up, so the route to its `remote-ip` exists. A selector for
   0.0.0.0/0 or ::/0 is not understood.
 - The predefined application table is `junos-defaults` as read from Junos 23.4R2. Other releases can differ.
