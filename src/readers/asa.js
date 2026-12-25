@@ -970,7 +970,8 @@ export function readAsa(text, { context } = {}) {
    *
    * In the model, a rule with no destination that matches leaves an empty destination rule ("no destination") where
    * a later rule could otherwise still translate the destination: at its own place for sections 1 and 3, and after
-   * the last destination rule of section 2 for object rules.
+   * the last destination rule of section 2 for object rules. It matches exactly what its rule matches: a rule with
+   * `service` settles its own protocol and port only.
    */
   // Each rule becomes destination rules (both directions), source rules and reverse-path entries.
   const list = (name) => (name === 'any' ? 'any' : [name]);
@@ -1018,7 +1019,7 @@ export function readAsa(text, { context } = {}) {
     if (destination) {
       const portPiece = ports?.side === 'destination' ? [{ low: BigInt(ports.mapped), high: BigInt(ports.mapped), toLow: BigInt(ports.real) }] : [];
       forward = addDestination(rule, '(destination)', { ingress: real, egress: mapped, source: rule.realSource, map: rule.destinationMap, terms: sourceTerms, ports: portPiece });
-    } else sourceOnly.push({ rule, position: rule.section === 2 ? null : firewall.dnat.length });
+    } else sourceOnly.push({ rule, terms: sourceTerms, position: rule.section === 2 ? null : firewall.dnat.length });
     firewall.snat.push({
       name: rule.name,
       lines: [rule.line],
@@ -1079,14 +1080,14 @@ export function readAsa(text, { context } = {}) {
   firewall.snat.sort((a, b) => rank(a) - rank(b));
 
   // See "no destination" above. Positions ascend, so inserting from the back keeps them valid.
-  for (const { rule, position = null } of sourceOnly.reverse()) {
+  for (const { rule, terms, position = null } of sourceOnly.reverse()) {
     const at = position ?? endOfObjects ?? firewall.dnat.length;
     const later = firewall.dnat.slice(at).some((each) => rule.real === 'any' || each.in === 'any' || each.in.includes(rule.real));
     if (!later) continue;
     for (const family of rule.families) {
       firewall.dnat.splice(at, 0, {
         name: `${rule.name} (no destination) IPv${family}`, lines: [rule.line], in: list(rule.real), originalOut: list(rule.mapped),
-        match: natMatch(rule.realSource, [family === 4 ? ANY4 : ANY6], [term('any')], { families: [family] }),
+        match: natMatch(rule.realSource, [family === 4 ? ANY4 : ANY6], terms, { families: [family] }),
         family, map: [], ports: [], forcesOut: null, unread: [],
       });
     }

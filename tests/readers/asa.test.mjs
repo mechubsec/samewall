@@ -1021,3 +1021,35 @@ interface GigabitEthernet0/4
   }
   assert.equal(enabled(bundle('', '', '.10').replace('interface Port-channel1\n', 'interface Port-channel1\n shutdown\n')), false);
 });
+
+const WEB = `object network WEB
+ host 10.0.2.10
+object network WEBHOST
+ host 10.0.2.10
+object network REMOTE
+ subnet 10.9.0.0 255.255.0.0
+object service HIGH
+ service tcp source eq 1234
+access-list D extended permit ip any any
+access-group D in interface dmz
+route outside 0.0.0.0 0.0.0.0 192.0.2.254
+`;
+const exemptWeb = 'nat (dmz,outside) after-auto source static WEBHOST WEBHOST destination static REMOTE REMOTE no-proxy-arp route-lookup';
+const hideWeb = 'nat (dmz,outside) after-auto source dynamic WEBHOST interface';
+
+test('N1: a port forward settles only its own port for section 3', () => {
+  const forward = (...lines) => readAsa(config(`${WEB}object network WEB
+ nat (dmz,outside) static 192.0.2.3 service tcp 443 443
+${lines.join('\n')}`, dmz));
+  assert.equal(compareFirewalls(forward(exemptWeb, hideWeb), forward(hideWeb, exemptWeb)).verdict, 'different');
+  assert.equal(compareFirewalls(forward(exemptWeb, hideWeb), forward(hideWeb)).verdict, 'different');
+});
+
+test('N1: a manual rule with service settles only its own port', () => {
+  const nat = (...lines) => readAsa(config(`${WEB}nat (dmz,outside) after-auto source static WEBHOST WEBHOST service HIGH HIGH
+${lines.join('\n')}`, dmz));
+  const send = (firewall, sourcePort) => outcomeOf(firewall, 'dmz', '10.0.2.10', '10.9.0.7', 80, { sourcePort });
+  assert.equal(send(nat(exemptWeb, hideWeb), 5555), 'outside 10.9.0.7:80');
+  assert.equal(send(nat(hideWeb, exemptWeb), 5555), 'outside 10.9.0.7:80 from 192.0.2.1');
+  assert.equal(compareFirewalls(nat(exemptWeb, hideWeb), nat(hideWeb, exemptWeb)).verdict, 'different');
+});
