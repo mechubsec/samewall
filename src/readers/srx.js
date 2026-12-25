@@ -164,8 +164,12 @@ const CONTAINERS = new Set(('applications default-policy destination destination
   + 'global host-inbound-traffic ike inet inet6 ipsec match mpls nat policies protocols routing-options schedulers security services source '
   + 'source-nat static static-nat system then to zones').split(' '));
 
-/** A statement's path as far as it is known, the first word that is not, and "…" for the rest. */
+/**
+ * A statement's path as far as it is known, the first word that is not, and "…" for the rest. A first word that is
+ * not known may be a secret on a line of its own, so it is not shown.
+ */
 function shown(tokens) {
+  if (!TOP_IGNORED.has(tokens[0]) && !TOP_READ.has(tokens[0])) return 'a top-level statement that is not known';
   let end = 0;
   while (end < tokens.length) {
     const word = tokens[end];
@@ -305,6 +309,7 @@ const words = (text) => new Set(text.split(' '));
 
 // Top level sections with no effect on which packets are forwarded where.
 const TOP_IGNORED = words('version groups system chassis snmp forwarding-options policy-options class-of-service firewall access event-options poe vlans switch-options ethernet-switching-options virtual-chassis wlan accounting-options smtp multi-chassis bridge-domains schedulers protocols');
+const TOP_READ = words('security interfaces applications routing-options routing-instances services logical-systems tenants apply-groups apply-groups-except apply-macro');
 const SECURITY_IGNORED = words('application-firewall application-tracking idp utm ike pki log certificates authentication-key-chains dynamic-address dynamic-application dynamic-vpn gprs intelligence intrusion-prevention ssh-known-hosts tcp-encap traceoptions user-identification advanced-anti-malware metadata-streaming forwarding-process resource-manager analysis datapath-debug macsec security-intelligence anti-virus content-security web-filtering cloud ngfw remote-access packet-capture screen');
 const INTERFACE_IGNORED = words('description mtu vlan-tagging flexible-vlan-tagging native-vlan-id encapsulation gigether-options ether-options redundant-ether-options fabric-options aggregated-ether-options optics-options serial-options t1-options dsl-options cellular-options poe speed link-mode duplex auto-negotiation no-auto-negotiation per-unit-scheduler hierarchical-scheduler traps no-traps framing hold-time');
 const UNIT_IGNORED = words('description vlan-id vlan-tags traps no-traps bandwidth encapsulation point-to-point multipoint accept-source-mac per-session-scheduler hold-time proxy-arp arp-resp inner-vlan-id vlan-id-list');

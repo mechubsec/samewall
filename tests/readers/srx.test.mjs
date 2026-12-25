@@ -1323,3 +1323,17 @@ set policy-options policy-statement NOPE then reject
 `;
   assert.deepEqual(read(other).notUnderstood.filter((each) => each.scope === 'routes'), []);
 });
+
+test('an unknown word at the top level is not shown', () => {
+  const SECRET = 'markersecret';
+  const curly = 'interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } }\nsecurity { zones { security-zone trust { interfaces { ge-0/0/1.0; } } } }\n';
+  for (const [base, added] of [[BASE, `set ${SECRET} foo`], [BASE, `deactivate ${SECRET} foo`], [curly, `${SECRET};`], [curly, `${SECRET} { foo; }`]]) {
+    const firewall = read(`${base}${added}\n`);
+    const line = base.split('\n').length;
+    assert.equal(printed(`${base}${added}\n`).includes(SECRET), false, added);
+    assert.ok(firewall.notUnderstood.some((each) => each.line === line && /^(deactivate )?a top-level statement that is not known$/.test(each.text)), added);
+  }
+  for (const text of [`set ${SECRET} foo\n`, `${SECRET};\n`, `${SECRET} {\n`, `${SECRET}\n`, `set ${SECRET} "foo\n`, `delete ${SECRET}\n`]) {
+    assert.throws(() => read(text), (error) => !error.message.includes(SECRET), text);
+  }
+});
