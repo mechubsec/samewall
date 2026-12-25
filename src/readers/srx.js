@@ -305,7 +305,7 @@ const newModel = () => ({
   pairs: new Map(), global: new Map(), defaultAction: 'drop',
   applications: new Map(), applicationSets: new Map(), schedulers: new Map(), feeds: new Set(),
   nat: { source: newNat(), destination: newNat(), static: newNat() }, proxyArp: new Set(),
-  routes: [], vpns: new Map(), scheduleLines: [], timeZoneLines: [], instanceOf: new Map(), dynamic: [], steering: [], notCompared: new Map(),
+  routes: [], vpns: new Map(), scheduleLines: [], timeZoneLines: [], instanceOf: new Map(), dynamic: [], dynamicLines: [], steering: [], notCompared: new Map(),
   inet6: null, inet6Lines: [],
 });
 
@@ -313,6 +313,11 @@ const newModel = () => ({
 const lost = (context, scope) => context.model.outside.push({
   line: context.line, text: context.unexpanded ? `${context.text} ${ADVICE}` : context.text, place: context.tokens.join(' '), scope,
 });
+/** Something in this statement makes the firewall learn routes. */
+const learns = (context, why) => {
+  context.model.dynamic.push(why);
+  context.model.dynamicLines.push(context.line);
+};
 const spoil = (context, object) => object.broken.push({ line: context.line, text: context.text });
 const note = (context, what) => entry(context.model.notCompared, what, () => new Set()).add(context.line);
 
@@ -330,10 +335,10 @@ function addInterface(context, tokens) {
     if (key !== undefined && !INTERFACE_IGNORED.has(key)) lost(context, 'links');
     return;
   }
-  const port = entry(model.interfaces, name, () => ({ addresses: [], filters: [], dynamic: false, bridged: false, lines: [] }));
+  const port = entry(model.interfaces, name, () => ({ addresses: [], families: new Set(), filters: [], dynamic: false, bridged: false, lines: [] }));
   port.lines.push(line);
   if (key === undefined) return;
-  if (key === 'pppoe-options') { port.dynamic = true; model.dynamic.push('PPPoE'); return; }
+  if (key === 'pppoe-options') { port.dynamic = true; learns(context, 'PPPoE'); return; }
   if (key !== 'family') {
     if (!UNIT_IGNORED.has(key)) lost(context, 'links');
     return;
@@ -344,9 +349,10 @@ function addInterface(context, tokens) {
     if (!['mpls', 'iso', 'ccc', 'tcc', 'vpls'].includes(family)) lost(context, 'links');
     return;
   }
+  port.families.add(family);
   if (option === undefined || FAMILY_IGNORED.has(option)) return;
   if (option === 'targeted-broadcast') return lost(context, 'links');
-  if (NEGOTIATED.has(option)) { port.dynamic = true; model.dynamic.push('DHCP or a negotiated address'); return; }
+  if (NEGOTIATED.has(option)) { port.dynamic = true; learns(context, 'DHCP or a negotiated address'); return; }
   if (option === 'policer') return note(context, 'QoS (policers)');
   if (option === 'rpf-check') return note(context, 'reverse-path (anti-spoofing) checks');
   if (option === 'filter') {
@@ -593,12 +599,19 @@ function addNatThen(context, kind, rule, tokens) {
   if (action !== `${kind}-nat`) return spoil(context, rule);
   if (what === undefined) return;
   if (kind !== 'static') {
-    if (what === 'off') return set('off');
+    if (what === 'off') {
+      if (value !== undefined) spoil(context, rule);
+      return set('off');
+    }
     if (tokens.includes('any-remote-host')) note(context, 'sessions that persistent NAT lets in from outside');
     // persistent-nat only adds state for later sessions; the policy still decides them.
     const extra = value === 'persistent-nat' ? value : more[0];
-    if (kind === 'source' && what === 'interface' && (value === undefined || value === 'persistent-nat')) return set('interface');
-    if (what !== 'pool' || value === undefined || (extra !== undefined && extra !== 'persistent-nat') || (then.pool && then.pool !== value)) return spoil(context, rule);
+    if (kind === 'source' && what === 'interface') {
+      if (value !== undefined && value !== 'persistent-nat') spoil(context, rule);
+      return set('interface');
+    }
+    if (what !== 'pool' || value === undefined || (then.pool && then.pool !== value)) return spoil(context, rule);
+    if (extra !== undefined && extra !== 'persistent-nat') spoil(context, rule);
     then.pool = value;
     return set('pool');
   }
@@ -615,7 +628,7 @@ function addNatThen(context, kind, rule, tokens) {
       at = range[1];
     } else if (what === 'prefix-name' && !then.name) then.name = word;
     else if (what === 'prefix' && !then.prefix && parsePrefix(word)) then.prefix = parsePrefix(word);
-    else return spoil(context, rule);
+    else spoil(context, rule);
   }
 }
 
@@ -667,7 +680,8 @@ function addNat(context, tokens) {
   if (key === 'description' || key === undefined) return;
   if (key === 'from' || key === 'to') {
     const [type, value, extra] = args;
-    if (extra !== undefined || !['interface', 'zone', 'routing-instance'].includes(type) || value === undefined || (key === 'to' && kind !== 'source')) return lost(context, 'nat');
+    if (!['interface', 'zone', 'routing-instance'].includes(type) || value === undefined || (key === 'to' && kind !== 'source')) return lost(context, 'nat');
+    if (extra !== undefined) lost(context, 'nat');
     ruleSet[key].push({ type, name: type === 'interface' ? unitName(value) : value, line });
     ruleSet.texts.push(context.tokens.join(' '));
     return;
@@ -742,6 +756,8 @@ function addRoute(context, instance, family, tokens) {
   target.said.push(context.tokens.join(' '));
   const hop = (name) => entry(target.hops, name, () => ({ preference: null, via: null }));
   let at = 0;
+  // An option that is not known is reported; what else the statement says is still read.
+  let known = true;
   while (at < rest.length) {
     const key = rest[at++];
     if (ROUTE_FLAGS.has(key)) continue;
@@ -755,10 +771,11 @@ function addRoute(context, instance, family, tokens) {
         const [option, value] = [rest[at++], rest[at++]];
         if (option === 'preference' && /^\d+$/.test(value)) qualified.preference = Number(value);
         else if (option === 'interface' && value !== undefined) qualified.via = unitName(value);
-        else if (option !== 'metric') return lost(context, 'routes');
+        else if (option !== 'metric') known = false;
       }
-    } else return lost(context, 'routes');
+    } else known = false;
   }
+  if (!known) lost(context, 'routes');
 }
 
 function addRouting(context, instance, tokens) {
@@ -774,7 +791,7 @@ function addRouting(context, instance, tokens) {
     if (named && section === 'static' && route === 'route') return addRoute(context, named[1] ?? instance, named[2], body);
   }
   if (first === 'interface-routes' || first === 'rib-groups' || first === 'instance-import') {
-    context.model.dynamic.push('routes shared between routing tables');
+    learns(context, 'routes shared between routing tables');
     return;
   }
   lost(context, 'routes');
@@ -782,7 +799,7 @@ function addRouting(context, instance, tokens) {
 
 function addProtocols(context, tokens) {
   if (!DYNAMIC_PROTOCOLS.has(tokens[0])) return;
-  context.model.dynamic.push(tokens[0].toUpperCase());
+  learns(context, tokens[0].toUpperCase());
   note(context, 'routes learned by a protocol');
 }
 
@@ -794,7 +811,7 @@ function addInstance(context, tokens) {
   if (key === 'routing-options') return addRouting(context, name, rest);
   if (key === 'forwarding-options') return addForwardingOptions(context, rest);
   if (key === 'protocols') return addProtocols(context, rest);
-  if (key === 'vrf-target' || key === 'vrf-import') { model.dynamic.push('VRF route import'); return; }
+  if (key === 'vrf-target' || key === 'vrf-import') { learns(context, 'VRF route import'); return; }
   if (key === 'instance-type') {
     if (!['virtual-router', 'vrf', 'forwarding', 'no-forwarding'].includes(rest[0])) lost(context, 'routes');
     return;
@@ -898,7 +915,7 @@ function scheduleCondition(state, name, body, lines) {
   const form = scheduleForm(body);
   if (form === '') return null;
   // Clocks and time zones may differ between two firewalls, so sharing across vendors is an assumption.
-  if (form !== null) return condition(`schedule:${form}`, `schedule ${name}`, lines, { assumption: true });
+  if (form !== null) return condition(`schedule:${form}`, `schedule ${name}`, lines, { assumption: true, ...(!form.startsWith('once=') && REAL) });
   return condition(`srx:schedule:${state.model.timeZone} ${[...body].sort().join('; ')}`, `schedule ${name}`, lines);
 }
 
@@ -1263,6 +1280,9 @@ function hostPolicies(statements) {
   return ({ tokens }) => (tokens[2] === 'global' ? names.has(tokens[4]) : tokens[3] === 'junos-host' || tokens[5] === 'junos-host');
 }
 
+/** Under `system`, what surely has no say in whether a peer comes up. Services count only for DHCP. */
+const SYSTEM_QUIET = words('host-name login syslog ntp time-zone name-server');
+
 /**
  * The statements that may decide which routes are learned: all of them, apart from those that surely cannot.
  */
@@ -1274,7 +1294,7 @@ function learningStatements(statements) {
   // As in keyed(), a range or a group that was applied in full says nothing more.
   const whole = !statements.some((each) => each.unexpanded || each.tokens.includes('apply-path'));
   const rest = [...statements, ...inHarmless].filter(({ tokens }) => (tokens[0] === 'chassis' || tokens[0] === 'interfaces'
-    || (tokens[0] === 'system' && tokens[1] === 'services' && tokens[2]?.startsWith('dhcp')))
+    || (tokens[0] === 'system' && !SYSTEM_QUIET.has(tokens[1]) && (tokens[1] !== 'services' || tokens[2]?.startsWith('dhcp'))))
     && !(whole && (isDirective(tokens) || tokens[1] === 'interface-range')));
   // An apply-path fills a prefix list from anywhere in the config.
   if (statements.some(({ tokens }) => tokens.includes('apply-path'))) return statements;
@@ -1299,6 +1319,11 @@ function unreadMaker(definitionText) {
   return ({ line, text }, place = text) => ({ line, text, shared: true, key: `srx:${hash(`${definitions}\n${place}`)}` });
 }
 
+/** Marks a condition that is true for some traffic and false for other, whatever the other conditions are. */
+const REAL = { real: true };
+// These divide all users between them, so none is independent of the others.
+const USER_CLASSES = new Set(['authenticated-user', 'unauthenticated-user', 'unknown-user']);
+
 const condition = (key, label, lines, extra) => ({ key, label, shared: true, assumption: false, lines, ...extra });
 
 /** Look a name up in the books, the nearest first, and add what it stands for to `into`. */
@@ -1306,7 +1331,7 @@ function resolveAddress(state, books, name, into, lines, seen = new Set()) {
   if (name === 'any') return void into.ranges.push(ANY4, ANY6);
   if (name === 'any-ipv4') return void into.ranges.push(ANY4);
   if (name === 'any-ipv6') return void into.ranges.push(ANY6);
-  if (state.model.feeds.has(name)) return void into.conditions.push(condition(`srx:feed:${name}:${state.feedDefinitions}`, `address feed ${name}`, lines));
+  if (state.model.feeds.has(name)) return void into.conditions.push(condition(`srx:feed:${name}:${state.feedDefinitions}`, `address feed ${name}`, lines, REAL));
   const book = books.find((each) => each.addresses.has(name) || each.sets.has(name));
   if (!book) return void into.problems.push({ line: lines[0], text: `address ${name} is not defined` });
   if (seen.has(name)) return void into.problems.push({ line: lines[0], text: `address set ${name} contains itself` });
@@ -1322,7 +1347,7 @@ function resolveAddress(state, books, name, into, lines, seen = new Set()) {
   const address = book.addresses.get(name);
   into.problems.push(...address.broken);
   if (address.type === 'range') into.ranges.push(address.range);
-  else if (address.type === 'fqdn' && (state.usesDnsNames = true)) into.conditions.push(condition(`fqdn:${address.fqdn}`, `FQDN ${address.fqdn}`, lines, { assumption: true }));
+  else if (address.type === 'fqdn' && (state.usesDnsNames = true)) into.conditions.push(condition(`fqdn:${address.fqdn}`, `FQDN ${address.fqdn}`, lines, { assumption: true, ...REAL }));
   else if (address.type === 'wildcard') into.conditions.push(condition(`srx:wildcard:${address.wildcard}`, `wildcard address ${address.wildcard}`, lines));
   else if (!address.broken.length) into.problems.push({ line: lines[0], text: `address ${name} has no value` });
 }
@@ -1348,7 +1373,7 @@ function resolveApplication(model, name, into, line, seen = new Set()) {
   const app = model.applications.get(name);
   if (!app) {
     for (const each of PREDEFINED.get(name) ?? []) {
-      if (each.rpc) into.conditions.push(condition(`srx:rpc:${each.protocol} ${each.rpc}`, `application ${name}`, [line]));
+      if (each.rpc) into.conditions.push(condition(`srx:rpc:${each.protocol} ${each.rpc}`, `application ${name}`, [line], REAL));
       else into.terms.push(each);
     }
     if (PREDEFINED.has(name)) return;
@@ -1390,9 +1415,11 @@ function checkZones(state, zones, line, scope) {
 
 function dynamicCondition(state, name, lines) {
   const shared = sharedAppName('srx', name);
-  if (shared) return condition(`app:${shared}`, `application ${shared}`, lines, { assumption: true });
+  // Junos writes applications in capitals; a lower-case name is a group, which overlaps the applications in it.
+  const real = /^junos:[A-Z0-9-]+$/.test(name) && REAL;
+  if (shared) return condition(`app:${shared}`, `application ${shared}`, lines, { assumption: true, ...real });
   // A name without "junos:" is the config's own signature, so its definition is part of what it means.
-  return condition(`srx:app:${name}${name.startsWith('junos:') ? '' : `:${state.signatureDefinitions}`}`, `application ${name}`, lines);
+  return condition(`srx:app:${name}${name.startsWith('junos:') ? '' : `:${state.signatureDefinitions}`}`, `application ${name}`, lines, real || {});
 }
 
 /** One policy as one rule, plus a drop rule in front when it refuses translated or untranslated packets. */
@@ -1433,8 +1460,8 @@ function policyRules(state, name, raw, from, to) {
     const values = [...(criteria.get(field) ?? [])];
     if (values.length && !values.includes('any')) conditions.push(values.map(make));
   };
-  listed('url-category', (each) => condition(`srx:url-category:${each}:${state.categoryDefinitions}`, `URL category ${each}`, lines));
-  listed('source-identity', (each) => condition(`srx:user:${each}`, `user ${each}`, lines));
+  listed('url-category', (each) => condition(`srx:url-category:${each}:${state.categoryDefinitions}`, `URL category ${each}`, lines, REAL));
+  listed('source-identity', (each) => condition(`srx:user:${each}`, `user ${each}`, lines, USER_CLASSES.has(each) ? {} : REAL));
   listed('source-end-user-profile', (each) => condition(`srx:device-profile:${each}:${state.profileDefinitions}`, `end user profile ${each}`, lines));
   if (raw.scheduler !== null) {
     const body = model.schedulers.get(raw.scheduler);
@@ -1773,8 +1800,10 @@ function noteProxyArp(state) {
 /** Junos takes the address marked primary, otherwise the numerically lowest one. */
 const primaryFirst = (a, b) => Number(Boolean(a.virtual)) - Number(Boolean(b.virtual)) || Number(b.primary) - Number(a.primary) || (a.value < b.value ? -1 : a.value > b.value ? 1 : 0);
 
-function buildLinks(state) {
+function buildLinks(state, unexpanded) {
   const { model, firewall } = state;
+  // A missing family may be in a group that was not applied: then it cannot be told.
+  const takes = (port, family) => port?.families.has(family) || (unexpanded ? null : false);
   const zoneOf = new Map();
   const zoneLines = new Map();
   for (const [zone, { interfaces }] of model.zones) {
@@ -1794,6 +1823,7 @@ function buildLinks(state) {
       addresses: [...(port?.addresses ?? [])].filter((each) => !(each.family === 6 && each.value >> 118n === 0x3fan))
         .sort(primaryFirst).map(({ family, value, length }) => ({ family, value, length })),
       dynamicAddress: port?.dynamic ?? false,
+      carries: { 4: takes(port, 'inet'), 6: model.inet6 === 'drop' ? false : takes(port, 'inet6') },
       enabled: !model.disabled.has(name) && !model.disabled.has(name.split('.')[0]),
       lines,
     });
@@ -1937,7 +1967,7 @@ export function readSrx(text, { context } = {}) {
   // A deactivate that removes nothing means we did not understand what it switches off.
   for (const each of parsed.unmatched) firewall.notUnderstood.push({ ...unread(each, each.tokens.join(' ')), scope: 'policy' });
 
-  buildLinks(state);
+  buildLinks(state, statements.some((each) => each.unexpanded));
   buildRoutes(state);
   buildSelectorRoutes(state);
   checkInstances(state);
@@ -2009,7 +2039,8 @@ export function readSrx(text, { context } = {}) {
 
   const dynamic = [...new Set(model.dynamic)];
   const learnedKey = dynamic.length ? `srx:${hash(canonical(learningStatements(statements)))}` : '';
-  firewall.learnsRoutes = { yes: dynamic.length > 0, why: dynamic.join(', '), key: learnedKey };
+  const learnedLines = [...new Set(model.dynamicLines)].sort((a, b) => a - b);
+  firewall.learnsRoutes = { yes: dynamic.length > 0, why: dynamic.join(', '), key: learnedKey, lines: learnedLines };
   if (model.steering.length) {
     firewall.steersTraffic = {
       yes: true, why: 'filter-based or application-based forwarding', lines: model.steering.map((each) => each.line),
