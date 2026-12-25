@@ -33,6 +33,11 @@
 - UDP-Lite (protocol 136): a service has a separate `udplite-portrange`, so TCP and UDP ports do not match it. A service
   that sets `udplite-portrange` is unread, because the model has no ports for protocol 136.
 
+- IPv6 arriving on an interface with no IPv6 address, DHCPv6 or SLAAC: no Fortinet page found says whether it is
+  forwarded (interfaces can have a link-local address without any of these;
+  [community search](https://community.fortinet.com/t5/FortiGate/Technical-Tip-How-to-ensure-that-the-firewall-will-not-respond/ta-p/305987)
+  covers only traffic to the firewall). The link says "not settled" (`carries: { 6: null }`).
+
 ## Not compared, or only listed
 
 - VLAN tags and which ports carry each interface: a retagged VLAN under the same name compares the same.
@@ -46,6 +51,10 @@
 
 - **Predefined services.** The table (ALL, ALL_TCP, ALL_UDP, ALL_ICMP, PING, HTTP, HTTPS, DNS, SSH, TELNET, SMTP,
   SMB, RDP) is not checked against a published factory listing. A definition in the config always wins.
+  No Fortinet page listing the definitions of the other predefined services was found (the admin guide's
+  [Services](https://docs.fortinet.com/document/fortigate/7.0.15/administration-guide/713430/services) page and the
+  CLI reference give none, and the ports-and-protocols guides list what Fortinet products use, not these objects),
+  so none was added: they stay conditions unless the config defines them.
 - **Virtual IP traffic matches only policies that name the VIP**, or deny policies with `match-vip`
   ([Fortinet tip](https://community.fortinet.com/t5/FortiGate/Technical-Tip-DENY-Policy-for-Virtual-IP-Firewall-Policy/ta-p/192456)).
 - **`match-vip` default:** off in 6.4, 7.0 and 7.2.0 to 7.2.3, on in 7.2.4, 7.4 and 7.6

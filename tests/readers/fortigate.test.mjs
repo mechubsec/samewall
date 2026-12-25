@@ -1523,3 +1523,73 @@ end`, `${base}\nset logtraffic all`), before);
   const local = (address) => key(`config firewall address\nedit "H"\nset subnet ${address} 255.255.255.255\nnext\nend\nconfig firewall local-in-policy\nedit 1\nset srcaddr "H"\nnext\nend`);
   assert.notEqual(local('10.0.2.9'), local('10.0.2.8'));
 });
+
+// ---- wave 2 ----
+
+test('A: what an interface without IPv6 does with IPv6 is not settled', () => {
+  assert.deepEqual(read(sample).links.map((link) => [link.name, link.carries]),
+    [['wan1', undefined], ['internal1', undefined], ['internal2', { 6: null }], ['internal3', { 6: null }], ['hq-vpn', { 6: null }]]);
+  const carries = (ipv6) => read(config().replace('edit "port1"', `edit "port1"\nconfig ipv6\n${ipv6}\nend`)).links[1].carries;
+  assert.equal(carries('set ip6-mode dhcp'), undefined);
+  assert.equal(carries('set autoconf enable'), undefined);
+  assert.equal(carries('config ip6-extra-addr\nedit 2001:db8::1/64\nnext\nend'), undefined);
+  assert.deepEqual(carries('set ip6-address ::/0'), { 6: null });
+});
+
+test('B: only conditions true for some traffic and false for other are real', () => {
+  const more = `config firewall address
+edit "f"\nset type fqdn\nset fqdn "a.example.com"\nnext
+edit "w"\nset type wildcard-fqdn\nset wildcard-fqdn "*.example.com"\nnext
+edit "g"\nset type geography\nset country "US"\nnext
+edit "m"\nset type mac\nset macaddr "00:00:5e:00:53:01"\nnext
+end
+config user local\nedit "ann"\nset type password\nnext\nedit "off"\nset status disable\nnext\nend
+config user group\nedit "staff"\nset member "ann"\nnext\nedit "nobody"\nnext\nend
+config firewall schedule recurring\nedit "work"\nset day monday\nset start 09:00\nset end 17:00\nnext\nend
+config firewall schedule onetime\nedit "once"\nset start 09:00 2026/12/24\nset end 09:00 2026/12/25\nnext\nend`;
+  const real = (from, to) => {
+    const { match } = read(config({ more, policy: policy(base.replace(from, to)) })).stages[0].rules[0];
+    return [...match.destination.conditions, ...match.services.conditions, ...match.conditions.flat()].map((each) => each.real === true);
+  };
+  const dst = (name) => real('set dstaddr "all"', `set dstaddr "${name}"`);
+  assert.deepEqual([dst('f'), dst('w'), dst('g'), dst('m')], [[true], [true], [true], [false]]);
+  const also = (line) => real('set service "ALL"', `set service "ALL"\n${line}`);
+  assert.deepEqual(also('set groups "staff" "nobody" "ghost"'), [true, false, false]);
+  assert.deepEqual(also('set users "ann" "off"'), [true, false]);
+  assert.deepEqual(also('set application 15832'), [true]);
+  assert.deepEqual(real('"always"', '"work"'), [true]);
+  assert.deepEqual(real('"always"', '"once"'), [false]);
+  assert.deepEqual(real('"ALL"', '"NTP"'), [false]);
+  assert.deepEqual(real('set dstaddr "all"', 'set internet-service enable\nset internet-service-name "Google-DNS"'), [true]);
+});
+
+test('C: a route, VIP or central NAT rule with an unknown option is kept and said to be unread', () => {
+  const more = `config router static\nedit 1\nset dst 10.9.0.0/16\nset device "port1"\nset x-knob 1\nnext\nend
+${VIP}`.replace('set extintf "wan1"', 'set extintf "wan1"\nset x-knob 1');
+  const vip = read(config({ more, policy: policy(base.replace('"all"\nset action', '"v1"\nset action').replace('set dstaddr "all"', 'set dstaddr "v1"').replace('"port1"', '"wan1"').replace('set dstintf "wan1"', 'set dstintf "port2"')) }));
+  assert.equal(vip.routes.length, 1);
+  assert.equal(vip.dnat.length, 1);
+  assert.ok(vip.dnat[0].unread.length);
+  assert.deepEqual(vip.notUnderstood.map((each) => each.scope).sort(), ['nat', 'routes']);
+  const central = read(config({ settings: 'set central-nat enable', policy: policy(base), more: 'config firewall central-snat-map\nedit 1\nset srcintf "port1"\nset dstintf "wan1"\nset orig-addr "all"\nset dst-addr "all"\nset x-knob 1\nnext\nend' }));
+  assert.equal(central.snat.length, 1);
+  assert.ok(central.snat[0].unread.length);
+  assert.deepEqual(central.notUnderstood.map((each) => each.scope), ['nat']);
+});
+
+test('4: a predefined name is read from its definition in the config, and is a condition without one', () => {
+  const more = `config firewall service custom
+edit "NTP"\nset tcp-portrange 123\nset udp-portrange 123\nnext
+edit "ESP"\nset protocol IP\nset protocol-number 50\nnext
+edit "PING6"\nset protocol ICMP6\nset icmptype 128\nnext
+edit "HTTP"\nset tcp-portrange 8080\nnext
+end`;
+  const services = (name, extra) => read(config({ more: extra, policy: policy(base.replace('"ALL"', `"${name}"`)) })).stages[0].rules[0].match.services;
+  const ports = (name) => services(name, more).terms.map((term) => [term.protocol, term.destinationPorts, term.icmp?.type ?? null]);
+  assert.deepEqual(ports('NTP'), [[6, [123, 123], null], [17, [123, 123], null]]);
+  assert.deepEqual(ports('ESP'), [[50, null, null]]);
+  assert.deepEqual(ports('PING6'), [[58, null, 128]]);
+  assert.deepEqual(ports('HTTP'), [[6, [8080, 8080], null]]);
+  const bare = services('NTP', '');
+  assert.deepEqual([bare.terms.length, bare.conditions.length], [0, 1]);
+});
