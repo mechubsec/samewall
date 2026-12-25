@@ -190,7 +190,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
   // learnedText is the same with what decides whether a learned route would win.
   const baseOf = (best) => {
     const base = tableSays(best);
-    return { ...base, learnedText: learnedBase(firewall.vendor, base.text, { length: best[0].prefix.length, preference: best[0].preference }) };
+    return { ...base, learnedText: learnedBase(firewall, base.text, { length: best[0].prefix.length, preference: best[0].preference }) };
   };
   const tableSays = (best) => {
     if (best.every((each) => each.out === 'drop')) return { text: 'drop', kind: 'drop' };

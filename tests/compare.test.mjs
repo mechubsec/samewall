@@ -250,6 +250,47 @@ set protocols bgp group up neighbor 203.0.113.1
   assert.ok(report.unsure.some((each) => each.why.includes('the static routes below the learned ones differ')));
 });
 
+const sample = (name) => readFileSync(new URL(`./samples/office.${name}`, import.meta.url), 'utf8');
+const srxBgp = 'set protocols bgp group up type external\nset protocols bgp group up peer-as 65001\nset protocols bgp group up neighbor 203.0.113.1\n';
+const ofText = (old, fresh) => compareFirewalls(readConfig(old), readConfig(fresh));
+const belowDiffers = (report) => report.unsure.some((each) => each.why.includes('the static routes below the learned ones differ'));
+
+test('an SRX config with BGP is "same" as itself', () => {
+  const report = ofText(sample('srx.set') + srxBgp, sample('srx.set') + srxBgp);
+  assert.deepEqual([report.verdict, report.assumptions], ['same', []]);
+});
+
+test('false same: only the priority of a static route below BGP differs', () => {
+  const config = (priority) => `${sample('fortigate.conf')}
+config router bgp
+    set as 65000
+    config neighbor
+        edit "203.0.113.1"
+            set remote-as 65001
+        next
+    end
+end
+config router static
+    edit 9
+        set dst 10.50.0.0 255.255.0.0
+        set gateway 203.0.113.1
+        set device "wan1"
+        set distance 20
+        set priority ${priority}
+    next
+end
+`;
+  const report = ofText(config(1), config(100));
+  assert.equal(report.verdict, 'cannot-tell');
+  assert.ok(belowDiffers(report));
+});
+
+test('a static route below a leased route keeps its vendor\'s own rank', () => {
+  const srx = `${sample('srx.set')}set interfaces ge-0/0/0 unit 0 family inet6 dhcpv6-client client-type statefull\n`;
+  const fortigate = sample('fortigate.conf').replace('set ip6-address 2001:db8:ffff::2/64', 'set ip6-address 2001:db8:ffff::2/64\n            set ip6-mode dhcp');
+  assert.ok(belowDiffers(ofText(srx, fortigate)));
+});
+
 // ---- A link that does not carry an IP version ----
 
 const ports = (carries) => ({

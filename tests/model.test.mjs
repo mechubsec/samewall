@@ -66,9 +66,13 @@ test('an unread variable names the whole rule and leaves out what is only for di
 });
 
 test('learnedBase: the vendor default distance is shared, any other rank is its vendor\'s own', () => {
-  assert.equal(learnedBase('srx', '0 -', { length: 8, preference: 5 }), '0 - /8 default');
-  assert.equal(learnedBase('fortigate', '0 -', { length: 8, preference: 10 * 65536 + 1 }), '0 - /8 default');
-  assert.equal(learnedBase('panos', '0 -', { length: 8, preference: 20 * 65536 + 10 }), '0 - /8 panos 20');
-  assert.equal(learnedBase('asa', '0 -', { length: 0, preference: 250 }), '0 - /0 asa 250');
-  assert.equal(learnedBase('asa', 'drop', null), 'no route');
+  const of = (vendor, preference, extra = {}) => learnedBase({ vendor, learnsRoutes: extra }, '0 -', { length: 8, preference }).slice('0 - /8 '.length);
+  assert.equal(of('srx', 5), 'default');
+  assert.equal(of('asa', 1), 'default');
+  assert.equal(of('fortigate', 10 * 65536 + 1), 'default');
+  assert.equal(of('fortigate', 10 * 65536 + 100), 'fortigate 655460');
+  assert.equal(of('panos', 10 * 65536 + 10), 'default');
+  assert.equal(of('panos', 10 * 65536 + 20), 'panos 655380');
+  assert.equal(of('srx', 5, { byLease: true }), 'srx 5');
+  assert.equal(learnedBase({ vendor: 'asa', learnsRoutes: {} }, 'drop', null), 'no route');
 });

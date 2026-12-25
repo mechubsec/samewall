@@ -2040,7 +2040,7 @@ export function readSrx(text, { context } = {}) {
   const dynamic = [...new Set(model.dynamic)];
   const learnedKey = dynamic.length ? `srx:${hash(canonical(learningStatements(statements)))}` : '';
   const learnedLines = [...new Set(model.dynamicLines)].sort((a, b) => a - b);
-  firewall.learnsRoutes = { yes: dynamic.length > 0, why: dynamic.join(', '), key: learnedKey, lines: learnedLines };
+  firewall.learnsRoutes = { yes: dynamic.length > 0, why: dynamic.join(', '), key: learnedKey, lines: learnedLines, byLease: dynamic.some((why) => /^(DHCP|PPPoE)/.test(why)) };
   if (model.steering.length) {
     firewall.steersTraffic = {
       yes: true, why: 'filter-based or application-based forwarding', lines: model.steering.map((each) => each.line),

@@ -68,7 +68,7 @@ test('the office reads completely', () => {
   assert.deepEqual(firewall.stages[0].rules.flatMap((rule) => rule.unread), []);
   assert.deepEqual(firewall.dnat.flatMap((rule) => rule.unread), []);
   assert.equal(firewall.name, 'office-fgt');
-  assert.deepEqual(firewall.learnsRoutes, { yes: false, why: '', key: '', lines: [] });
+  assert.deepEqual(firewall.learnsRoutes, { yes: false, why: '', key: '', lines: [], byLease: false });
   assert.equal(firewall.steersTraffic.yes, false);
 });
 

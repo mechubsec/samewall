@@ -280,6 +280,7 @@ export function readPanos(text, { context } = {}) {
   const routed = new Set(members(child(router, 'interface')));
 
   const learned = [];
+  let byLease = false;
   const learnedFrom = []; // the elements that decide what is learned
   const addressText = (name) => at(objects.get('address').get(name), 'ip-netmask')?.text ?? name;
 
@@ -309,6 +310,7 @@ export function readPanos(text, { context } = {}) {
         link.dynamicAddress = true;
         if (child(each, 'create-default-route')?.text !== 'no') {
           learned.push(`${each.name} on ${name}`);
+          byLease = true;
           learnedFrom.push(each);
         }
       } else if (each.name !== 'tag') lost('links', each, place);
@@ -345,7 +347,7 @@ export function readPanos(text, { context } = {}) {
   }
   const satellites = entries(at(network, 'tunnel/global-protect-satellite'));
   if (satellites.length) learned.push('GlobalProtect satellite');
-  firewall.learnsRoutes = { yes: learned.length > 0, why: learned.join(', '), key: '', lines: [] };
+  firewall.learnsRoutes = { yes: learned.length > 0, why: learned.join(', '), key: '', lines: [], byLease };
   if (learned.length) {
     learnedFrom.push(...[child(router, 'protocol'), child(router, 'admin-dists'), ...satellites].filter(Boolean));
     // Far too many things can change what is learned to list them: the key is the whole config but what surely cannot.

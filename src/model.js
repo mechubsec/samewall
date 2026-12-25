@@ -106,7 +106,8 @@ import { formatRange, widthOf } from './ip.js';
  * @property {string} name
  * @property {Link[]} links
  * @property {Route[]} routes
- * @property {{yes: boolean, why: string, key?: string, lines?: number[]}} learnsRoutes  key: the whole config but what surely cannot
+ * @property {{yes: boolean, why: string, key?: string, lines?: number[], byLease?: boolean}} learnsRoutes  byLease: a route comes by
+ *   DHCP, PPPoE or router advertisement. key: the whole config but what surely cannot
  *   change what is learned (rules, NAT, objects, logging, remarks), starting with the vendor; '' when nothing is learned. A missing key never equals another.
  * @property {{yes: boolean, why: string, key: string, lines: number[]}} steersTraffic  key: normalized text
  * @property {DestinationRule[]} dnat  first match wins
@@ -217,19 +218,22 @@ export function unreadVariable(side, what, rule, linkIds, firewall) {
  * @property {string} source  '' unchanged, else sourceText()
  */
 
-// Each vendor's default static distance. All four beat every routing protocol's default.
-const DEFAULT_STATIC = { srx: 5, asa: 1, fortigate: 10, panos: 10 };
+// Each vendor's whole `preference` for a static route that sets nothing. FortiGate and PAN-OS keep distance * 65536 +
+// priority or metric. FortiGate priority is 1 for IPv4 in current releases and 1024 for IPv6.
+const DEFAULT_STATIC = { srx: [5], asa: [1], fortigate: [10 * 65536 + 1, 10 * 65536 + 1024], panos: [10 * 65536 + 10] };
 
 /**
- * The base of a reason key where a learned route could win: what decides it is the prefix length and the
- * distance of the best static route. best is null when there is no route, which is not the same as a discard.
- * FortiGate and PAN-OS keep distance * 65536 + priority or metric in preference; only the distance counts.
- * @param {string} base what the table says @param {{length: number, preference: number}|null} best
+ * The base of a reason key where a learned route could win: what decides it is the prefix length and the rank of
+ * the best static route. best is null when there is no route, which is not the same as a discard. All vendors'
+ * default static routes beat what routing protocols deliver, so 'default' is shared between vendors. A route
+ * learned by DHCP, PPPoE or router advertisement is ranked differently by each, so then nothing is shared.
+ * @param {{vendor: string, learnsRoutes: {byLease?: boolean}}} firewall @param {string} base what the table says
+ * @param {{length: number, preference: number}|null} best
  */
-export function learnedBase(vendor, base, best) {
+export function learnedBase({ vendor, learnsRoutes }, base, best) {
   if (!best) return 'no route';
-  const distance = vendor === 'fortigate' || vendor === 'panos' ? Math.floor(best.preference / 65536) : best.preference;
-  return `${base} /${best.length} ${distance === DEFAULT_STATIC[vendor] ? 'default' : `${vendor} ${distance}`}`;
+  const shared = !learnsRoutes.byLease && DEFAULT_STATIC[vendor].includes(best.preference);
+  return `${base} /${best.length} ${shared ? 'default' : `${vendor} ${best.preference}`}`;
 }
 
 /** The condition that a link whose `carries` is null stands for: the same question only within one vendor. */

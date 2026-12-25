@@ -893,7 +893,7 @@ ${policy('unrelated')}`;
   assert.equal(key(grouped), first);
   const lan = 'set interfaces ge-0/0/2 unit 0 family inet dhcp';
   assert.notEqual(key(`${lan}\n`), key(`${lan} metric 5\n`));
-  assert.deepEqual(small('set routing-options static route 10.5.0.0/16 next-hop 203.0.113.1\n').learnsRoutes, { yes: false, why: '', key: '', lines: [] });
+  assert.deepEqual(small('set routing-options static route 10.5.0.0/16 next-hop 203.0.113.1\n').learnsRoutes, { yes: false, why: '', key: '', lines: [], byLease: false });
 });
 
 test('rib-group import policies keep their order; community definitions have none', () => {

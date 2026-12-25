@@ -572,6 +572,7 @@ export function readFortigate(text, { context } = {}) {
   const links = new Map();
   const dynamicWhy = [];
   const learnedFrom = []; // {lines} for what learns routes outside the router sections
+  let byLease = false;
   const INTERFACE_KEYS = words(`vdom mode ip type interface vlanid vlan-protocol member alias description comment role status snmp-index
     allowaccess device-identification device-user-identification lldp-reception lldp-transmission lldp-network-policy monitor-bandwidth
     inbandwidth outbandwidth estimated-upstream-bandwidth estimated-downstream-bandwidth measured-upstream-bandwidth
@@ -618,6 +619,7 @@ export function readFortigate(text, { context } = {}) {
     }
     if (link.enabled && (dynamic6 || (mode !== 'static' && value(node, 'defaultgw', 'enable') === 'enable'))) {
       dynamicWhy.push(`${name} gets its default route by DHCP or PPPoE`);
+      byLease = true;
       learnedFrom.push({ lines: span(node) });
     }
     for (const each of strangers(node, INTERFACE_KEYS, ['ipv6', 'secondaryip', 'client-options', 'tagging'])) notUnderstood(each, 'links', `interface ${name}`, node);
@@ -685,7 +687,7 @@ export function readFortigate(text, { context } = {}) {
     ['router rip', ['network', 'interface']], ['router ripng', ['interface', 'network']], ['router isis', ['isis-net', 'isis-interface']]]) {
     if (children.some((child) => section(path).children.get(child)?.entries.size)) dynamicWhy.push(`${path.split(' ')[1].toUpperCase()} is configured`);
   }
-  firewall.learnsRoutes = { yes: dynamicWhy.length > 0, why: dynamicWhy.join('; '), key: '', lines: [] };
+  firewall.learnsRoutes = { yes: dynamicWhy.length > 0, why: dynamicWhy.join('; '), key: '', lines: [], byLease };
   if (dynamicWhy.length) {
     // Far too many things can change what is learned to list them: the key is the whole config but what surely cannot.
     const without = /^(firewall (policy6?|central-snat-map|ippool6?|vip6?|vipgrp6?|address6?|address6-template|addrgrp6?|multicast-address6?|internet-service[\w-]*|service (custom|group|category)|schedule (onetime|recurring|group)|ssl-ssh-profile|profile-protocol-options|profile-group|shaper [\w-]+|shaping-policy|shaping-profile)$|(antivirus|ips|webfilter|application|dnsfilter|emailfilter|file-filter|videofilter|waf|voip|dlp|log|user) |system (admin|accprofile|api-user|sso-admin)$)/;

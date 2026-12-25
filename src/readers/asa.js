@@ -229,7 +229,7 @@ export function readAsa(text, { context } = {}) {
       else if (statement === 'no management-only') continue;
       else if (/^ip address (dhcp|pppoe)( |$)/.test(statement)) {
         link.dynamicAddress = true;
-        if (/ setroute/.test(statement)) firewall.learnsRoutes = { yes: true, why: `default route learned on ${nameif}` };
+        if (/ setroute/.test(statement)) firewall.learnsRoutes = { yes: true, why: `default route learned on ${nameif}`, byLease: true };
       } else if ((match = /^ip address (\S+) (\S+)( standby \S+)?$/.exec(statement))) {
         const ip = parseIp(resolve(match[1]));
         const length = maskLength(match[2]);
@@ -238,7 +238,7 @@ export function readAsa(text, { context } = {}) {
       } else if (/^no ip address$/.test(statement)) continue;
       else if (/^ipv6 address (autoconfig|dhcp)/.test(statement)) {
         link.dynamicAddress = true;
-        if (/ default/.test(statement)) firewall.learnsRoutes = { yes: true, why: `default route learned on ${nameif}` };
+        if (/ default/.test(statement)) firewall.learnsRoutes = { yes: true, why: `default route learned on ${nameif}`, byLease: true };
       } else if (/^ipv6 address \S+ link-local/.test(statement)) continue;
       else if ((match = /^ipv6 address (\S+)( standby \S+)?$/.exec(statement))) {
         const prefix = parsePrefix(match[1]);
@@ -598,7 +598,7 @@ export function readAsa(text, { context } = {}) {
     else if (words[0] === 'route' || statement.startsWith('ipv6 route ')) {
       const rest = words.slice(words[0] === 'route' ? 1 : 2);
       readRoute(rest, words[0] === 'route' ? 4 : 6, line, statement);
-    } else if (/^(ipv6 )?router /.test(statement)) firewall.learnsRoutes = { yes: true, why: `${statement} is configured` };
+    } else if (/^(ipv6 )?router /.test(statement)) firewall.learnsRoutes = { ...firewall.learnsRoutes, yes: true, why: `${statement} is configured` };
     else if (/^logging host \S+ \S+ (tcp|6)\b/.test(statement)) firewall.notCompared.push({ what: 'new sessions refused while a TCP log server is down', lines: [line] });
     else if (/^service-policy /.test(statement)) firewall.notCompared.push({ what: 'inspection and connection limits (service-policy)', lines: [line] });
     else if (/^ip verify reverse-path /.test(statement)) firewall.notCompared.push({ what: 'reverse-path checks', lines: [line] });
