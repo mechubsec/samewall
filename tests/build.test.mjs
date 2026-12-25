@@ -7,34 +7,38 @@ import { build } from '../build.mjs';
 import { compareFirewalls } from '../src/compare.js';
 import { EXAMPLE_LEFT, EXAMPLE_RIGHT } from '../src/example.js';
 import { readConfig } from '../src/readers/index.js';
+import { partsOf } from './page-parts.mjs';
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 const page = read('index.html');
 
-const engineOf = (html) => JSON.parse(/<script type="text\/plain" id="engine">([\s\S]*?)<\/script>/.exec(html)[1]);
-const mainOf = (html) => /<script>([\s\S]*?)<\/script>/.exec(html)[1];
+const { markup, engineBlock, main } = partsOf(page);
+const engineOf = (html) => JSON.parse(partsOf(html).engineBlock);
 
 test('index.html is what build.mjs makes from src/', () => {
   assert.ok(page === build(), 'index.html is stale: run node build.mjs');
 });
 
 test('the policy allows exactly the pinned script, blob workers, inline styles and data images', () => {
-  assert.equal([...page.matchAll(/<script/g)].length >= 2, true);
-  const hash = createHash('sha256').update(mainOf(page)).digest('base64');
+  const hash = createHash('sha256').update(main).digest('base64');
   const policy = /http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(page)[1];
   assert.equal(policy, `default-src 'none'; script-src 'sha256-${hash}'; worker-src blob:; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'`);
 });
 
 test('nothing loads from the network and nothing is stored', () => {
-  const markup = page.replace(/<script[\s\S]*?<\/script>/g, '');
   assert.doesNotMatch(markup, /\b(src|href|srcset|action)\s*=\s*["'](?!data:)/);
   assert.doesNotMatch(markup, /url\(|@import/);
-  assert.doesNotMatch(mainOf(page) + engineOf(page), /localStorage|sessionStorage|indexedDB|document\.cookie|fetch\(|XMLHttpRequest|sendBeacon|WebSocket|importScripts|EventSource/);
+  assert.doesNotMatch(main + engineOf(page), /localStorage|sessionStorage|indexedDB|document\.cookie|fetch\(|XMLHttpRequest|sendBeacon|WebSocket|importScripts|EventSource/);
+});
+
+test('a script element of any other form is found', () => {
+  for (const extra of ['<script>1</script>', '<SCRIPT src=x></SCRIPT>', '<script src="x"></script >', '</script\t\n bar>']) {
+    assert.throws(() => partsOf(page.replace('</body>', `${extra}</body>`)), /another script element/, extra);
+  }
 });
 
 test('the engine block cannot end its element, and its code loads and listens', () => {
-  const block = /<script type="text\/plain" id="engine">([\s\S]*?)<\/script>/.exec(page)[1];
-  assert.doesNotMatch(block, /</);
+  assert.doesNotMatch(engineBlock, /</);
   const self = {};
   vm.runInNewContext(engineOf(page), { self });
   assert.equal(typeof self.onmessage, 'function');
