@@ -1857,6 +1857,112 @@ function buildRoutes(state) {
   }
 }
 
+// Global settings that decide how frames are switched.
+const isSwitching = ([top, second]) => ['switch-options', 'ethernet-switching-options', 'bridge-domains', 'wlan'].includes(top)
+  || (top === 'protocols' && ['l2-learning', 'dot1x', 'rstp', 'mstp', 'vstp'].includes(second))
+  || (top === 'services' && second === 'captive-portal') || (top === 'forwarding-options' && second === 'storm-control-profiles');
+const FILTER_FAMILIES = new Set(['ethernet-switching', 'bridge', 'any']);
+
+/** The config by what hangs on what: statements of each port and VLAN, and who belongs to whom. */
+function switching(statements) {
+  const ports = new Map();
+  const vlans = new Map();
+  const members = new Map(); // aggregate or redundant interface -> the ports in it
+  for (const each of statements) {
+    const { tokens } = each;
+    if (tokens.includes('description')) continue;
+    if (tokens[0] === 'interfaces' && tokens[1] !== undefined) {
+      entry(ports, tokens[1], () => []).push(each);
+      const at = tokens.findIndex((word) => word === '802.3ad' || word === 'redundant-parent');
+      if (at > 0 && tokens[at + 1] !== undefined) entry(members, tokens[at + 1], () => new Set()).add(tokens[1]);
+    } else if (tokens[0] === 'vlans' && tokens[1] !== undefined) {
+      const vlan = entry(vlans, tokens[1], () => ({ name: tokens[1], id: tokens[1] === 'default' ? '1' : null, l3: null, listed: [], statements: [] }));
+      vlan.statements.push(each);
+      if (tokens[2] === 'vlan-id') vlan.id = tokens[3];
+      if (tokens[2] === 'l3-interface' && tokens[3] !== undefined) vlan.l3 = unitName(tokens[3]);
+      if (tokens[2] === 'interface' && tokens[3] !== undefined) vlan.listed.push(unitName(tokens[3]));
+    }
+  }
+  return { ports, vlans, members, global: statements.filter(({ tokens }) => isSwitching(tokens)), statements };
+}
+
+/** The statements of one unit and of its port, without what the unit does at the IP layer. */
+function wireOf(wiring, name) {
+  const [port, unit] = name.split('.');
+  const own = (wiring.ports.get(port) ?? []).filter(({ tokens }) => (tokens[2] !== 'unit' || tokens[3] === unit)
+    && (tokens[4] !== 'family' || !['inet', 'inet6'].includes(tokens[5]) || tokens[6] === 'mtu' || tokens[6] === 'no-neighbor-learn'));
+  // An aggregate or redundant interface hangs on its member ports.
+  return [...own, ...[...(wiring.members.get(port) ?? [])].flatMap((member) => wiring.ports.get(member) ?? [])];
+}
+
+/** The ports of a VLAN, as unit names. */
+function portsOf(wiring, vlan) {
+  const found = new Set(vlan.listed);
+  for (const [port, list] of wiring.ports) {
+    const units = new Map();
+    for (const { tokens } of list) {
+      if (tokens[2] !== 'unit' || tokens[5] !== 'ethernet-switching') continue;
+      const named = entry(units, tokens[3], () => []);
+      if (tokens[6] === 'vlan' && tokens[7] === 'members' && tokens[8] !== undefined) named.push(tokens[8]);
+    }
+    const native = list.some(({ tokens }) => tokens.at(-2) === 'native-vlan-id' && tokens.at(-1) === vlan.id);
+    for (const [unit, named] of units) {
+      const holds = named.some((member) => {
+        const range = /^(\d+)-(\d+)$/.exec(member);
+        return member === vlan.name || member === 'all' || member === vlan.id || (range && Number(vlan.id) >= Number(range[1]) && Number(vlan.id) <= Number(range[2]));
+      });
+      // A switching port that names no VLAN is in the default one.
+      if (holds || native || (!named.length && vlan.id === '1')) found.add(`${port}.${unit}`);
+    }
+  }
+  return [...found];
+}
+
+/** The statements that decide how a VLAN's frames get in: the VLAN, its ports, their filters. */
+function vlanStatements(wiring, vlan) {
+  const own = [...vlan.statements, ...portsOf(wiring, vlan).flatMap((name) => wireOf(wiring, name))];
+  const filters = new Set(own.flatMap(({ tokens }) => {
+    const at = tokens.indexOf('filter');
+    return at > 0 && tokens[at + 2] !== undefined ? [tokens[at + 2]] : [];
+  }));
+  const applied = wiring.statements.filter(({ tokens }) => tokens[0] === 'firewall' && tokens[1] === 'family' && FILTER_FAMILIES.has(tokens[2])
+    && filters.has(tokens[4]));
+  return [...own, ...applied, ...wiring.global];
+}
+
+const linesOf = (statements) => [...new Set(statements.map((each) => each.line))].sort((a, b) => a - b);
+const wholeNumber = (text) => (/^\d+$/.test(text ?? '') ? Number(text) : null);
+
+/** What each link hangs on. An irb with no port that is up is down, where the config shows all of its ports. */
+function buildAttachments(state, wiring) {
+  const { model, firewall } = state;
+  const allShown = !wiring.statements.some(({ tokens, unexpanded }) => unexpanded || tokens[0] === 'bridge-domains'
+    || (tokens[0] === 'vlans' && tokens.includes('vxlan')) || (tokens[0] === 'routing-instances' && (tokens[2] === 'vlans' || tokens[2] === 'bridge-domains')));
+  const down = (name) => model.disabled.has(name) || model.disabled.has(name.split('.')[0]);
+  for (const link of firewall.links) {
+    const [port] = link.name.split('.');
+    let found = wireOf(wiring, link.name);
+    let vlan = null;
+    if (port === 'irb' || port === 'vlan') {
+      const served = [...wiring.vlans.values()].filter((each) => each.l3 === link.name);
+      if (served.length === 1) vlan = wholeNumber(served[0].id);
+      found = [...found, ...served.flatMap((each) => vlanStatements(wiring, each))];
+      if (allShown && served.every((each) => portsOf(wiring, each).every(down))) link.enabled = false;
+    } else if (port === 'st0') {
+      const tunnels = wiring.statements.filter(({ tokens }) => tokens[1] === 'ipsec' && tokens[2] === 'vpn' && tokens[4] === 'bind-interface' && unitName(tokens[5] ?? '') === link.name)
+        .map(({ tokens }) => tokens[3]);
+      const vpns = wiring.statements.filter(({ tokens }) => tokens[1] === 'ipsec' && tokens[2] === 'vpn' && tunnels.includes(tokens[3]));
+      const gateways = new Set(vpns.filter(({ tokens }) => tokens[4] === 'ike' && tokens[5] === 'gateway').map(({ tokens }) => tokens[6]));
+      found = [...found, ...vpns, ...wiring.statements.filter(({ tokens }) => tokens[1] === 'ike' && tokens[2] === 'gateway' && gateways.has(tokens[3]))];
+    } else {
+      const tag = wholeNumber(found.find(({ tokens }) => tokens[2] === 'unit' && tokens[4] === 'vlan-id')?.tokens[5]);
+      const native = wholeNumber(found.find(({ tokens }) => tokens[2] === 'native-vlan-id')?.tokens[3]);
+      if (tag !== native) vlan = tag;
+    }
+    link.attachment = { key: `srx:${hash(`${link.name}\n${canonical([...new Set(found)])}`)}`, vlan, lines: linesOf(found) };
+  }
+}
+
 /** Auto route insertion: a route to each traffic selector's remote prefix through the bound tunnel. */
 function buildSelectorRoutes(state) {
   const { model, firewall } = state;
@@ -1968,6 +2074,9 @@ export function readSrx(text, { context } = {}) {
   for (const each of parsed.unmatched) firewall.notUnderstood.push({ ...unread(each, each.tokens.join(' ')), scope: 'policy' });
 
   buildLinks(state, statements.some((each) => each.unexpanded));
+  const wiring = switching(statements);
+  // Before the routes: an irb that is down carries none.
+  buildAttachments(state, wiring);
   buildRoutes(state);
   buildSelectorRoutes(state);
   checkInstances(state);

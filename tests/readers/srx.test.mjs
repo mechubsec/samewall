@@ -1040,3 +1040,63 @@ test('system settings that might decide whether a peer comes up are in the learn
   // Also where it stands in a group that is otherwise harmless.
   assert.notEqual(key('set groups m system default-address-selection\nset apply-groups m\n'), first);
 });
+
+// ---------------------------------------------------------------- switching
+
+const SWITCHED = `set vlans users vlan-id 10
+set vlans users l3-interface irb.10
+set vlans guest vlan-id 20
+set vlans guest l3-interface irb.20
+set interfaces irb unit 10 family inet address 10.0.10.1/24
+set interfaces irb unit 20 family inet address 10.0.20.1/24
+set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members users
+set interfaces ge-0/0/2 unit 0 family ethernet-switching vlan members guest
+set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.2/29
+set interfaces ge-0/0/3 unit 30 vlan-id 30
+set interfaces ge-0/0/3 unit 30 family inet address 10.0.30.1/24
+set security zones security-zone untrust interfaces ge-0/0/0.0
+set security zones security-zone trust interfaces irb.10
+set security zones security-zone trust interfaces irb.20
+set security zones security-zone trust interfaces ge-0/0/3.30
+`;
+const linkOf = (text, name) => read(text).links.find((link) => link.name === name);
+const changed = (from, to) => {
+  const text = SWITCHED.replace(from, to);
+  assert.notEqual(text, SWITCHED, to);
+  return text;
+};
+const attached = (text, name) => linkOf(text, name).attachment.key;
+
+test('a link says which wire and VLAN it hangs on', () => {
+  const base = (name) => linkOf(SWITCHED, name).attachment;
+  assert.deepEqual([base('irb.10').vlan, base('irb.20').vlan, base('ge-0/0/3.30').vlan, base('ge-0/0/0.0').vlan], [10, 20, 30, null]);
+  assert.ok(base('irb.10').lines.includes(2) && base('irb.10').lines.includes(7) && !base('irb.10').lines.includes(8));
+  const proofs = [
+    ['users l3-interface irb.10\nset vlans guest vlan-id 20\nset vlans guest l3-interface irb.20', 'users l3-interface irb.20\nset vlans guest vlan-id 20\nset vlans guest l3-interface irb.10', 'irb.10'],
+    ['members guest', 'members users', 'irb.10'],
+    ['members guest', 'members all', 'irb.10'],
+    ['members guest', 'members 5-15', 'irb.10'],
+    ['users vlan-id 10\n', 'users vlan-id 20\n', 'irb.10'],
+    ['unit 30 vlan-id 30', 'unit 30 vlan-id 40', 'ge-0/0/3.30'],
+    ['vlan members users\n', 'vlan members users\nset interfaces ge-0/0/1 unit 0 family ethernet-switching filter input F\nset firewall family ethernet-switching filter F term t then discard\n', 'irb.10'],
+    ['vlan members users\n', 'vlan members users\nset vlans users forwarding-options filter input F\nset firewall family ethernet-switching filter F term t then discard\n', 'irb.10'],
+    ['vlan members users\n', 'vlan members users\nset interfaces ge-0/0/1 native-vlan-id 10\n', 'irb.10'],
+    ['set interfaces ge-0/0/0 unit 0', 'set interfaces ge-0/0/0 gigether-options redundant-parent reth0\nset interfaces ge-0/0/0 unit 0', 'ge-0/0/0.0'],
+  ];
+  for (const [from, to, name] of proofs) assert.notEqual(attached(changed(from, to), name), attached(SWITCHED, name), to);
+  assert.equal(attached(changed('set vlans guest', 'set vlans users description x\nset vlans guest'), 'irb.10'), attached(SWITCHED, 'irb.10'));
+});
+
+test('an irb with no VLAN or no port that is up is down', () => {
+  const up = (text) => linkOf(text, 'irb.10').enabled;
+  assert.equal(up(SWITCHED), true);
+  assert.equal(up(changed('set vlans users l3-interface irb.10\n', '')), false);
+  assert.equal(up(changed('set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members users\n', '')), false);
+  assert.equal(up(`${SWITCHED}set interfaces ge-0/0/1 disable\n`), false);
+  assert.equal(up(`${SWITCHED}set interfaces ge-0/0/1 unit 0 disable\n`), false);
+  // Where a group was not applied it may hold the port.
+  assert.equal(up(`${changed('set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members users\n', '')}set apply-groups nowhere\n`), true);
+  // A tunnel's peer is its wire.
+  const tunnel = (peer) => `${SWITCHED}set interfaces st0 unit 0 family inet\nset security zones security-zone trust interfaces st0.0\nset security ike gateway g address ${peer}\nset security ipsec vpn v bind-interface st0.0\nset security ipsec vpn v ike gateway g\n`;
+  assert.notEqual(attached(tunnel('192.0.2.1'), 'st0.0'), attached(tunnel('192.0.2.2'), 'st0.0'));
+});
