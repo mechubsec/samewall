@@ -310,6 +310,12 @@ test('the self-check catches a wrong answer where the two sides have unrelated e
   }
 });
 
+test('nothing but traffic to a link marked gone: the sentence speaks of compared links', () => {
+  const report = compare({}, { rules: [] }, { mapText: 'wan = none' });
+  assert.ok(!report.headline.includes('between the links'));
+  assert.ok(!report.blockers.some((each) => each.includes('between the links')));
+});
+
 // ---- A link that does not carry an IP version ----
 
 const ports = (carries) => ({
@@ -408,7 +414,7 @@ test('false same: an equal unknown statement does not cancel once anything else 
 test('nothing passes on either side: there was nothing to compare, and that is not "same"', () => {
   const report = compare({ rules: [] }, { rules: [] });
   assert.equal(report.verdict, 'cannot-tell');
-  const sentence = 'No traffic passes between the links of this routing table on either side, so there was nothing to compare';
+  const sentence = 'No traffic passes between the compared links of this routing table on either side, so there was nothing to compare';
   assert.equal(report.headline, `${sentence}.`);
   assert.deepEqual(report.blockers, [sentence]);
   const one = { links: [link('lan', '10.1.10.1/24')], rules: [rule('all')], routes: [] };

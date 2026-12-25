@@ -1037,7 +1037,7 @@ function buildReport(context, left, right, map, contexts) {
   // "Same" about nothing is worthless.
   const nothing = !context.different && !context.passes;
   const alone = nothing && !context.unsettled && !blockers.length;
-  const sentenceOfNothing = 'No traffic passes between the links of this routing table on either side, so there was nothing to compare';
+  const sentenceOfNothing = 'No traffic passes between the compared links of this routing table on either side, so there was nothing to compare';
   if (nothing) blockers.push(sentenceOfNothing);
 
   let verdict = 'same';
@@ -1055,7 +1055,7 @@ function buildReport(context, left, right, map, contexts) {
     headline = `These two firewalls do not treat every packet the same: ${count}${unsettled ? `, and ${unsettled}` : ''}${missed}.`;
   }
   else if (context.unsettled || blockers.length) {
-    const reason = unsure.length ? `${unsure[0].why[0]} (${plural(unsure.length, 'thing')})` : '';
+    const reason = unsure.length ? `${unsure[0].why[0]} (${atLeast('unsure')}${plural(unsure.length, 'thing')})` : '';
     const blocked = blockers.length ? `${blockers[0]}${blockers.length > 1 ? `, and ${plural(blockers.length - 1, 'more reason')}` : ''}` : '';
     headline = `Cannot tell whether these two firewalls are the same: ${[reason, blocked].filter(Boolean).join('; ')}.`;
   } else if (assumptions.length) headline = 'Same, if these assumptions hold.';
