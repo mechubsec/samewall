@@ -984,7 +984,8 @@ export function readPanos(text, { context } = {}) {
 
   const holds = (node, name) => Boolean(node) && (node.name === name || node.children.some((each) => holds(each, name)));
   // In an active/active pair a NAT rule bound to one device does nothing on the other.
-  const activeActive = at(device, 'deviceconfig/high-availability/enabled')?.text === 'yes'
+  // Only an explicit "no" switches the saved section off: the default of an absent element was not found documented.
+  const activeActive = at(device, 'deviceconfig/high-availability/enabled')?.text !== 'no'
     && holds(at(device, 'deviceconfig/high-availability'), 'active-active');
   const natNames = new Set();
   for (const { node, name: wanted } of collect('nat')) {
