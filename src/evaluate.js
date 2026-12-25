@@ -67,6 +67,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
   const linkById = new Map(firewall.links.filter((link) => ids.has(link.name)).map((link) => [ids.get(link.name), link]));
   const labels = new Map();
   const assumptions = new Map();
+  const reals = new Map(); // name -> every condition behind it is real and shared
 
   const is = (field, value) => sets.range(field, value, value);
   const not = (set) => minus(ALL, set);
@@ -77,6 +78,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
   const variable = (place, condition) => {
     const name = variableName(side, place, condition);
     labels.set(name, condition.label);
+    reals.set(name, reals.get(name) !== false && condition.shared && condition.real === true);
     if (condition.assumption && condition.shared) assumptions.set(name, condition.label);
     return sets.variable(name);
   };
@@ -613,6 +615,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
     outcomes: [...byKey].map(([key, { outcome, list }]) => ({ key, outcome, set: anyOf(list) })),
     egressUnknown: [...unknown].map(([key, set]) => ({ key, set })),
     assumptions,
+    reals,
     labels,
     domain,
     likelySources,

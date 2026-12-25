@@ -67,6 +67,7 @@ function differenceEntry(difference, index) {
       ['sources', list(difference.sources)],
       ['destinations', list(difference.destinations)],
       ['services', list(difference.services)],
+      ...(difference.when?.length ? [['when', difference.when.join(' or ')]] : []),
       ['example', examplePacket(difference.example)],
       ['old', decided(left)],
       ['new', decided(right)],

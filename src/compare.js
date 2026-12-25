@@ -207,7 +207,9 @@ function compareFamily(context, family, maxNodes, onProgress) {
     if (and(and(back, gone), together) !== EMPTY || and(noEgress(and(back, apart)), noEgress(and(gone, apart))) !== EMPTY) context.sameLink ??= side;
   }
 
-  const different = sets.forAll(difference, 'conditions');
+  const certain = sets.forAll(difference, 'conditions');
+  const alone = underOneCondition(sets, [a, b], difference, certain, keys);
+  const different = anyOf([certain, ...alone.map((each) => each.fields)]);
   const unsure = minus(sets.forSome(maybe, 'conditions'), different);
   if (different !== EMPTY) context.different = true;
   if (unsure !== EMPTY) context.unsettled = true;
@@ -216,7 +218,8 @@ function compareFamily(context, family, maxNodes, onProgress) {
   for (const [name, label] of a.assumptions) if (b.assumptions.has(name)) context.assumptions.add(label);
 
   const space = { family, sets, a, b, keys, addresses, unknown, apart, forwards, drops, domain, strays };
-  explainDifferences(context, space, and(difference, different), context.differences, false);
+  explainDifferences(context, space, and(difference, certain), context.differences, false);
+  for (const { mode, part } of alone) explainDifferences(context, space, and(difference, part), context.differences, false, mode);
   explainDifferences(context, space, and(maybe, unsure), context.unsure, true);
 
   onProgress('Checking the answer');
@@ -224,9 +227,69 @@ function compareFamily(context, family, maxNodes, onProgress) {
   context.nodes += sets.nodeCount();
 }
 
+// ---- "Different, when" ----
+
+/**
+ * The packets that differ when exactly one real shared condition is true, or none, and every other real one is false,
+ * whatever the conditions are that are not real or not shared.
+ * @returns {{mode: object, part: number, fields: number}[]} part keeps the conditions it holds under; fields does not
+ */
+function underOneCondition(sets, results, difference, certain, keys) {
+  const { EMPTY, ALL, and, or, minus } = sets;
+  const asked = sets.variablesIn(difference);
+  const real = asked.filter((name) => results.some((each) => each.reals.has(name)) && results.every((each) => each.reals.get(name) !== false));
+  if (!real.length) return [];
+  const isReal = new Set(real);
+  const known = sets.forAllOf(difference, new Set(asked.filter((name) => !isReal.has(name))));
+  const vars = real.map((name) => sets.variable(name));
+  let none = ALL;
+  let one = EMPTY;
+  for (const variable of [...vars].reverse()) {
+    one = or(and(one, minus(ALL, variable)), and(none, variable));
+    none = and(none, minus(ALL, variable));
+  }
+  const atMostOne = or(one, none);
+  const within = and(known, atMostOne);
+  const project = (set) => sets.forSome(set, 'conditions');
+  const withoutAny = project(and(within, none));
+
+  // relevant: per condition, the packets for which it changes what happens.
+  const relevant = new Map();
+  const under = [];
+  for (const [i, name] of real.entries()) {
+    const cube = and(atMostOne, vars[i]);
+    const fields = project(and(within, vars[i]));
+    let changed = EMPTY;
+    if (and(withoutAny, fields) !== EMPTY) {
+      for (const side of SIDES) {
+        for (const { set } of keys[side].values()) {
+          const [on, off] = [project(and(set, cube)), project(and(set, none))];
+          changed = or(changed, or(minus(on, off), minus(off, on)));
+        }
+      }
+    }
+    relevant.set(name, or(minus(withoutAny, fields), changed));
+    // Where the condition changes nothing, the line about no condition already says it.
+    const extra = minus(minus(fields, certain), minus(withoutAny, changed));
+    if (extra !== EMPTY) under.push({ name, cube, extra });
+  }
+
+  const found = [];
+  const unconditional = minus(withoutAny, certain);
+  if (unconditional !== EMPTY) found.push({ mode: { none: true, relevant }, part: and(unconditional, none), fields: unconditional });
+  if (under.length) {
+    found.push({
+      mode: { names: under.map((each) => each.name) },
+      part: sets.any(under.map((each) => and(each.extra, each.cube))),
+      fields: sets.any(under.map((each) => each.extra)),
+    });
+  }
+  return found;
+}
+
 // ---- Explaining ----
 
-function explainDifferences(context, space, part, list, isUnsure) {
+function explainDifferences(context, space, part, list, isUnsure, mode = null) {
   const { sets, a, b, apart, forwards, drops, domain, family, addresses } = space;
   const { EMPTY, and, minus, or } = sets;
   const which = isUnsure ? 'unsure' : 'differences';
@@ -284,7 +347,7 @@ function explainDifferences(context, space, part, list, isUnsure) {
   if (!cut && minus(sets.forSome(part, 'egress'), covered) !== EMPTY) throw internal('the listed differences leave packets out');
   if (cut) context.cut[which] = true;
 
-  const found = [...groups.values()].map((group) => describe(context, space, group, domain));
+  const found = [...groups.values()].map((group) => describe(context, space, group, domain, mode));
   list.push(...found);
 }
 
@@ -500,7 +563,7 @@ function servicesOf(sets, family, set, domain) {
   return { services, box: and(boxes.reduce(or, EMPTY), whole), truncated };
 }
 
-function describe(context, space, group, domain) {
+function describe(context, space, group, domain, mode) {
   const { sets, family, a, b } = space;
   const { EMPTY, ALL, and, or, any } = sets;
   const set = any(group.sets);
@@ -582,26 +645,40 @@ function describe(context, space, group, domain) {
   };
 
   // A line that holds only for some answers to a condition must say which.
-  let when = '';
-  if (!group.isUnsure && sets.forSome(set, 'conditions') !== sets.forAll(set, 'conditions')) {
+  let phrase = '';
+  let when = [];
+  const labelsOf = (names) => names.map((name) => labelledBy(space, name));
+  if (mode?.names) {
+    const held = mode.names.map((name) => [name, sets.forSome(and(set, sets.variable(name)), 'conditions')]).filter(([, fields]) => fields !== EMPTY);
+    when = labelsOf(held.map(([name]) => name));
+    phrase = `when ${when.length < 3 ? when.join(' or ') : `${when.slice(0, -1).join(', ')} or ${when.at(-1)}`} applies`;
+    // "Hosts" would claim every host for every one of the conditions.
+    if (new Set(held.map(([, fields]) => fields)).size > 1) exact = false;
+  } else if (mode?.none) {
+    const fields = sets.forSome(set, 'conditions');
+    const names = labelsOf([...mode.relevant].filter(([, where]) => and(fields, where) !== EMPTY).map(([name]) => name));
+    if (names.length === 1) when = [`${names[0]} does not apply`];
+    else when = [names.length ? `none of ${joined(names)} applies` : 'no two of its conditions apply at once'];
+    phrase = `when ${when[0]}`;
+  } else if (!group.isUnsure && sets.forSome(set, 'conditions') !== sets.forAll(set, 'conditions')) {
     const phrases = sets.variablesIn(set).map((name) => {
       const variable = sets.variable(name);
       const label = labelledBy(space, name);
       if (and(set, variable) === EMPTY) return `${label} does not apply`;
       return sets.minus(set, variable) === EMPTY ? `${label} applies` : `depending on ${label}`;
     });
-    when = phrases.every((each) => each.startsWith('depending')) ? joined(phrases) : `when ${joined(phrases)}`;
+    phrase = phrases.every((each) => each.startsWith('depending')) ? joined(phrases) : `when ${joined(phrases)}`;
     exact = false;
   }
 
   const difference = {
     kind: group.kind, cause: group.cause, ipVersion: family,
     from: from.map(nameOf), to: to.map(nameOf), sources, destinations, services: service.services,
-    exact, truncated, example, left: sideOf('left'), right: sideOf('right'),
+    exact, truncated, when, example, left: sideOf('left'), right: sideOf('right'),
     unlikelySource, count: group.pairs.size, text: '',
     ...(group.isUnsure ? { why: group.why.length ? group.why : ['the configs do not settle it'] } : {}),
   };
-  difference.text = sentence(difference, group.byPacketEgress, when);
+  difference.text = sentence(difference, group.byPacketEgress, phrase);
   return difference;
 }
 

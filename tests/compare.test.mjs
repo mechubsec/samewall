@@ -436,7 +436,7 @@ function generator(seed) {
   const some = (list) => (chance(50) ? 'any' : [...new Set([choose(list), choose(list)])]);
   const NAMES = ['wan', 'lan', 'dmz'];
   const PREFIXES = ['10.1.10.0/24', '10.1.10.0/28', '10.1.10.5', '10.1.20.0/24', '10.1.20.10', '198.51.100.0/24', '203.0.113.3', '0.0.0.0/0'];
-  const conditions = () => condition(choose(['app:a', 'app:b']), chance(85));
+  const conditions = () => ({ ...condition(choose(['app:a', 'app:b']), chance(85)), real: chance(75) });
   const list = () => ({
     ranges: chance(40) ? [range('0.0.0.0/0')] : [range(choose(PREFIXES))],
     conditions: chance(8) ? [conditions()] : [],
@@ -601,4 +601,50 @@ test('a cut list says so for the list that was cut, and truncated is only about 
   assert.match(report.headline, /: 1 difference, and at least \d+ things the configs cannot settle\.$/);
   assert.deepEqual(report.unsure.filter((each) => each.truncated), []);
   assert.equal(compare({}, {}).cut, false);
+});
+
+// "Different, when": one real shared condition is enough to say "different".
+const real = (key, shared = true) => ({ ...condition(key, shared), real: true });
+const app = (name, keys, action = 'permit') => web({ conditions: keys.map((each) => [each]) }, { name, action });
+
+test('permit to deny on a rule for one application is "different", with when', () => {
+  const report = compare({ rules: [app('a', [real('app:fb')])] }, { rules: [app('a', [real('app:fb')], 'drop')] });
+  assert.equal(report.verdict, 'different');
+  assert.deepEqual(report.unsure.length, 0);
+  const [line] = ipv4(report);
+  assert.deepEqual([ipv4(report).length, line.kind, line.when], [1, 'closed', ['app:fb']]);
+  assert.match(line.text, /by tcp 443, when app:fb applies\.$/);
+});
+
+test('one-sided, unknown or two conditions at once stay "cannot-tell"', () => {
+  const flip = (keys, extra = []) => compare({ rules: [...extra, app('a', keys)] }, { rules: [...extra, app('a', keys, 'drop')] });
+  assert.equal(flip([real('app:fb', false)]).verdict, 'cannot-tell');
+  assert.equal(flip([condition('app:fb')]).verdict, 'cannot-tell');
+  assert.equal(flip([real('app:a'), real('app:b')]).verdict, 'cannot-tell');
+  // Something this tool does not know could hide it: a policy order, or a rule it did not understand.
+  assert.equal(flip([real('app:fb'), condition('policy order')]).verdict, 'cannot-tell');
+  assert.equal(flip([real('app:fb')], [app('odd', [], 'drop')].map((each) => ({ ...each, unread: [unreadLine(true)] }))).verdict, 'cannot-tell');
+});
+
+test('opposite effects under two different conditions are two items', () => {
+  const rules = (first, second) => [app('a', [real('app:a')], first), app('b', [real('app:b')], second)];
+  const report = compare({ rules: rules('drop', 'permit') }, { rules: rules('permit', 'drop') });
+  assert.deepEqual(ipv4(report).map((each) => [each.kind, each.when]).sort(), [['closed', ['app:b']], ['opened', ['app:a']]]);
+});
+
+test('alternatives in one rule make one item; what happens without a condition says so', () => {
+  const either = (action) => web({ conditions: [[real('app:a'), real('app:b')]] }, { action });
+  const both = compare({ rules: [either('permit')] }, { rules: [either('drop')] });
+  assert.deepEqual(ipv4(both).map((each) => each.when), [['app:a', 'app:b']]);
+  assert.match(both.differences[0].text, /when app:a or app:b applies\.$/);
+
+  const blocked = app('a', [real('app:a')], 'drop');
+  const without = compare({ rules: [blocked, web()] }, { rules: [blocked, web({}, { action: 'drop' })] });
+  assert.equal(without.verdict, 'different');
+  assert.deepEqual(ipv4(without).map((each) => each.when), [['app:a does not apply']]);
+  assert.match(without.differences[0].text, /when app:a does not apply\.$/);
+});
+
+test('a change that no condition touches carries an empty when', () => {
+  assert.deepEqual(ipv4(compare({}, { rules: [] }))[0].when, []);
 });

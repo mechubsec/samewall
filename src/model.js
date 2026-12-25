@@ -15,6 +15,8 @@ import { formatRange, widthOf } from './ip.js';
  * @property {boolean} shared  false: belongs to this side only and never equals anything on the other
  * @property {boolean} assumption  true: sharing it between two different vendors is an assumption
  * @property {number[]} lines
+ * @property {boolean} [real]  true for some traffic and false for other, independent of the others (application, user, FQDN, geography,
+ *   feed, URL category, recurring schedule). Never for something this tool does not know.
  *
  * @typedef {{ranges: Range[], conditions: Condition[], negated: boolean}} Addresses
  *   matches when the address is in any range or any condition is true; negated flips the whole
@@ -271,7 +273,7 @@ export function checkModel(firewall) {
   const conditions = (list, path) => {
     need(Array.isArray(list), path, 'needs a list');
     for (const each of list) {
-      need(typeof each.key === 'string' && each.key !== '' && typeof each.label === 'string' && typeof each.shared === 'boolean' && typeof each.assumption === 'boolean', path, 'has a bad condition');
+      need(typeof each.key === 'string' && each.key !== '' && typeof each.label === 'string' && typeof each.shared === 'boolean' && typeof each.assumption === 'boolean' && ['boolean', 'undefined'].includes(typeof each.real), path, 'has a bad condition');
       lines(each.lines, `${path}.lines`);
     }
   };

@@ -343,3 +343,12 @@ test('two random 200-rule first-match passes finish in under 5 seconds', () => {
   assert.notEqual(second, first);
   assert.ok(performance.now() - started < 5000);
 });
+
+test('forAllOf quantifies only the named conditions', () => {
+  const sets = createSets({ family: 4 });
+  const [a, b] = ['a', 'b'].map((name) => sets.variable(name));
+  const either = sets.or(a, b);
+  assert.equal(sets.forAllOf(either, new Set(['b'])), a);
+  assert.equal(sets.forAllOf(sets.and(a, b), new Set(['a'])), sets.EMPTY);
+  assert.equal(sets.forAllOf(either, new Set()), either);
+});
