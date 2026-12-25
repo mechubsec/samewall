@@ -611,3 +611,106 @@ username x password y
 logging enable
 `, spare(' description ospf area 9\n')), base);
 });
+
+test('two nat lines for one object: the later one is read and the other is reported', () => {
+  const twice = `object network S
+ host 10.0.0.5
+ nat (inside,outside) static 192.0.2.8
+ nat (inside,outside) static 192.0.2.9`;
+  const blocks = twice.replace(' nat (inside,outside) static 192.0.2.9', 'object network S\n nat (inside,outside) static 192.0.2.9');
+  for (const text of [twice, blocks]) {
+    const firewall = readAsa(config(text));
+    assert.deepEqual(firewall.snat.map((rule) => formatIp({ family: 4, value: rule.to.map[0].toLow })), ['192.0.2.9']);
+    assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]), [['nat', 'nat (inside,outside) static 192.0.2.8']]);
+  }
+});
+
+test('config text never ends in "bad model"', () => {
+  const odd = [
+    'interface GigabitEthernet0/3\n nameif inside\n security-level 100',
+    'access-list A extended permit tcp any any range 80 70\naccess-group A in interface inside',
+    'object network S\n host 10.0.0.5\n nat (inside,outside) static 192.0.2.8 service ip 1 2',
+    'route outside 10.9.0.0 255.255.0.0 192.0.2.254 ' + '9'.repeat(400),
+  ];
+  for (const extra of odd) {
+    const firewall = readAsa(config(extra));
+    const reported = firewall.notUnderstood.length + firewall.stages[0].rules.filter((rule) => rule.unread.length).length;
+    assert.ok(reported > 0, extra);
+  }
+  const lines = office.split('\n');
+  lines.forEach((_, i) => {
+    for (const changed of [lines.toSpliced(i, 1), lines.toSpliced(i, 0, lines[i])]) {
+      try {
+        readAsa(changed.join('\n'));
+      } catch (error) {
+        assert.ok(error instanceof ReaderError, `line ${i + 1}: ${error.message}`);
+      }
+    }
+  });
+});
+
+test('an interface without IPv6 configured: whether it takes IPv6 packets is not settled', () => {
+  const firewall = readAsa(config('', `${dmz} ipv6 enable
+`));
+  assert.deepEqual(firewall.links.map((link) => [link.name, link.carries]), [['outside', { 6: null }], ['inside', { 6: null }], ['dmz', undefined]]);
+  assert.deepEqual(readAsa(office).links.map((link) => link.carries?.[6]), [undefined, undefined, null, null, null]);
+});
+
+test('conditions that are true for some traffic and not other traffic are marked real', () => {
+  const rule = (time) => rulesOf(config(`time-range T
+${time.map((each) => ` ${each}`).join('\n')}
+object network SITE
+ fqdn updates.example.com
+access-list A extended permit tcp user LOCAL\\alex any object SITE eq 443 time-range T
+access-group A in interface inside`))[0].match;
+  const real = (time) => rule(time).conditions.flat().map((each) => each.real ?? false);
+  assert.equal(rule(['periodic daily 9:00 to 17:00']).destination.conditions[0].real, true);
+  assert.deepEqual(real(['periodic daily 9:00 to 17:00']), [true, true]);
+  assert.deepEqual(real(['periodic monday 8:00 to friday 17:00']), [true, true]);
+  assert.deepEqual(real(['absolute start 09:00 24 December 2026 end 09:00 25 December 2026']), [true, false]);
+  assert.deepEqual(real(['absolute end 09:00 25 December 2026', 'periodic daily 9:00 to 17:00']), [true, false]);
+  const vpn = rulesOf(config('crypto map M interface outside\naccess-list A extended deny ip any any\naccess-group A in interface outside'));
+  assert.equal(vpn[0].match.conditions[0][0].real, undefined);
+});
+
+test('a route or NAT rule with an unknown option is kept and reported', () => {
+  const route = readAsa(config('route outside 10.9.0.0 255.255.0.0 192.0.2.254 1 wobble'));
+  assert.deepEqual(route.routes.map((each) => each.nextHop), ['192.0.2.254']);
+  assert.deepEqual(route.notUnderstood.map((each) => each.scope), ['routes']);
+  for (const text of [
+    'nat (inside,outside) source static any any wobble',
+    'nat (inside,outside) after-auto source dynamic any interface wobble 7',
+    'object network S\n host 10.0.0.5\n nat (inside,outside) static 192.0.2.9 wobble',
+  ]) {
+    const firewall = readAsa(config(text));
+    assert.equal(firewall.snat.length, 1, text);
+    assert.deepEqual(firewall.notUnderstood.map((each) => each.scope), ['nat'], text);
+  }
+});
+
+test('an unknown line under an object keeps its NAT rules; access list entries that use it are unread', () => {
+  const firewall = readAsa(config(`object network S
+ wobble
+ host 10.0.0.5
+ nat (inside,outside) static 192.0.2.9
+object network M
+ host 192.0.2.8
+ wobble
+object service P
+ service tcp destination eq 80
+ wobble
+nat (inside,outside) source static any any destination static M S service P P
+access-list A extended permit ip object S any
+access-group A in interface inside`));
+  assert.deepEqual(firewall.snat.map((rule) => rule.name), ['manual nat 1', 'manual nat 1 (reverse)', 'object nat S']);
+  assert.equal(firewall.stages[0].rules[0].unread.length, 1);
+  assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]).sort(), [['nat', 'object M: wobble'], ['nat', 'object P: wobble'], ['nat', 'object S: wobble']]);
+});
+
+test('an unknown line under an object whose only NAT rule is inactive is not reported', () => {
+  const firewall = readAsa(config(`object network S
+ host 10.0.0.5
+ wobble
+ nat (inside,outside) static 192.0.2.9 inactive`));
+  assert.deepEqual(firewall.notUnderstood, []);
+});

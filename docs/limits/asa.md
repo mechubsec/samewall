@@ -60,7 +60,21 @@ it came through a tunnel, so the reader adds a permit that rests on a condition:
 - A `vpn-filter` is not read; its presence is reported as not understood.
 - A cleartext packet that a crypto map would drop is not modeled.
 
+## IPv6 on an interface without it
+
+IPv6 is disabled on an interface until it has an `ipv6 address` or `ipv6 enable` (ASA command reference, `ipv6 address`
+and `ipv6 enable`). No Cisco page was found that says what happens to IPv6 packets arriving there, so the answer for
+them is "can't tell" (`carries: null`). IPv4 on an interface without an IPv4 address is not marked.
+
 ## Not read
+
+- An unknown option on a route or a NAT rule: what was read is kept and the line is reported. A `tunneled` default
+  route is left out and reported. An unknown line under an object that NAT uses is passed over and reported; access
+  list entries that use the object are unread.
+
+- Two `nat` lines for one object: Cisco's NAT guide allows one and does not say what a second does. The later one
+  is read and the earlier one is reported as not understood. A second interface with the same `nameif` is skipped
+  and reported.
 
 - Multiple-context system configs, transparent mode, versions before 8.3.
 - VRFs: one routing table is read at a time, and every VRF route or interface line is reported as not understood.
