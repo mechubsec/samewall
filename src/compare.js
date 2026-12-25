@@ -217,7 +217,7 @@ function compareFamily(context, family, maxNodes, onProgress) {
   // An assumption counts only when both sides ask the same question.
   for (const [name, label] of a.assumptions) if (b.assumptions.has(name)) context.assumptions.add(label);
 
-  const space = { family, sets, a, b, keys, addresses, unknown, apart, forwards, drops, domain, strays };
+  const space = { family, sets, a, b, keys, compared, addresses, unknown, apart, forwards, drops, domain, strays };
   explainDifferences(context, space, and(difference, certain), context.differences, false);
   for (const { mode, part } of alone) explainDifferences(context, space, and(difference, part), context.differences, false, mode);
   explainDifferences(context, space, and(maybe, unsure), context.unsure, true);
@@ -470,10 +470,12 @@ function addPair(context, space, groups, pair) {
     const key = JSON.stringify([kind, cause, why, identity, each && String(each[0])]);
     let group = groups.get(key);
     if (!group) {
-      group = { kind, cause, why, isUnsure, sides, separate: pair.separate, sets: [], rules: { left: new Set(), right: new Set() }, pairs: new Set(), egress: { left: new Set(), right: new Set() }, byPacketEgress: false };
+      group = { kind, cause, why, isUnsure, sides, separate: pair.separate, sets: [], rules: { left: new Set(), right: new Set() }, pairs: new Set(), effects: new Map(), egress: { left: new Set(), right: new Set() }, byPacketEgress: false };
       groups.set(key, group);
     }
     group.sets.push(part);
+    const effect = [comparedKey(left.outcome), comparedKey(right.outcome)];
+    group.effects.set(effect.join('\n'), effect);
     // The words shown are those of the first rule. "Dropped" says more than "sent back", which only some links do.
     const rank = (each) => (each.result.startsWith('sent back') ? 1e9 : 0) + (each.ruleIndex ?? 1e6);
     for (const side of SIDES) if (rank(sides[side]) < rank(group.sides[side])) group.sides[side] = sides[side];
@@ -606,6 +608,98 @@ function servicesOf(sets, family, set, domain) {
   return { services, box: and(boxes.reduce(or, EMPTY), whole), truncated };
 }
 
+const SHOWN_CONDITIONS = 3;
+
+/**
+ * The conditions a line must name so that it is true: "when ... applies and ... does not apply".
+ * A line marked exact holds for every packet it shows, whatever the conditions it does not name.
+ */
+function conditionsOf(space, group, set, mode) {
+  const { sets, a, b, apart, compared } = space;
+  const { EMPTY, ALL, and, minus } = sets;
+  const nothing = { phrase: '', when: [], exact: true };
+  if (group.isUnsure) return nothing;
+
+  // The packets of the line, and where (packet, conditions) its effect happens.
+  const forget = (each) => (group.separate ? sets.forSome(each, 'egress') : each);
+  const fields = forget(sets.forSome(set, 'conditions'));
+  const under = (side, key) => {
+    const held = compared[side].get(key)?.set ?? EMPTY;
+    return group.separate ? forget(and(held, apart)) : held;
+  };
+  const effect = sets.any([...group.effects.values()].map(([old, fresh]) => and(under('left', old), under('right', fresh))));
+  if (minus(fields, effect) === EMPTY) return nothing;
+
+  // Under "one real condition", a line's packets hold under one of a few: those are alternatives.
+  // Every member has exactly one of them, so they are taken off one by one. Trying each name on each line is far slower.
+  const found = new Set();
+  for (let rest = mode?.names ? set : EMPTY; rest !== EMPTY;) {
+    const { conditions } = sets.pick(rest);
+    const name = mode.names.find((each) => conditions.get(each));
+    found.add(name);
+    rest = minus(rest, sets.variable(name));
+  }
+  const alternatives = (mode?.names ?? []).filter((name) => found.has(name));
+  const either = alternatives.length ? sets.any(alternatives.map((name) => sets.variable(name))) : ALL;
+
+  const literals = sets.variablesIn(and(effect, fields)).filter((name) => !found.has(name)).map((name) => {
+    const variable = sets.variable(name);
+    if (and(set, variable) === EMPTY) return { name, value: false };
+    return { name, value: minus(set, variable) === EMPTY ? true : null };
+  });
+  const holds = (list) => {
+    const cube = list.reduce((result, { name, value }) => {
+      if (value === null) return result;
+      return and(result, value ? sets.variable(name) : minus(ALL, sets.variable(name)));
+    }, either);
+    return minus(and(fields, cube), effect) === EMPTY;
+  };
+  const proven = holds(literals);
+  // Leave out what the line does not need. shortcut: not tried above 30, where the line is cut short anyway.
+  let needed = literals;
+  if (proven && literals.length <= 30) {
+    for (const each of [...literals].sort((one, other) => Number(one.value === true) - Number(other.value === true))) {
+      const without = needed.filter((other) => other !== each);
+      if (holds(without)) needed = without;
+    }
+  }
+  if (proven) needed = needed.filter((each) => each.value !== null);
+
+  // An address condition says which address it was matched against.
+  const word = (name, value) => {
+    const label = labelledBy(space, name);
+    const place = /^(?:(?:left|right)! )?(translated destination|destination|source) /.exec(name)?.[1];
+    if (value === null) return { phrase: `depending on ${label}`, entry: `depending on ${label}` };
+    if (place) {
+      const text = `the ${place} ${value ? 'matches' : 'does not match'} ${label}`;
+      return { phrase: text, entry: text };
+    }
+    return { phrase: `${label} ${value ? 'applies' : 'does not apply'}`, entry: value ? label : `${label} does not apply` };
+  };
+  const parts = needed.map(({ name, value }) => word(name, value));
+  if (alternatives.length) {
+    const words = alternatives.map((name) => word(name, true));
+    const or = (list) => (list.length < 3 ? list.join(' or ') : `${list.slice(0, -1).join(', ')} or ${list.at(-1)}`);
+    const addressed = words.every((each) => each.phrase === each.entry);
+    parts.unshift({
+      phrase: addressed ? or(words.map((each) => each.phrase)) : `${or(words.map((each) => each.entry))} applies`,
+      entry: or(words.map((each) => each.entry)),
+    });
+  }
+  const more = parts.length - SHOWN_CONDITIONS;
+  const rest = more > 0 ? [`${more} more condition${more === 1 ? '' : 's'}`] : [];
+  const shown = parts.slice(0, SHOWN_CONDITIONS);
+  const phrases = [...shown.map((each) => each.phrase), ...rest];
+  const real = (name) => [a, b].some((each) => each.reals.has(name)) && [a, b].every((each) => each.reals.get(name) !== false);
+  return {
+    phrase: phrases.every((each) => each.startsWith('depending')) ? joined(phrases) : `when ${joined(phrases)}`,
+    when: [...shown.map((each) => each.entry), ...rest],
+    exact: proven && more <= 0 && needed.every(({ name }) => real(name))
+      // "Hosts" would claim every host for every one of the alternatives.
+      && new Set(alternatives.map((name) => sets.forSome(and(set, sets.variable(name)), 'conditions'))).size <= 1,
+  };
+}
+
 function describe(context, space, group, domain, mode) {
   const { sets, family, a, b } = space;
   const { EMPTY, ALL, and, or, any } = sets;
@@ -687,40 +781,9 @@ function describe(context, space, group, domain, mode) {
     };
   };
 
-  // A line that holds only for some answers to a condition must say which.
-  let phrase = '';
-  let when = [];
-  const labelsOf = (names) => names.map((name) => labelledBy(space, name));
-  if (mode?.names) {
-    // Exactly one of these is true in every member: take them off one by one. Trying each name on each line is far slower.
-    const found = new Set();
-    for (let rest = set; rest !== EMPTY;) {
-      const { conditions } = sets.pick(rest);
-      const name = mode.names.find((each) => conditions.get(each));
-      found.add(name);
-      rest = sets.minus(rest, sets.variable(name));
-    }
-    const held = mode.names.filter((name) => found.has(name)).map((name) => [name, sets.forSome(and(set, sets.variable(name)), 'conditions')]);
-    when = labelsOf(held.map(([name]) => name));
-    phrase = `when ${when.length < 3 ? when.join(' or ') : `${when.slice(0, -1).join(', ')} or ${when.at(-1)}`} applies`;
-    // "Hosts" would claim every host for every one of the conditions.
-    if (new Set(held.map(([, fields]) => fields)).size > 1) exact = false;
-  } else if (mode?.none) {
-    const fields = sets.forSome(set, 'conditions');
-    const names = labelsOf([...mode.relevant].filter(([, where]) => and(fields, where) !== EMPTY).map(([name]) => name));
-    if (names.length === 1) when = [`${names[0]} does not apply`];
-    else when = [names.length ? `none of ${joined(names)} applies` : 'no two of its conditions apply at once'];
-    phrase = `when ${when[0]}`;
-  } else if (!group.isUnsure && sets.forSome(set, 'conditions') !== sets.forAll(set, 'conditions')) {
-    const phrases = sets.variablesIn(set).map((name) => {
-      const variable = sets.variable(name);
-      const label = labelledBy(space, name);
-      if (and(set, variable) === EMPTY) return `${label} does not apply`;
-      return sets.minus(set, variable) === EMPTY ? `${label} applies` : `depending on ${label}`;
-    });
-    phrase = phrases.every((each) => each.startsWith('depending')) ? joined(phrases) : `when ${joined(phrases)}`;
-    exact = false;
-  }
+  const conditions = conditionsOf(space, group, set, mode);
+  const { phrase, when } = conditions;
+  exact &&= conditions.exact;
 
   const difference = {
     kind: group.kind, cause: group.cause, ipVersion: family,

@@ -721,13 +721,13 @@ test('one-sided, unknown or two conditions at once stay "cannot-tell"', () => {
 test('opposite effects under two different conditions are two items', () => {
   const rules = (first, second) => [app('a', [real('app:a')], first), app('b', [real('app:b')], second)];
   const report = compare({ rules: rules('drop', 'permit') }, { rules: rules('permit', 'drop') });
-  assert.deepEqual(ipv4(report).map((each) => [each.kind, each.when]).sort(), [['closed', ['app:b']], ['opened', ['app:a']]]);
+  assert.deepEqual(ipv4(report).map((each) => [each.kind, each.when]).sort(), [['closed', ['app:b', 'app:a does not apply']], ['opened', ['app:a']]]);
 });
 
 test('alternatives in one rule make one item; what happens without a condition says so', () => {
   const either = (action) => web({ conditions: [[real('app:a'), real('app:b')]] }, { action });
   const both = compare({ rules: [either('permit')] }, { rules: [either('drop')] });
-  assert.deepEqual(ipv4(both).map((each) => each.when), [['app:a', 'app:b']]);
+  assert.deepEqual(ipv4(both).map((each) => each.when), [['app:a or app:b']]);
   assert.match(both.differences[0].text, /when app:a or app:b applies\.$/);
 
   const blocked = app('a', [real('app:a')], 'drop');
@@ -801,4 +801,113 @@ test('rules of another routing table are marked as not compared', () => {
   const report = compareFirewalls(read(), read());
   assert.deepEqual(report.left.rules.map((each) => each.compared), [true, false]);
   assert.match(toText(report), /srx, 1 rule, 1 more not compared\)/);
+});
+
+// ---- A sentence marked exact is true for every packet and every value of the conditions it does not name ----
+
+/** Each entry of `when` must hold: "X does not apply" (X false) or "X or Y" (one of them true). */
+function allowedBy(when, values) {
+  return when.every((entry) => {
+    const not = /^(.*) does not apply$/.exec(entry);
+    if (not) return !values.get(not[1]);
+    return entry.replace(/ applies$/, '').split(' or ').some((label) => values.get(label));
+  });
+}
+
+/** Every exact difference of a pair, checked against the oracle at the ends of its ranges, for every value. */
+function checkExact(left, right, keys) {
+  const [old, fresh] = [firewall(left), firewall(right)];
+  const report = compareFirewalls(old, fresh);
+  const table = pairLinks(old, fresh, []);
+  const row = (name) => table.rows.findIndex((each) => (each.left ?? each.right) === name);
+  const ends = (text, fallback) => {
+    if (text === 'any') return [ip(fallback)];
+    const [first, last] = text.split('-');
+    const { low, high } = last ? { low: ip(first), high: ip(last) } : range(first);
+    return [low, high];
+  };
+  let checked = 0;
+  for (const item of report.differences.filter((each) => each.ipVersion === 4 && each.exact)) {
+    for (let bits = 0; bits < 2 ** keys.length; bits++) {
+      const values = new Map(keys.map((key, i) => [key, Boolean(bits & (1 << i))]));
+      if (!allowedBy(item.when, values)) continue;
+      const conditions = new Map(keys.map((key) => [`rule ${key}`, values.get(key)]));
+      for (const service of item.services) {
+        const port = service === 'any' ? 443 : Number(/\d+$/.exec(service)[0]);
+        for (const from of item.from) {
+          for (const source of item.sources.flatMap((each) => ends(each, '10.1.10.7'))) {
+            for (const destination of item.destinations.flatMap((each) => ends(each, '198.51.100.7'))) {
+              const packet = { family: 4, ingress: row(from), egress: 0, protocol: 6, sourcePort: 40000, destinationPort: port, source, destination, conditions };
+              // Own addresses are another item, and "any" covers them.
+              const [before, after] = [outcomeOf(old, 'left', table.leftId, packet), outcomeOf(fresh, 'right', table.rightId, packet)].map((each) => each.outcome.kind);
+              if (before === 'self' || after === 'self') continue;
+              if (from !== 'lan') continue;
+              const what = `${item.text} with ${[...values].filter(([, on]) => on).map(([key]) => key)} port ${port}: ${before} then ${after}`;
+              if (item.kind === 'opened') assert.ok(before === 'drop' && after === 'forward', what);
+              else if (item.kind === 'closed') assert.ok(before === 'forward' && after === 'drop', what);
+              else assert.ok(compared(outcomeOf(old, 'left', table.leftId, packet).outcome) !== compared(outcomeOf(fresh, 'right', table.rightId, packet).outcome), what);
+              checked++;
+            }
+          }
+        }
+      }
+    }
+  }
+  return { report, checked };
+}
+
+const lanOnly = { in: ['lan'], out: ['wan'] };
+const allow = (name, keys, extra = {}) => rule(name, { ...lanOnly, match: match({ services: tcp(443), conditions: keys.map((each) => [each]) }), ...extra });
+const deny = (name, keys) => allow(name, keys, { action: 'drop' });
+const once = () => condition('once', true);
+
+test('a condition that is not real and decides the direction is named, and the line is not exact', () => {
+  // I5: the new rule also waits for a one-time schedule, and leads elsewhere by nothing else.
+  const left = { rules: [allow('a', [real('x')])] };
+  const right = { rules: [allow('a', [real('x'), once()])], routes: [route('0.0.0.0/0', 'wan', '203.0.113.4')] };
+  const { report } = checkExact(left, right, ['x', 'once']);
+  const items = report.differences.filter((each) => each.ipVersion === 4);
+  assert.ok(items.length > 0);
+  for (const each of items) {
+    assert.equal(each.exact, false, each.text);
+    assert.match(each.text, /once/, each.text);
+  }
+});
+
+test('a real condition that has to be false is named too', () => {
+  const guest = deny('guest', [real('guest')]);
+  const { report, checked } = checkExact({ rules: [guest, allow('fb', [real('fb')])] }, { rules: [guest, deny('fb', [real('fb')])] }, ['guest', 'fb']);
+  const [item] = ipv4(report);
+  assert.deepEqual([item.exact, item.when], [true, ['fb', 'guest does not apply']]);
+  assert.match(item.text, /when fb applies and guest does not apply\.$/);
+  assert.ok(checked > 0);
+});
+
+test('every branch: no line marked exact is false for some value of a condition it does not name', () => {
+  const [x, y, z] = [real('x'), real('y'), real('z')];
+  const cases = [
+    // whatever the conditions; only the effect depends on one
+    [[allow('a', [x])], [deny('a', [x]), allow('rest', [])], ['x']],
+    [[allow('all', [])], [deny('some', [x, y])], ['x', 'y']],
+    // one real condition
+    [[allow('a', [x])], [deny('a', [x])], ['x']],
+    [[deny('g', [y]), allow('a', [x])], [deny('g', [y]), deny('a', [x])], ['x', 'y']],
+    [[deny('g', [once()]), allow('a', [x])], [deny('g', [once()]), deny('a', [x])], ['x', 'once']],
+    // alternatives, with and without something that must be false
+    [[deny('g', [z]), web({ conditions: [[x, y]] }, lanOnly)], [deny('g', [z]), web({ conditions: [[x, y]] }, { ...lanOnly, action: 'drop' })], ['x', 'y', 'z']],
+    // without any condition
+    [[deny('a', [x]), allow('rest', [])], [deny('a', [x]), deny('rest', [])], ['x']],
+    [[deny('a', [x]), deny('b', [once()]), allow('rest', [])], [deny('a', [x]), deny('b', [once()])], ['x', 'once']],
+  ];
+  let checked = 0;
+  for (const [left, right, keys] of cases) checked += checkExact({ rules: left }, { rules: right }, keys).checked;
+  assert.ok(checked > 20);
+});
+
+test('a when phrase says whether a name was matched as the destination', () => {
+  const name = { ...real('updates.example.com'), label: 'FQDN updates.example.com' };
+  const to = (action) => rule('u', { ...lanOnly, action, match: match({ services: tcp(443), destination: { ranges: [], conditions: [name], negated: false } }) });
+  const [item] = ipv4(compare({ rules: [to('permit')] }, { rules: [to('drop')] }));
+  assert.match(item.text, /, when the destination matches FQDN updates\.example\.com\.$/);
+  assert.deepEqual(item.when, ['the destination matches FQDN updates.example.com']);
 });
