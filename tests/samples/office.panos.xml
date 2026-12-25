@@ -1,0 +1,331 @@
+<?xml version="1.0"?>
+<config version="11.1.0">
+  <devices>
+    <entry name="localhost.localdomain">
+      <deviceconfig>
+        <system>
+          <hostname>office-fw</hostname>
+        </system>
+      </deviceconfig>
+      <network>
+        <interface>
+          <ethernet>
+          <entry name="ethernet1/1">
+            <layer3>
+              <ip><entry name="203.0.113.2/29"/></ip><ipv6><enabled>yes</enabled><address><entry name="2001:db8:ffff::2/64"/></address></ipv6>
+            </layer3>
+          </entry>
+          <entry name="ethernet1/2">
+            <layer3>
+              <ip><entry name="10.1.10.1/24"/></ip><ipv6><enabled>yes</enabled><address><entry name="2001:db8:1:10::1/64"/></address></ipv6>
+            </layer3>
+          </entry>
+          <entry name="ethernet1/3">
+            <layer3>
+              <ip><entry name="10.1.20.1/24"/></ip>
+            </layer3>
+          </entry>
+          <entry name="ethernet1/4">
+            <layer3>
+              <ip><entry name="10.1.30.1/24"/></ip>
+            </layer3>
+          </entry>
+          </ethernet>
+          <tunnel>
+            <units>
+              <entry name="tunnel.1"/>
+            </units>
+          </tunnel>
+        </interface>
+        <virtual-router>
+          <entry name="default">
+            <interface><member>ethernet1/1</member><member>ethernet1/2</member><member>ethernet1/3</member><member>ethernet1/4</member><member>tunnel.1</member></interface>
+            <routing-table>
+              <ip>
+                <static-route>
+                  <entry name="default-v4">
+                    <destination>0.0.0.0/0</destination>
+                    <interface>ethernet1/1</interface>
+                    <nexthop><ip-address>203.0.113.1</ip-address></nexthop>
+                  </entry>
+                  <entry name="hq">
+                    <destination>10.9.0.0/16</destination>
+                    <interface>tunnel.1</interface>
+                  </entry>
+                </static-route>
+              </ip>
+              <ipv6>
+                <static-route>
+                  <entry name="default-v6">
+                    <destination>::/0</destination>
+                    <interface>ethernet1/1</interface>
+                    <nexthop><ipv6-address>2001:db8:ffff::1</ipv6-address></nexthop>
+                  </entry>
+                </static-route>
+              </ipv6>
+            </routing-table>
+          </entry>
+        </virtual-router>
+      </network>
+      <vsys>
+        <entry name="vsys1">
+          <import>
+            <network>
+              <interface><member>ethernet1/1</member><member>ethernet1/2</member><member>ethernet1/3</member><member>ethernet1/4</member><member>tunnel.1</member></interface>
+            </network>
+          </import>
+          <zone>
+          <entry name="untrust"><network><layer3><member>ethernet1/1</member></layer3></network></entry>
+          <entry name="trust"><network><layer3><member>ethernet1/2</member></layer3></network></entry>
+          <entry name="dmz"><network><layer3><member>ethernet1/3</member></layer3></network></entry>
+          <entry name="guest"><network><layer3><member>ethernet1/4</member></layer3></network></entry>
+          <entry name="vpn"><network><layer3><member>tunnel.1</member></layer3></network></entry>
+          </zone>
+          <address>
+          <entry name="kiosk"><ip-netmask>10.1.10.200</ip-netmask></entry>
+          <entry name="users-net"><ip-netmask>10.1.10.0/24</ip-netmask></entry>
+          <entry name="users-v6"><ip-netmask>2001:db8:1:10::/64</ip-netmask></entry>
+          <entry name="servers-net"><ip-netmask>10.1.20.0/24</ip-netmask></entry>
+          <entry name="guest-net"><ip-netmask>10.1.30.0/24</ip-netmask></entry>
+          <entry name="app-server"><ip-netmask>10.1.20.10</ip-netmask></entry>
+          <entry name="file-server"><ip-netmask>10.1.20.20</ip-netmask></entry>
+          <entry name="hq-net"><ip-netmask>10.9.0.0/16</ip-netmask></entry>
+          <entry name="hq-admins"><ip-netmask>10.9.5.0/24</ip-netmask></entry>
+          <entry name="rdp-hosts"><ip-range>10.1.10.50-10.1.10.80</ip-range></entry>
+          <entry name="update-net"><ip-netmask>198.51.100.0/24</ip-netmask></entry>
+          <entry name="partner-net"><ip-netmask>198.51.100.128/26</ip-netmask></entry>
+          <entry name="public-web"><ip-netmask>203.0.113.3</ip-netmask></entry>
+          <entry name="public-file"><ip-netmask>203.0.113.4</ip-netmask></entry>
+          </address>
+          <service>
+          <entry name="tcp-22"><protocol><tcp><port>22</port></tcp></protocol></entry>
+          <entry name="tcp-53"><protocol><tcp><port>53</port></tcp></protocol></entry>
+          <entry name="tcp-80"><protocol><tcp><port>80</port></tcp></protocol></entry>
+          <entry name="tcp-443"><protocol><tcp><port>443</port></tcp></protocol></entry>
+          <entry name="tcp-445"><protocol><tcp><port>445</port></tcp></protocol></entry>
+          <entry name="tcp-3389"><protocol><tcp><port>3389</port></tcp></protocol></entry>
+          <entry name="tcp-8443"><protocol><tcp><port>8443</port></tcp></protocol></entry>
+          <entry name="udp-53"><protocol><udp><port>53</port></udp></protocol></entry>
+          <entry name="udp-123"><protocol><udp><port>123</port></udp></protocol></entry>
+          <entry name="udp-443"><protocol><udp><port>443</port></udp></protocol></entry>
+          </service>
+          <rulebase>
+            <security>
+              <rules>
+            <entry name="block-kiosk">
+              <from><member>trust</member></from>
+              <to><member>untrust</member><member>dmz</member><member>guest</member><member>vpn</member></to>
+              <source><member>kiosk</member></source>
+              <destination><member>any</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>any</member></service>
+              <action>drop</action>
+            </entry>
+            <entry name="users-web">
+              <from><member>trust</member></from>
+              <to><member>untrust</member></to>
+              <source><member>users-net</member></source>
+              <destination><member>any</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>tcp-80</member><member>tcp-443</member><member>udp-443</member></service>
+              <action>allow</action>
+            </entry>
+            <entry name="users-dns-ntp">
+              <from><member>trust</member></from>
+              <to><member>untrust</member></to>
+              <source><member>users-net</member></source>
+              <destination><member>any</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>tcp-53</member><member>udp-53</member><member>udp-123</member></service>
+              <action>allow</action>
+            </entry>
+            <entry name="users-ping">
+              <from><member>trust</member></from>
+              <to><member>untrust</member></to>
+              <source><member>users-net</member></source>
+              <destination><member>any</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>ping</member></application>
+              <service><member>application-default</member></service>
+              <action>allow</action>
+            </entry>
+            <entry name="users-app">
+              <from><member>trust</member></from>
+              <to><member>dmz</member></to>
+              <source><member>users-net</member></source>
+              <destination><member>app-server</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>tcp-22</member><member>tcp-443</member></service>
+              <action>allow</action>
+            </entry>
+            <entry name="users-files">
+              <from><member>trust</member></from>
+              <to><member>dmz</member></to>
+              <source><member>users-net</member></source>
+              <destination><member>file-server</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>tcp-445</member></service>
+              <action>allow</action>
+            </entry>
+            <entry name="users-hq">
+              <from><member>trust</member></from>
+              <to><member>vpn</member></to>
+              <source><member>users-net</member></source>
+              <destination><member>hq-net</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>any</member></service>
+              <action>allow</action>
+            </entry>
+            <entry name="users-v6-web">
+              <from><member>trust</member></from>
+              <to><member>untrust</member></to>
+              <source><member>users-v6</member></source>
+              <destination><member>any</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>tcp-443</member></service>
+              <action>allow</action>
+            </entry>
+            <entry name="servers-updates">
+              <from><member>dmz</member></from>
+              <to><member>untrust</member></to>
+              <source><member>servers-net</member></source>
+              <destination><member>update-net</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>tcp-443</member></service>
+              <action>allow</action>
+            </entry>
+            <entry name="guest-web">
+              <from><member>guest</member></from>
+              <to><member>untrust</member></to>
+              <source><member>guest-net</member></source>
+              <destination><member>any</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>tcp-80</member><member>tcp-443</member><member>tcp-53</member><member>udp-53</member></service>
+              <action>allow</action>
+            </entry>
+            <entry name="web-in">
+              <from><member>untrust</member></from>
+              <to><member>dmz</member></to>
+              <source><member>any</member></source>
+              <destination><member>public-web</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>tcp-443</member></service>
+              <action>allow</action>
+            </entry>
+            <entry name="admin-in">
+              <from><member>untrust</member></from>
+              <to><member>dmz</member></to>
+              <source><member>partner-net</member></source>
+              <destination><member>public-web</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>tcp-8443</member></service>
+              <action>allow</action>
+            </entry>
+            <entry name="partner-ssh">
+              <from><member>untrust</member></from>
+              <to><member>dmz</member></to>
+              <source><member>partner-net</member></source>
+              <destination><member>public-file</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>tcp-22</member></service>
+              <action>allow</action>
+            </entry>
+            <entry name="hq-app">
+              <from><member>vpn</member></from>
+              <to><member>dmz</member></to>
+              <source><member>hq-net</member></source>
+              <destination><member>app-server</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>tcp-443</member></service>
+              <action>allow</action>
+            </entry>
+            <entry name="hq-rdp">
+              <from><member>vpn</member></from>
+              <to><member>trust</member></to>
+              <source><member>hq-admins</member></source>
+              <destination><member>rdp-hosts</member></destination>
+              <source-user><member>any</member></source-user>
+              <category><member>any</member></category>
+              <application><member>any</member></application>
+              <service><member>tcp-3389</member></service>
+              <action>allow</action>
+            </entry>
+              </rules>
+            </security>
+            <nat>
+              <rules>
+            <entry name="web-in">
+              <from><member>untrust</member></from>
+              <to><member>untrust</member></to>
+              <source><member>any</member></source>
+              <destination><member>public-web</member></destination>
+              <service>tcp-443</service>
+              <destination-translation><translated-address>app-server</translated-address><translated-port>443</translated-port></destination-translation>
+            </entry>
+            <entry name="admin-in">
+              <from><member>untrust</member></from>
+              <to><member>untrust</member></to>
+              <source><member>any</member></source>
+              <destination><member>public-web</member></destination>
+              <service>tcp-8443</service>
+              <destination-translation><translated-address>app-server</translated-address><translated-port>22</translated-port></destination-translation>
+            </entry>
+            <entry name="partner-in">
+              <from><member>untrust</member></from>
+              <to><member>untrust</member></to>
+              <source><member>any</member></source>
+              <destination><member>public-file</member></destination>
+              <service>any</service>
+              <destination-translation><translated-address>file-server</translated-address></destination-translation>
+            </entry>
+            <entry name="file-out">
+              <from><member>dmz</member></from>
+              <to><member>untrust</member></to>
+              <source><member>file-server</member></source>
+              <destination><member>any</member></destination>
+              <service>any</service>
+              <source-translation><static-ip><translated-address>public-file</translated-address></static-ip></source-translation>
+            </entry>
+            <entry name="internet-pat">
+              <from><member>trust</member><member>dmz</member><member>guest</member></from>
+              <to><member>untrust</member></to>
+              <source><member>any</member></source>
+              <destination><member>any</member></destination>
+              <service>any</service>
+              <source-translation><dynamic-ip-and-port><interface-address><interface>ethernet1/1</interface></interface-address></dynamic-ip-and-port></source-translation>
+            </entry>
+              </rules>
+            </nat>
+          </rulebase>
+        </entry>
+      </vsys>
+    </entry>
+  </devices>
+</config>
