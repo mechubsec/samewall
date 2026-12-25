@@ -9,6 +9,7 @@ const compared = (outcome) => (outcome.kind === 'same-link' ? 'drop' : outcomeKe
 import { alignSources, compareFirewalls, testHooks } from '../src/compare.js';
 import { pairLinks } from '../src/links.js';
 import { readConfig } from '../src/readers/index.js';
+import { toText } from '../src/report.js';
 import { outcomeOf } from '../src/oracle.js';
 import { createSets } from '../src/sets.js';
 
@@ -760,4 +761,22 @@ test('traffic to an own address does not depend on what the link carries', () =>
     }
   }
   assert.equal(compare(ports({ 6: false }), ports({ 6: null })).verdict, 'cannot-tell');
+});
+
+// ---- Every rule on the path, and rules that take no part ----
+
+test('rules of another routing table are marked as not compared', () => {
+  const set = [];
+  for (const [n, instance, zone] of [[0, 'A', 'a-in'], [1, 'A', 'a-out'], [2, 'B', 'b-in'], [3, 'B', 'b-out']]) {
+    set.push(`set interfaces ge-0/0/${n} unit 0 family inet address 10.0.${n}.1/24`, `set routing-instances ${instance} instance-type virtual-router`,
+      `set routing-instances ${instance} interface ge-0/0/${n}.0`, `set security zones security-zone ${zone} interfaces ge-0/0/${n}.0`);
+  }
+  for (const each of ['a', 'b']) {
+    set.push(`set security policies from-zone ${each}-in to-zone ${each}-out policy p-${each} match source-address any destination-address any application any`,
+      `set security policies from-zone ${each}-in to-zone ${each}-out policy p-${each} then permit`);
+  }
+  const read = () => readConfig(set.join('\n'), { context: 'A' });
+  const report = compareFirewalls(read(), read());
+  assert.deepEqual(report.left.rules.map((each) => each.compared), [true, false]);
+  assert.match(toText(report), /srx, 1 rule, 1 more not compared\)/);
 });

@@ -1068,17 +1068,28 @@ function buildReport(context, left, right, map, contexts) {
     headline = `Cannot tell whether these two firewalls are the same: ${[reason, blocked].filter(Boolean).join('; ')}.`;
   } else if (assumptions.length) headline = 'Same, if these assumptions hold.';
 
-  const side = (firewall) => ({
-    name: firewall.name,
-    vendor: firewall.vendor,
-    rules: firewall.stages.flatMap((stage) => stage.rules).map(({ name, lines, action }) => ({ name, lines, action })),
-  });
+  // compared: some pair of links of this comparison can meet the rule, and no part of it was left out as a whole.
+  const side = (firewall, which) => {
+    const paired = new Set(table.rows.filter((row) => row.left !== null && row.right !== null).map((row) => row.id));
+    const meets = (list, wanted) => list === 'any' || list.some((name) => wanted(context.ids[which].get(name)));
+    const left = new Set(firewall.notCompared.flatMap((entry) => entry.lines));
+    return {
+      name: firewall.name,
+      vendor: firewall.vendor,
+      rules: firewall.stages.flatMap((stage) => stage.rules).map((rule) => ({
+        name: rule.name,
+        lines: rule.lines,
+        action: rule.action,
+        compared: meets(rule.in, (id) => paired.has(id)) && meets(rule.out, (id) => id !== undefined) && !(rule.lines.length && rule.lines.every((line) => left.has(line))),
+      })),
+    };
+  };
   return {
     schema: 1,
     verdict,
     headline,
-    left: side(left),
-    right: side(right),
+    left: side(left, 'left'),
+    right: side(right, 'right'),
     links: table.rows.map(({ left: old, right: fresh, how }) => ({ left: old, right: fresh, how })),
     differences,
     unsure,

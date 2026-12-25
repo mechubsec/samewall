@@ -3,16 +3,16 @@
   "verdict": "different",
   "headline": "These two firewalls do not treat every packet the same: 2 differences, and 1 thing the configs cannot settle.",
   "left": { "name": "branch-old", "vendor": "fortigate", "rules": [
-    { "name": "1 users-web", "lines": [61, 62, 63, 64, 65, 66, 67, 68, 69], "action": "permit" },
-    { "name": "2 users-dns", "lines": [70, 71, 72, 73, 74, 75, 76, 77, 78], "action": "permit" },
-    { "name": "3 vendor-app", "lines": [79, 80, 81, 82, 83, 84, 85, 86, 87], "action": "permit" },
-    { "name": "4 updates", "lines": [88, 89, 90, 91, 92, 93, 94, 95, 96], "action": "permit" }
+    { "name": "1 users-web", "lines": [61, 62, 63, 64, 65, 66, 67, 68, 69], "action": "permit", "compared": true },
+    { "name": "2 users-dns", "lines": [70, 71, 72, 73, 74, 75, 76, 77, 78], "action": "permit", "compared": true },
+    { "name": "3 vendor-app", "lines": [79, 80, 81, 82, 83, 84, 85, 86, 87], "action": "permit", "compared": true },
+    { "name": "4 updates", "lines": [88, 89, 90, 91, 92, 93, 94, 95, 96], "action": "permit", "compared": true }
   ] },
   "right": { "name": "branch-new", "vendor": "srx", "rules": [
-    { "name": "trust to untrust/users-web", "lines": [40, 41, 42, 43, 44], "action": "permit" },
-    { "name": "trust to untrust/users-dns", "lines": [45, 46, 47, 48], "action": "permit" },
-    { "name": "trust to dmz/vendor-app", "lines": [49, 50, 51, 52], "action": "permit" },
-    { "name": "trust to untrust/updates", "lines": [53, 54, 55, 56], "action": "permit" }
+    { "name": "trust to untrust/users-web", "lines": [40, 41, 42, 43, 44], "action": "permit", "compared": true },
+    { "name": "trust to untrust/users-dns", "lines": [45, 46, 47, 48], "action": "permit", "compared": true },
+    { "name": "trust to dmz/vendor-app", "lines": [49, 50, 51, 52], "action": "permit", "compared": true },
+    { "name": "trust to untrust/updates", "lines": [53, 54, 55, 56], "action": "permit", "compared": true }
   ] },
   "links": [
     { "left": "wan1", "right": "ge-0/0/0.0", "how": "subnet" },
