@@ -1872,16 +1872,38 @@ export function readSrx(text, { context } = {}) {
   state.fromZones = (criteria) => named(criteria, 'from-zone');
   state.toZones = (criteria) => named(criteria, 'to-zone');
 
-  // Within one context, rules that match a dynamic application come last.
-  const ordered = (rules) => [...rules].sort(([, a], [, b]) => Number(a.match.has('dynamic-application')) - Number(b.match.has('dynamic-application')));
+  // A policy without a dynamic application, or with "none", ends the lookup wherever it stands (Juniper,
+  // "dynamic-application (Security Policies)"). Where "any" stands, and whether a zone pair's policies for
+  // applications come before a global policy without one, is not documented: a condition decides.
+  const isUnified = (raw) => raw.match.has('dynamic-application') && !raw.match.get('dynamic-application').has('none');
+  const overtakes = (later, raw) => !isUnified(later) && (later.action ?? 'drop') !== (raw.action ?? 'drop');
+  const conditioned = (made, question, label) => made.map((each) => ({
+    ...each, name: `${each.name} (if tried first)`,
+    match: { ...each.match, conditions: [...each.match.conditions, [condition(`srx:order:${question}`, label, each.lines)]] },
+  }));
+  // One context: the policies that end the lookup, in order, then those for applications.
+  const inContext = (entries) => {
+    const first = [];
+    const last = [];
+    entries.forEach(({ raw, made }, at) => {
+      if (!isUnified(raw)) return first.push(...made);
+      last.push({ raw, made });
+      if (raw.match.get('dynamic-application').has('any') && entries.slice(at + 1).some((later) => overtakes(later.raw, raw))) {
+        first.push(...conditioned(made, 'any-first', 'Junos tries a dynamic-application any policy before a later policy without one'));
+      }
+    });
+    return { first, last };
+  };
+
   const rules = [];
   const first = ipv6Rule(state);
   if (first) rules.push(first);
-  for (const { from, to, rules: list } of model.pairs.values()) {
+  const pairs = [...model.pairs.values()].map(({ from, to, rules: list }) => {
     checkZones(state, [from, to], list.values().next().value.lines[0], 'policy');
-    for (const [name, raw] of ordered(list)) rules.push(...policyRules(state, `${from} to ${to}/${name}`, raw, from, to));
-  }
-  for (const [name, raw] of ordered(model.global)) {
+    return { from, to, ...inContext([...list].map(([name, raw]) => ({ raw, made: policyRules(state, `${from} to ${to}/${name}`, raw, from, to) }))) };
+  });
+  const globals = [];
+  for (const [name, raw] of model.global) {
     const toZones = [...(raw.match.get('to-zone') ?? [])];
     if (toZones.length && toZones.every((zone) => zone === 'junos-host')) {
       firewall.notCompared.push({ what: 'traffic to the firewall itself (junos-host policies)', lines: raw.lines });
@@ -1893,8 +1915,21 @@ export function readSrx(text, { context } = {}) {
       continue;
     }
     checkZones(state, [...fromZones, ...toZones], raw.lines[0], 'policy');
-    rules.push(...policyRules(state, `global/${name}`, raw, null, null));
+    globals.push({ raw, made: policyRules(state, `global/${name}`, raw, null, null) });
   }
+  const covers = (raw, field, zone) => !raw.match.has(field) || raw.match.get(field).has('any') || raw.match.get(field).has(zone);
+  const after = [];
+  for (const pair of pairs) rules.push(...pair.first);
+  for (const { from, to, last } of pairs) {
+    for (const { raw, made } of last) {
+      const contested = globals.some((each) => overtakes(each.raw, raw) && covers(each.raw, 'from-zone', from) && covers(each.raw, 'to-zone', to));
+      if (!contested) { rules.push(...made); continue; }
+      rules.push(...conditioned(made, 'zone-before-global', 'Junos tries a zone pair policy for applications before a global policy without one'));
+      after.push(...made);
+    }
+  }
+  const global = inContext(globals);
+  rules.push(...global.first, ...after, ...global.last.flatMap((each) => each.made));
   // Interfaces outside every zone forward nothing, whatever the default policy says.
   const zoned = zoneLinks(state, everyZone);
   const otherwise = [{ in: 'any', out: 'any', action: 'drop' }];

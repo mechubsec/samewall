@@ -108,8 +108,8 @@ test('zone pair rules come before global rules, and dynamic applications last in
 set security policies global policy everyone then deny
 ${policy('apps', '', 'source-address any destination-address any application any dynamic-application junos:HTTPS')}${policy('web')}set security policies default-policy permit-all
 `);
-  assert.deepEqual(rulesOf(firewall).map((rule) => rule.name), ['trust to untrust/web', 'trust to untrust/apps', 'global/everyone']);
-  assert.deepEqual(rulesOf(firewall)[1].match.conditions, [[{ key: 'app:https', label: 'application https', shared: true, assumption: true, lines: [8, 9] }]]);
+  assert.deepEqual(rulesOf(firewall).map((rule) => rule.name), ['trust to untrust/web', 'trust to untrust/apps (if tried first)', 'global/everyone', 'trust to untrust/apps']);
+  assert.deepEqual(rulesOf(firewall)[3].match.conditions, [[{ key: 'app:https', label: 'application https', shared: true, assumption: true, lines: [8, 9] }]]);
   const zoned = ['ge-0/0/0.0', 'ge-0/0/1.0'];
   assert.deepEqual(rulesOf(firewall)[2].in.slice().sort(), zoned);
   assert.deepEqual(firewall.stages[0].otherwise.map((each) => [each.in === 'any' ? 'any' : each.in.slice().sort(), each.action]), [[zoned, 'permit'], ['any', 'drop']]);
@@ -885,4 +885,25 @@ set security address-book global address other 10.0.7.0/24
   const lan = 'set interfaces ge-0/0/2 unit 0 family inet dhcp';
   assert.notEqual(key(`${lan}\n`), key(`${lan} metric 5\n`));
   assert.deepEqual(small('set routing-options static route 10.5.0.0/16 next-hop 203.0.113.1\n').learnsRoutes, { yes: false, why: '', key: '' });
+});
+
+test('policy order with dynamic applications: documented where it is, a condition where it is not', () => {
+  const rule = (name, action, dynamic, from = 'trust', to = 'untrust') => {
+    const head = from === 'global' ? `set security policies global policy ${name}` : `set security policies from-zone ${from} to-zone ${to} policy ${name}`;
+    return `${head} match source-address any destination-address any application any${dynamic ? ` dynamic-application ${dynamic}` : ''}\n${head} then ${action}\n`;
+  };
+  const shape = (text) => rulesOf(small(text)).map((each) => [each.name.replace('trust to untrust/', '').replace('global/', 'g '), each.action,
+    each.match.conditions.flat().map((one) => one.key).filter((key) => key.startsWith('srx:order:')).join()]);
+  // A policy without one, or with "none", ends the lookup wherever it stands.
+  assert.deepEqual(shape(rule('u', 'permit', 'junos:SSH') + rule('t', 'deny')).map(([name]) => name), ['t', 'u']);
+  assert.deepEqual(shape(rule('u', 'permit', 'junos:SSH') + rule('n', 'deny', 'none')).map(([name]) => name), ['n', 'u']);
+  // Where "any" stands is not documented: written first, it may or may not be tried first.
+  assert.deepEqual(shape(rule('a', 'permit', 'any') + rule('t', 'deny')),
+    [['a (if tried first)', 'permit', 'srx:order:any-first'], ['t', 'drop', ''], ['a', 'permit', '']]);
+  assert.deepEqual(shape(rule('t', 'deny') + rule('a', 'permit', 'any')), [['t', 'drop', ''], ['a', 'permit', '']]);
+  assert.deepEqual(shape(rule('a', 'permit', 'any') + rule('t', 'permit')), [['t', 'permit', ''], ['a', 'permit', '']]);
+  // A zone pair's unified policy against a global one without a dynamic application is not documented either.
+  assert.deepEqual(shape(rule('u', 'permit', 'junos:SSH') + rule('t', 'deny', '', 'global')),
+    [['u (if tried first)', 'permit', 'srx:order:zone-before-global'], ['g t', 'drop', ''], ['u', 'permit', '']]);
+  assert.deepEqual(shape(rule('u', 'deny', 'junos:SSH') + rule('t', 'deny', '', 'global')).map(([name]) => name), ['u', 'g t']);
 });
