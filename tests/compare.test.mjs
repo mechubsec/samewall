@@ -184,7 +184,7 @@ test('the headline of a cannot-tell names the first reason', () => {
 
 test('the headline says both what cannot be settled and what blocks', () => {
   const report = compare({}, { rules: [web({ conditions: [[condition('user:staff')]] })] }, { mapText: 'nonsense' });
-  assert.equal(report.headline, 'Cannot tell whether these two firewalls are the same: user:staff (new config only) (1 thing); line 1 of the link map cannot be read: nonsense.');
+  assert.equal(report.headline, 'Cannot tell whether these two firewalls are the same: user:staff (new config only) (1 thing); line 1 of the link map is not `old = new`.');
 });
 
 test('one side forwards and the other never can: opened, although the egress is unknown', () => {
@@ -1046,4 +1046,13 @@ test('equal routes that carry nothing do not count, however they share', () => {
   // Shared, but only towards a prefix that no rule lets anything through to.
   const rules = [web({ destination: addresses('198.51.100.0/24') })];
   assert.equal(retied([first, route('192.0.2.0/24', 'wan', '203.0.113.3'), route('192.0.2.0/24', 'wan', '203.0.113.4')], { rules }).verdict, 'same');
+});
+
+test('the link map is never quoted: a config passed as the map shows none of its words', () => {
+  const marker = 'S3CRETMARKER';
+  const mapText = `vpdn password ${marker}\n${marker} = wan\nwan = ${marker}\nnone = ${marker}\n${marker}x = none`;
+  const report = compare({}, {}, { mapText });
+  assert.equal(report.verdict, 'cannot-tell');
+  assert.ok(!JSON.stringify(report).includes(marker), JSON.stringify(report.blockers));
+  assert.ok(report.blockers.includes('line 1 of the link map is not `old = new`'));
 });
