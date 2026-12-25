@@ -270,8 +270,8 @@ function statementsOf(text) {
 const words = (text) => new Set(text.split(' '));
 
 // Top level sections with no effect on which packets are forwarded where.
-const TOP_IGNORED = words('version groups system chassis snmp forwarding-options policy-options class-of-service firewall access event-options poe vlans switch-options ethernet-switching-options virtual-chassis wlan accounting-options smtp multi-chassis bridge-domains dynamic-profiles schedulers protocols');
-const SECURITY_IGNORED = words('application-firewall application-tracking idp utm ike pki log certificates authentication-key-chains dynamic-address dynamic-application dynamic-vpn flow gprs group-vpn intelligence intrusion-prevention ssh-known-hosts tcp-encap traceoptions user-identification advanced-anti-malware metadata-streaming forwarding-process resource-manager analysis datapath-debug macsec security-intelligence anti-virus content-security web-filtering cloud ngfw remote-access packet-capture screen');
+const TOP_IGNORED = words('version groups system chassis snmp forwarding-options policy-options class-of-service firewall access event-options poe vlans switch-options ethernet-switching-options virtual-chassis wlan accounting-options smtp multi-chassis bridge-domains schedulers protocols');
+const SECURITY_IGNORED = words('application-firewall application-tracking idp utm ike pki log certificates authentication-key-chains dynamic-address dynamic-application dynamic-vpn flow gprs intelligence intrusion-prevention ssh-known-hosts tcp-encap traceoptions user-identification advanced-anti-malware metadata-streaming forwarding-process resource-manager analysis datapath-debug macsec security-intelligence anti-virus content-security web-filtering cloud ngfw remote-access packet-capture screen');
 const INTERFACE_IGNORED = words('description mtu vlan-tagging flexible-vlan-tagging native-vlan-id encapsulation gigether-options ether-options redundant-ether-options fabric-options aggregated-ether-options optics-options serial-options t1-options dsl-options cellular-options poe speed link-mode duplex auto-negotiation no-auto-negotiation per-unit-scheduler hierarchical-scheduler traps no-traps framing hold-time');
 const UNIT_IGNORED = words('description vlan-id vlan-tags traps no-traps bandwidth encapsulation point-to-point multipoint accept-source-mac per-session-scheduler hold-time proxy-arp arp-resp inner-vlan-id vlan-id-list');
 const FAMILY_IGNORED = words('mtu sampling no-redirects tcp-mss accounting no-neighbor-learn dad-disable nd6-stale-time dad-attempts');
@@ -279,8 +279,8 @@ const NEGOTIATED = words('dhcp dhcp-client dhcpv6-client negotiate-address');
 const ROUTING_IGNORED = words('router-id autonomous-system forwarding-table graceful-restart nonstop-routing traceoptions ppm');
 const ROUTE_FLAGS = words('no-readvertise readvertise retain install passive active no-resolve');
 const ROUTE_VALUES = words('metric tag community color as-path');
-const NAT_IGNORED = words('proxy-ndp traceoptions address-persistent port-randomization interface pool-utilization-alarm pool-default-port-range pool-default-twin-port-range session-persistence-scan port-round-robin port-scaling-enlargement allow-overlapping-pools');
-const SOURCE_POOL_IGNORED = words('port overflow-pool address-pooling address-persistent address-shared description');
+const NAT_IGNORED = words('traceoptions address-persistent port-randomization interface pool-utilization-alarm pool-default-port-range pool-default-twin-port-range session-persistence-scan port-round-robin port-scaling-enlargement allow-overlapping-pools');
+const SOURCE_POOL_IGNORED = words('port address-pooling address-persistent address-shared description');
 const DYNAMIC_PROTOCOLS = words('bgp ospf ospf3 isis rip ripng');
 const INSPECTION = words('idp idp-policy utm-policy ssl-proxy security-intelligence-policy advanced-anti-malware-policy application-traffic-control');
 const MANAGEMENT_PORT = /^(fxp\d|em\d|me\d|fab\d)(\.|$)/;
@@ -426,7 +426,7 @@ function addZone(context, tokens) {
   if (kind !== 'security-zone' || name === undefined) return lost(context, 'links');
   const zone = entry(model.zones, name, () => ({ interfaces: new Map(), book: newBook() }));
   if (key === undefined) return;
-  if (['description', 'tcp-rst', 'application-tracking', 'source-identity-log', 'unified-access-control', 'enable-reverse-reroute'].includes(key)) return;
+  if (['description', 'tcp-rst', 'application-tracking', 'source-identity-log', 'unified-access-control'].includes(key)) return;
   if (key === 'screen') return note(context, 'screens and DoS settings');
   if (key === 'host-inbound-traffic') return note(context, 'traffic to the firewall itself (host-inbound-traffic)');
   if (key === 'address-book') return addBook(context, zone.book, args);
@@ -509,6 +509,8 @@ function addApplicationFields(context, app, fields, tokens) {
   for (let at = 0; at < tokens.length; at += 2) {
     const [key, value] = [tokens[at], tokens[at + 1]];
     if (value === undefined) return spoil(context, app);
+    // A gateway for one protocol lets further connections in; which ones is not compared.
+    if (key === 'application-protocol' || key === 'alg') note(context, 'ALG settings');
     if (['description', 'inactivity-timeout', 'application-protocol', 'alg'].includes(key)) continue;
     if (key === 'protocol') {
       const number = protocolNumber(value);
@@ -670,6 +672,7 @@ function addNat(context, tokens) {
     if (at > 0 && prefix) model.proxyArp.add(formatIp(prefix));
     return;
   }
+  if (kind === 'proxy-ndp') return note(context, 'proxy NDP');
   if (NAT_IGNORED.has(kind)) return;
   if (!Object.hasOwn(model.nat, kind)) return lost(context, 'nat');
   if (NAT_IGNORED.has(section)) return;
@@ -798,6 +801,8 @@ function addRouting(context, instance, tokens) {
 }
 
 function addProtocols(context, tokens) {
+  // Label-switched paths reach the main table only with these.
+  if (tokens[0] === 'mpls' && (tokens.includes('install') || tokens.includes('traffic-engineering'))) return lost(context, 'routes');
   if (!DYNAMIC_PROTOCOLS.has(tokens[0])) return;
   learns(context, tokens[0].toUpperCase());
   note(context, 'routes learned by a protocol');
@@ -849,7 +854,8 @@ function addStatement(context, tokens) {
   if (top === 'routing-instances') return addInstance(context, rest);
   if (top === 'protocols') addProtocols(context, rest);
   if (top === 'forwarding-options') return addForwardingOptions(context, rest);
-  if (top === 'event-options' && rest.includes('change-configuration')) return lost(context, 'policy');
+  // Both can rewrite the config while the firewall runs.
+  if (top === 'event-options' && (rest.includes('change-configuration') || rest.includes('event-script'))) return lost(context, 'policy');
   if (top === 'system' && rest[0] === 'host-name') model.name = rest[1] ?? '';
   if (top === 'system' && rest[0] === 'time-zone') { model.timeZone = rest[1] ?? ''; model.timeZoneLines.push(line); }
   if (top === 'chassis' && rest[0] === 'cluster') note(context, 'HA state');

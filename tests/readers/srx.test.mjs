@@ -1100,3 +1100,46 @@ test('an irb with no VLAN or no port that is up is down', () => {
   const tunnel = (peer) => `${SWITCHED}set interfaces st0 unit 0 family inet\nset security zones security-zone trust interfaces st0.0\nset security ike gateway g address ${peer}\nset security ipsec vpn v bind-interface st0.0\nset security ipsec vpn v ike gateway g\n`;
   assert.notEqual(attached(tunnel('192.0.2.1'), 'st0.0'), attached(tunnel('192.0.2.2'), 'st0.0'));
 });
+
+test('switching between ports without a routed interface blocks "same" when it changes', () => {
+  const l2 = (text) => read(text).notUnderstood.filter((each) => /switches between ports/.test(each.text));
+  const lan = `${SWITCHED}set vlans lab vlan-id 50
+set interfaces ge-0/0/4 unit 0 family ethernet-switching vlan members lab
+`;
+  assert.equal(l2(lan).length, 0);
+  const two = `${lan}set interfaces ge-0/0/5 unit 0 family ethernet-switching vlan members lab\n`;
+  assert.deepEqual(l2(two).map((each) => each.scope), ['links']);
+  assert.notEqual(l2(two)[0].key, l2(two.replace('ge-0/0/5 unit', 'ge-0/0/6 unit'))[0].key);
+  // What has nothing to do with switching leaves the key alone.
+  assert.equal(l2(two)[0].key, l2(`${two}set security address-book global address other 10.0.7.0/24\n`)[0].key);
+});
+
+test('what decides how equal routes share traffic is in the tie key', () => {
+  const tie = (more) => small(more).tieKey;
+  assert.ok(tie('').startsWith('srx:'));
+  const spread = 'set routing-options forwarding-table export lb\nset policy-options policy-statement lb then load-balance per-packet\n';
+  assert.notEqual(tie(spread), tie(''));
+  assert.notEqual(tie(spread), tie(spread.replace('per-packet', 'consistent-hash')));
+  assert.notEqual(tie('set forwarding-options hash-key family inet layer-3\n'), tie(''));
+  assert.notEqual(tie('set forwarding-options enhanced-hash-key family inet incoming-interface-index\n'), tie(''));
+  assert.equal(tie('set security address-book global address other 10.0.7.0/24\n'), tie(''));
+});
+
+test('statements that change what happens to transit traffic are not passed over', () => {
+  const scopes = (more) => small(`${more}\n`).notUnderstood.map((each) => each.scope);
+  assert.deepEqual(scopes('set security group-vpn member ipsec vpn g ike-gateway x'), ['policy']);
+  assert.deepEqual(scopes('set security zones security-zone trust enable-reverse-reroute'), ['links']);
+  assert.deepEqual(scopes('set protocols mpls label-switched-path p to 192.0.2.1 install 10.9.0.0/16'), ['routes']);
+  assert.deepEqual(scopes('set event-options policy p then event-script x.slax'), ['policy']);
+  assert.deepEqual(scopes('set dynamic-profiles d interfaces pp0 unit 0 family inet'), ['policy']);
+  const pool = `set security nat source pool p address 192.0.2.1/32
+set security nat source pool p overflow-pool interface
+set security nat source rule-set r from zone trust
+set security nat source rule-set r to zone untrust
+set security nat source rule-set r rule a match source-address 10.0.1.0/24
+set security nat source rule-set r rule a then source-nat pool p`;
+  assert.ok(small(`${pool}\n`).snat[0].unread.length > 0);
+  const noted = small('set security nat proxy-ndp interface ge-0/0/0.0 address 2001:db8::5/128\nset applications application x protocol tcp destination-port 21 application-protocol ftp\n')
+    .notCompared.map((each) => each.what).sort();
+  assert.deepEqual(noted, ['ALG settings', 'proxy NDP']);
+});
