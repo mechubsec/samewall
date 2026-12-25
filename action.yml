@@ -1,0 +1,173 @@
+name: samewall
+description: Do the old and new firewall config treat every packet the same?
+inputs:
+  path:
+    description: Config file, relative to the repository root. Compared at the base and at the head of the pull request. Only a file new in the pull request passes uncompared.
+    required: true
+  map:
+    description: Link map file, relative to the repository root, read at the base of the pull request, so a change counts from the next one on.
+    default: ''
+  comment:
+    description: "'true' keeps one comment on the pull request up to date. Needs pull-requests: write."
+    default: 'false'
+  fail-on:
+    description: different, cannot-tell (which includes different) or never. An error always fails.
+    default: different
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_MAP: ${{ inputs.map }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.comment == 'true' && github.token || '' }}
+      run: |
+        set -euo pipefail
+        work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/samewall.XXXXXX")
+        body="$work/body.md"
+        shown=$(printf '%s' "$INPUT_PATH" | tr -d '`\r\n')
+        marker="<!-- samewall:${shown//>/%3E} -->"
+
+        # Comment failures, such as a read-only token on a fork, never change the result.
+        post_comment() {
+          local found
+          { printf '%s\nAt commit %s.\n\n' "$marker" "${HEAD_SHA:0:12}"; cat "$body"; } > "$work/comment.md" &&
+          found=$(MARKER="$marker" gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith(env.MARKER))) | .id') &&
+          if [ -n "$found" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/${found%%$'\n'*}" -F "body=@$work/comment.md" > /dev/null
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F "body=@$work/comment.md" > /dev/null
+          fi
+        }
+
+        # Every way out goes through here, so an earlier comment never keeps an old verdict.
+        finish() {
+          cat "$body" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$INPUT_COMMENT" = 'true' ] && [ -n "$PR_NUMBER" ]; then
+            post_comment || echo '::warning::samewall could not comment on the pull request; see the job summary.'
+          fi
+          exit "$1"
+        }
+
+        # The reason is shown as an indented code block: it may quote the config.
+        fail() {
+          printf '## samewall could not compare `%s`\n\n' "$shown" > "$body"
+          printf '    %s\n' "${1:0:2000}" >> "$body"
+          echo '::error::samewall could not compare the configs; see the job summary.'
+          finish 1
+        }
+
+        case "$INPUT_FAIL_ON" in
+          different | cannot-tell | never) ;;
+          *) fail 'fail-on must be different, cannot-tell or never.' ;;
+        esac
+        [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] || fail 'This action runs on pull_request events only.'
+        node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' ||
+          fail 'samewall needs Node 22 or later. Add actions/setup-node before this step.'
+        for sha in "$BASE_SHA" "$HEAD_SHA"; do
+          git cat-file -e "$sha^{commit}" 2> /dev/null ||
+            git fetch --quiet --no-tags --depth=1 origin "$sha" ||
+            fail "Could not fetch commit $sha. Run actions/checkout first."
+        done
+
+        # Read from git, never from the checkout: a symlink in a pull request could point anywhere.
+        entry_of() {
+          git --literal-pathspecs ls-tree --full-tree "$1" -- "$2"
+        }
+
+        # Prints why commit $1 has no regular file at $2, or nothing when it has one.
+        problem() {
+          local entry parent='' rest=$2
+          entry=$(entry_of "$1" "$2") || return
+          case "$entry" in
+            *$'\n'*) echo 'names more than one file' ;;
+            100*) ;;
+            120000*) echo 'is a symlink' ;;
+            ?*) echo 'is not a regular file' ;;
+            *)
+              while [[ $rest == */* ]]; do
+                parent+=${rest%%/*}
+                rest=${rest#*/}
+                entry=$(entry_of "$1" "$parent") || return
+                case "$entry" in 120000*) echo 'is inside a symlinked folder'; return ;; esac
+                parent+=/
+              done
+              echo 'is missing' ;;
+          esac
+        }
+
+        take() {
+          git cat-file blob "$1:$2" > "$3" || fail 'git could not read the file.'
+        }
+
+        path=${INPUT_PATH#./}
+        base_problem=$(problem "$BASE_SHA" "$path") || fail 'git could not list the base commit.'
+        head_problem=$(problem "$HEAD_SHA" "$path") || fail 'git could not list the head commit.'
+        case "$head_problem" in
+          '') ;;
+          'is missing')
+            [ "$base_problem" != 'is missing' ] || fail 'The file is in neither commit. Check the path input.'
+            fail 'The file is not in the head commit: deleted or renamed.' ;;
+          *) fail "In the head commit the path $head_problem." ;;
+        esac
+        # Only a file that is new in this pull request passes without a comparison.
+        if [ "$base_problem" = 'is missing' ]; then
+          printf '## samewall\n\nNothing to compare: `%s` is new in this pull request.\n' "$shown" > "$body"
+          echo '::warning::samewall compared nothing: the file is new in this pull request.'
+          finish 0
+        fi
+        [ -z "$base_problem" ] || fail "In the base commit the path $base_problem."
+        take "$BASE_SHA" "$path" "$work/base"
+        take "$HEAD_SHA" "$path" "$work/head"
+
+        # The map comes from the base, so a pull request cannot choose how it is judged.
+        options=(--format=markdown)
+        map_note=''
+        if [ -n "$INPUT_MAP" ]; then
+          map=${INPUT_MAP#./}
+          map_problem=$(problem "$BASE_SHA" "$map") || fail 'git could not list the base commit.'
+          case "$map_problem" in
+            '')
+              take "$BASE_SHA" "$map" "$work/map"
+              options+=("--map=$work/map") ;;
+            'is missing')
+              map_problem=$(problem "$HEAD_SHA" "$map") || fail 'git could not list the head commit.'
+              [ "$map_problem" != 'is missing' ] || fail 'The map file is in neither commit. Check the map input.'
+              map_note='Compared without a link map: the base commit has none. The new map counts from the next pull request on.' ;;
+            *) fail "In the base commit the map path $map_problem." ;;
+          esac
+        fi
+
+        code=0
+        node "$ACTION_PATH/bin/samewall.js" "${options[@]}" -- "$work/base" "$work/head" > "$work/report.md" 2> "$work/stderr" || code=$?
+        # No report means no verdict, whatever the exit code says: a crash also exits 1.
+        if [ "$code" -gt 2 ] || [ ! -s "$work/report.md" ]; then
+          fail "$(grep -m1 '^samewall: ' "$work/stderr" || echo "samewall stopped with exit code $code and no report.")"
+        fi
+        status=0
+        case "$INPUT_FAIL_ON:$code" in
+          different:1 | cannot-tell:1 | cannot-tell:2) status=1 ;;
+        esac
+        unproven=''
+        if [ "$code:$status" = 2:0 ]; then
+          unproven="**This check could not prove the configs equal.** It passes only because fail-on is \`$INPUT_FAIL_ON\`."
+          # The third line of the Markdown report is the headline, as a code span.
+          headline=$(sed -n '3s/^`* \(.*\) `*$/\1/p' "$work/report.md")
+          headline=${headline:0:1000}
+          echo "::warning::samewall can't tell: ${headline//'%'/%25}"
+        fi
+        {
+          printf 'File: `%s`\n\n' "$shown"
+          for note in "$map_note" "$unproven"; do
+            [ -z "$note" ] || printf '%s\n\n' "$note"
+          done
+          cat "$work/report.md"
+        } > "$body"
+        finish "$status"
