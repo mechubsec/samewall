@@ -36,7 +36,7 @@ const NO_EFFECT = new RegExp(`^(no )?(${[
   'lacp', 'license', 'compression', 'quota', 'prefix-list', 'ipv6 prefix-list', 'as-path', 'community-list', 'route-map',
   'sla', 'track', 'key', 'trustpool', 'tls-proxy', 'auth-prompt', 'jumbo-frame', 'config-register', 'mac-address',
   'mac-address-table', 'capture', 'xlate', 'ip local', 'ip audit', 'access-list', 'webvpn', 'crypto', 'smtp-server',
-  'firewall', 'mode', 'vpn', 'vpn-addr-assign', 'ipv6-vpn-addr-assign', 'ldap', 'attribute', 'ikev1', 'ikev2', 'cts',
+  'firewall', 'vpn', 'vpn-addr-assign', 'ipv6-vpn-addr-assign', 'ldap', 'attribute', 'ikev1', 'ikev2', 'cts',
 ].join('|')})( |$)`);
 const INTERFACE_NO_EFFECT = /^(no )?(description|speed|duplex|vlan|mtu|channel-group|standby|media-type|flowcontrol|delay|negotiation|mac-address|tunnel|ospf|ipv6 (nd|enable|ospf|dhcp)|dhcprelay|dhcp client|pppoe client|authentication|hello-interval|hold-time|split-horizon|summary-address|rip|isis|lacp)( |$)/;
 
@@ -332,7 +332,9 @@ export function readAsa(text, { context } = {}) {
     return rangeOf(prefix);
   };
 
-  const fqdn = (version4or6, host, line) => condition(`fqdn:${host.toLowerCase()}`, `FQDN ${host}`, line, { assumption: true, real: true, version: version4or6 });
+  // Without a lookup interface an ASA resolves no name. A config with DNS settings but no lookup has turned it off.
+  const lookupOff = blocks.some((block) => block.text.startsWith('dns ')) && !blocks.some((block) => block.text.startsWith('dns domain-lookup '));
+  const fqdn = (version4or6, host, line) => condition(`fqdn:${host.toLowerCase()}${lookupOff ? ':asa:no-lookup' : ''}`, `FQDN ${host}`, line, { assumption: true, real: true, version: version4or6 });
 
   /** The one line that defines an object. For NAT, lines the reader does not know are reported and passed over. */
   const bodyOf = (name, object, kind, lenient, record = true) => {
@@ -499,6 +501,8 @@ export function readAsa(text, { context } = {}) {
   };
 
   // ---- Access lists ----
+  // What says who a user or security group is.
+  const identitySources = blocks.filter((block) => /^(user-identity|cts) /.test(block.text)).flatMap(blockLines);
   /** One address at words[at]. Returns {ranges, conditions, next}. */
   const addressAt = (words, at, line) => {
     const word = words[at];
@@ -525,7 +529,7 @@ export function readAsa(text, { context } = {}) {
     while (['user', 'user-group', 'object-group-user', 'security-group', 'object-group-security'].includes(words[next])) {
       const length = words[next] === 'security-group' ? 3 : 2;
       const statement = words.slice(next, next + length).join(' ');
-      lists.push([condition(`asa:identity:${closure(statement)}`, statement, line, { real: true })]);
+      lists.push([condition(`asa:identity:${closure([statement, ...identitySources])}`, statement, line, { real: true })]);
       next += length;
     }
     return next;
@@ -636,6 +640,8 @@ export function readAsa(text, { context } = {}) {
   const natLines = [];
   const bindings = [];
   const cryptoLines = [];
+  // Statements from the families in NO_EFFECT that can still drop transit traffic.
+  const reachesTransit = (statement) => /^threat-detection .*\bshun\b/.test(statement) || /^ip audit (interface|.*\b(drop|reset)\b)/.test(statement);
   let interInterface = false;
   let permitVpn = true;
   for (const block of blocks) {
@@ -643,6 +649,11 @@ export function readAsa(text, { context } = {}) {
     const words = statement.split(' ');
     let match;
     if (/^(crypto|tunnel-group|group-policy|webvpn|ip local pool)\b/.test(statement)) cryptoLines.push(block);
+    if (/^crypto (dynamic-)?map .* set reverse-route/.test(statement)) notUnderstood(line, 'crypto map: set reverse-route …', 'routes', statement);
+    // A record with more than its name can deny or filter VPN sessions.
+    if (statement.startsWith('dynamic-access-policy-record ') && block.children.some((child) => !/^(description|user-message|priority) /.test(child.text))) {
+      notUnderstood(line, shown(statement), 'policy', blockLines(block));
+    }
     if (block.children.some((child) => /^vpn-filter (?!none)/.test(child.text)) || /^username .*vpn-filter/.test(statement)) notUnderstood(line, `${words[0]} ${words[1]}: vpn-filter …`, 'policy', blockLines(block));
 
     if (/^(:|ASA Version|PIX Version|Cryptochecksum|interface |object |object-group |hostname )/.test(statement)) {
@@ -671,7 +682,7 @@ export function readAsa(text, { context } = {}) {
     else if (/^service-policy /.test(statement)) firewall.notCompared.push({ what: 'inspection and connection limits (service-policy)', lines: [line] });
     else if (/^ip verify reverse-path /.test(statement)) firewall.notCompared.push({ what: 'reverse-path checks', lines: [line] });
     else if (/^filter /.test(statement)) firewall.notCompared.push({ what: 'URL and content filtering', lines: [line] });
-    else if (!NO_EFFECT.test(statement)) notUnderstood(line, shown(statement), 'policy', blockLines(block));
+    else if (reachesTransit(statement) || !NO_EFFECT.test(statement)) notUnderstood(line, shown(statement), 'policy', blockLines(block));
   }
 
   // ---- what decides which routes are learned ----

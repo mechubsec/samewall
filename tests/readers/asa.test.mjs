@@ -965,3 +965,31 @@ test('F: how equal routes share traffic is one key with the vendor in front', ()
   assert.notEqual(key(''), key('zone Z ecmp'));
   assert.notEqual(key('router ospf 1\n maximum-paths 2'), key('router ospf 1\n maximum-paths 4'));
 });
+
+test('statements that can reach transit traffic are not passed over', () => {
+  const scopes = (extra) => readAsa(config(extra)).notUnderstood.map((each) => each.scope);
+  assert.deepEqual(scopes('crypto map M 10 set reverse-route'), ['routes']);
+  assert.deepEqual(scopes('dynamic-access-policy-record DfltAccessPolicy'), []);
+  assert.deepEqual(scopes('dynamic-access-policy-record P\n network-acl A'), ['policy']);
+  const identity = (domain) => rulesOf(config(`user-identity default-domain ${domain}
+access-list A extended permit ip user LOCAL\\alex any any
+access-group A in interface inside`))[0].match.conditions[0][0].key;
+  assert.notEqual(identity('ONE'), identity('TWO'));
+});
+
+test('shunning, IPS and multiple mode reach transit traffic; an FQDN needs DNS lookup', () => {
+  const scopes = (extra) => readAsa(config(extra)).notUnderstood.map((each) => each.scope);
+  for (const line of ['mode multiple', 'threat-detection scanning-threat shun duration 60', 'ip audit interface outside P', 'ip audit attack action alarm drop']) {
+    assert.deepEqual(scopes(line), ['policy'], line);
+  }
+  for (const line of ['no firewall transparent', 'logging host inside 10.0.0.5',
+    'threat-detection basic-threat', 'ip audit name P attack']) assert.deepEqual(scopes(line), [], line);
+  const fqdn = (lookup) => rulesOf(config(`${lookup}dns server-group DefaultDNS
+ name-server 10.0.0.53
+object network F
+ fqdn www.example.com
+access-list A extended permit ip any object F
+access-group A in interface inside`))[0].match.destination.conditions[0].key;
+  assert.notEqual(fqdn('dns domain-lookup outside\n'), fqdn(''));
+  assert.equal(fqdn('dns domain-lookup outside\n'), 'fqdn:www.example.com');
+});
