@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { readAsa } from '../../src/readers/asa.js';
+import { compareFirewalls } from '../../src/compare.js';
+import { toJson, toMarkdown, toText } from '../../src/report.js';
 import { ANY4, ANY6, checkModel, ReaderError, variableName } from '../../src/model.js';
 import { formatIp, formatRange, parseIp } from '../../src/ip.js';
 
@@ -438,7 +440,7 @@ ${other}`)).snat.map((rule) => rule.name);
 test('I1: VRF routes and VRF interfaces are reported, never dropped in silence', () => {
   const red = dmz.replace(' nameif dmz', ' vrf red\n nameif dmz');
   const text = config('route vrf red dmz 0.0.0.0 0.0.0.0 10.0.2.2', red);
-  assert.deepEqual(readAsa(text, { context: 'red' }).notUnderstood.map((each) => [each.scope, each.text]), [['links', 'interface dmz: vrf red'], ['routes', 'route vrf red dmz 0.0.0.0 0.0.0.0 10.0.2.2']]);
+  assert.deepEqual(readAsa(text, { context: 'red' }).notUnderstood.map((each) => [each.scope, each.text]), [['links', 'interface dmz: vrf …'], ['routes', 'route …']]);
   assert.equal(readAsa(config('route vrf red dmz 0.0.0.0 0.0.0.0 10.0.2.2', dmz)).notUnderstood[0].scope, 'routes');
 });
 
@@ -626,7 +628,7 @@ test('two nat lines for one object: the later one is read and the other is repor
   for (const text of [twice, blocks]) {
     const firewall = readAsa(config(text));
     assert.deepEqual(firewall.snat.map((rule) => formatIp({ family: 4, value: rule.to.map[0].toLow })), ['192.0.2.9']);
-    assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]), [['nat', 'nat (inside,outside) static 192.0.2.8']]);
+    assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]), [['nat', 'object S: nat …']]);
   }
 });
 
@@ -709,7 +711,7 @@ access-list A extended permit ip object S any
 access-group A in interface inside`));
   assert.deepEqual(firewall.snat.map((rule) => rule.name), ['manual nat 1', 'manual nat 1 (reverse)', 'object nat S']);
   assert.equal(firewall.stages[0].rules[0].unread.length, 1);
-  assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]).sort(), [['nat', 'object M: wobble'], ['nat', 'object P: wobble'], ['nat', 'object S: wobble']]);
+  assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]).sort(), [['nat', 'object M: wobble …'], ['nat', 'object P: wobble …'], ['nat', 'object S: wobble …']]);
 });
 
 test('an unknown line under an object whose only NAT rule is inactive is not reported', () => {
@@ -882,3 +884,40 @@ test('Minor 2: an inline mapped address in object NAT takes the size of the real
   assert.equal(nat('192.0.2.7').notUnderstood.length, 1);
 });
 
+const MARKER = 'SeCrEtMaRkEr';
+
+test('G: no value from the config is shown, only where it stands and the keyword', () => {
+  const secrets = [
+    `vpdn username branch@isp password ${MARKER} store-local`, `tacacs-server key ${MARKER}`, `isakmp key ${MARKER} address 192.0.2.9`,
+    `wccp web-cache password ${MARKER}`, `auto-update server https://u:${MARKER}@example.com/a`, `username bob password ${MARKER} vpn-filter value F`,
+    `route outside 10.9.0.0 255.255.0.0 192.0.2.254 1 ${MARKER}`, `sysopt wobble ${MARKER}`, `access-group G in interface inside ${MARKER}`,
+    `nat (inside,outside) source static any any ${MARKER}`, `access-list A extended permit ip any any ${MARKER}\naccess-group A in interface inside`,
+    `object network S\n host 10.0.0.5\n wobble ${MARKER}\n nat (inside,outside) static 192.0.2.9 ${MARKER}`,
+    `group-policy GP attributes\n vpn-filter value ${MARKER}`, `frobnicate\n password ${MARKER}`,
+  ];
+  const inInterface = [`pppoe client secret ${MARKER}`, `vrrp 1 authentication text ${MARKER}`, `hello authentication key ${MARKER}`,
+    `ip address ${MARKER} 255.0.0.0`, `ipv6 address ${MARKER}`];
+  const texts = [...secrets.map((each) => config(each)), ...inInterface.map((each) => config('', `${dmz} ${each}\n`))];
+  const lines = office.split('\n');
+  lines.forEach((line, i) => texts.push(lines.toSpliced(i + 1, 0, `${/^\s/.test(line) ? ' ' : ''}x-invented-knob ${MARKER}`).join('\n')));
+  const base = readAsa(office);
+  texts.forEach((text, index) => {
+    let shown;
+    try {
+      const firewall = readAsa(text);
+      // Comparing is slow, so of the inserted lines only every tenth also goes through the report.
+      const report = index < secrets.length + inInterface.length || index % 10 === 0 ? compareFirewalls(base, firewall) : null;
+      shown = JSON.stringify(firewall, (key, value) => (key === 'key' ? undefined : typeof value === 'bigint' ? String(value) : value))
+        + (report ? toText(report) + toMarkdown(report) + toJson(report) : '');
+    } catch (error) {
+      assert.ok(error instanceof ReaderError, error.message);
+      shown = error.message;
+    }
+    assert.ok(!shown.includes(MARKER), `${text.split('\n').find((line) => line.includes(MARKER))}\n${shown.slice(Math.max(0, shown.indexOf(MARKER) - 100), shown.indexOf(MARKER) + 20)}`);
+  });
+});
+
+test('G: what is shown names the place and the keyword', () => {
+  const firewall = readAsa(config('vpdn group G request dialout pppoe\ntacacs-server key x', `${dmz} vrrp 1 ip 10.0.2.9\n`));
+  assert.deepEqual(firewall.notUnderstood.map((each) => each.text), ['interface dmz: vrrp …', 'vpdn …', 'tacacs-server …']);
+});
