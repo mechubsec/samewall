@@ -1676,7 +1676,8 @@ test('G: no config value reaches the report or an error message', () => {
     assert.ok(!shows(rows.flatMap((row) => (/^\s*(edit |config )/.test(row) ? [row, ...added] : [row])).join('\n')).includes(marker), written);
   }
   // Next to every line, and as other kinds of line.
-  for (const statement of [(i) => `set x-invented-${i} ${marker}`, () => `frobnicate ${marker}`]) {
+  // A value on a line of its own, as a broken paste leaves it, is not taken for a keyword.
+  for (const statement of [(i) => `set x-invented-${i} ${marker}`, () => `frobnicate ${marker}`, () => marker, () => `${marker} trailing`]) {
     assert.ok(!shows(rows.flatMap((row, i) => (/^(\s|config )/.test(row) ? [row, statement(i)] : [row])).join('\n')).includes(marker), statement(0));
   }
   for (const statement of [`delete ${marker}`, `move ${marker} before ${marker}`]) {
