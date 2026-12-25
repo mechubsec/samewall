@@ -31,13 +31,15 @@ runs:
         set -euo pipefail
         work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/samewall.XXXXXX")
         body="$work/body.md"
+        # Shown before everything else, in the comment and the job summary.
+        lead=''
         shown=$(printf '%s' "$INPUT_PATH" | tr -d '`\r\n')
         marker="<!-- samewall:${shown//>/%3E} -->"
 
         # Comment failures, such as a read-only token on a fork, never change the result.
         post_comment() {
           local found
-          { printf '%s\nAt commit %s.\n\n' "$marker" "${HEAD_SHA:0:12}"; cat "$body"; } > "$work/comment.md" &&
+          { printf '%s\n%sAt commit %s.\n\n' "$marker" "$lead" "${HEAD_SHA:0:12}"; cat "$body"; } > "$work/comment.md" &&
           found=$(MARKER="$marker" gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
             --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith(env.MARKER))) | .id') &&
           if [ -n "$found" ]; then
@@ -49,7 +51,7 @@ runs:
 
         # Every way out goes through here, so an earlier comment never keeps an old verdict.
         finish() {
-          cat "$body" >> "$GITHUB_STEP_SUMMARY"
+          { printf '%s' "$lead"; cat "$body"; } >> "$GITHUB_STEP_SUMMARY"
           if [ "$INPUT_COMMENT" = 'true' ] && [ -n "$PR_NUMBER" ]; then
             post_comment || echo '::warning::samewall could not comment on the pull request; see the job summary.'
           fi
@@ -155,9 +157,12 @@ runs:
         case "$INPUT_FAIL_ON:$code" in
           different:1 | cannot-tell:1 | cannot-tell:2) status=1 ;;
         esac
-        unproven=''
         if [ "$code:$status" = 2:0 ]; then
-          unproven="**This check could not prove the configs equal.** It passes only because fail-on is \`$INPUT_FAIL_ON\`."
+          listed='The reasons are listed below.'
+          if grep -qx '### Not understood' "$work/report.md"; then
+            listed='What samewall could not read is listed first, under "Not understood".'
+          fi
+          printf -v lead '> [!WARNING]\n> **A green check here does not mean that the two configs are the same.** samewall can'\''t tell whether they are.\n> The check passes only because `fail-on` is `%s`. %s\n\n' "$INPUT_FAIL_ON" "$listed"
           # The third line of the Markdown report is the headline, as a code span.
           headline=$(sed -n '3s/^`* \(.*\) `*$/\1/p' "$work/report.md")
           headline=${headline:0:1000}
@@ -165,9 +170,7 @@ runs:
         fi
         {
           printf 'File: `%s`\n\n' "$shown"
-          for note in "$map_note" "$unproven"; do
-            [ -z "$note" ] || printf '%s\n\n' "$note"
-          done
+          [ -z "$map_note" ] || printf '%s\n\n' "$map_note"
           cat "$work/report.md"
         } > "$body"
         finish "$status"

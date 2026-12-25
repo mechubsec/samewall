@@ -101,7 +101,8 @@ jobs:
 
 Settings to know:
 
-- `fail-on` is `different` by default, and "can't tell" then only shows a warning. Use `cannot-tell` if people you don't fully trust can open pull requests:
+- `fail-on` is `different` by default, and "can't tell" then passes. The comment and the job summary then open with a warning that a green check does not mean the two configs are the same,
+  and list what samewall could not read. Use `cannot-tell` if people you don't fully trust can open pull requests:
   otherwise a widened rule passes when a word that samewall doesn't know is added to it. If your config always gives "can't tell", it fails every pull request, so try it first.
 - `map` names a link map file in the repository. It is read as it was before the pull request, so a change to it counts from the next one on.
 - `comment: 'true'` keeps one comment for each `path` up to date. Pull requests from forks get no comment, only the job summary, and a cancelled run leaves the old comment. It names its commit.
