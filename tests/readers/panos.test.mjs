@@ -512,3 +512,75 @@ test('note 8: schedules bring the clock and time zone into what is not compared'
   assert.deepEqual(listed().map((each) => [each.what, each.lines.length]), [[what, 1]]);
   assert.deepEqual(listed({}, ''), []);
 });
+
+// ---------------------------------------------------------------- virtual routers and external zones
+
+/** Zone a (ethernet1/1) stays in router "default"; zone b (ethernet1/2) moves to router "other". */
+const split = (change = {}, otherRoutes = '') => config(change)
+  .replace(m('ethernet1/1', 'ethernet1/2'), m('ethernet1/1'))
+  .replace('</virtual-router>', `<entry name="other"><interface>${m('ethernet1/2')}</interface><routing-table><ip><static-route>${otherRoutes}</static-route></ip></routing-table></entry></virtual-router>`);
+const here = (text) => read(text, { context: 'vsys1/default' });
+const keys = (firewall, scope) => firewall.notUnderstood.filter((each) => each.scope === scope).map((each) => each.key);
+const awayLines = (firewall, name) => firewall.notCompared.find((each) => each.what === `virtual router ${name}, compare it on its own`)?.lines;
+
+test('routers: a rule between routers is not understood, with a key that follows the whole rule', () => {
+  for (const zones of [{ from: m('a'), to: m('b') }, { from: m('b'), to: m('a') }, { from: m('any'), to: m('a') }, { from: m('a'), to: m('any') }]) {
+    const found = (action) => here(split({ rules: rule('r', { ...zones, action }) }));
+    assert.notDeepEqual(keys(found('allow'), 'policy'), keys(found('deny'), 'policy'), JSON.stringify(zones));
+    assert.ok(found('allow').notUnderstood.every((each) => each.shared));
+    assert.deepEqual(found('allow').notUnderstood, found('allow').notUnderstood);
+    assert.equal(found('allow').stages[0].rules.length, 1);
+  }
+  const order = (first_, second) => keys(here(split({ rules: rule(first_, { from: m('a'), to: m('b') }) + rule(second, { from: m('a'), to: m('b') }) })), 'policy').sort();
+  assert.notDeepEqual(order('x', 'y'), order('y', 'x'));
+  const off = here(split({ rules: rule('r', { from: m('a'), to: m('b') }, '<disabled>yes</disabled>') }));
+  assert.deepEqual(off.notUnderstood, here(split()).notUnderstood);
+});
+
+test('routers: default rules for traffic between routers are part of a key', () => {
+  const override = '<default-security-rules><rules><entry name="interzone-default"><action>allow</action></entry></rules></default-security-rules>';
+  assert.notDeepEqual(keys(here(split()), 'policy'), keys(here(split({ rulebase: override })), 'policy'));
+  assert.deepEqual(read(config()).notUnderstood, []);
+});
+
+test('routers: a rule wholly in another router is listed for that router, with its lines', () => {
+  const firewall = here(split({ rules: rule('r', { from: m('b'), to: m('b') }) }));
+  assert.equal(keys(firewall, 'policy').length, keys(here(split()), 'policy').length);
+  assert.equal(awayLines(firewall, 'other').length, 2);
+  assert.equal(awayLines(here(split()), 'other').length, 1);
+  const intra = here(split({ rules: rule('r', { from: m('a', 'b'), to: m('any') }, '<rule-type>intrazone</rule-type>') }));
+  assert.equal(keys(intra, 'policy').length, keys(here(split()), 'policy').length);
+});
+
+test('routers: NAT and PBF rules between routers', () => {
+  const nat = here(split({ nat: natRule('n', '') }));
+  assert.equal(keys(nat, 'nat').length, 1);
+  const pbf = (from, egress) => here(split({ rulebase: `<pbf><rules><entry name="p"><from><zone>${m(from)}</zone></from><action><forward><egress-interface>${egress}</egress-interface></forward></action></entry></rules></pbf>` }));
+  const count = (firewall) => keys(firewall, 'policy').length - keys(here(split()), 'policy').length;
+  assert.deepEqual([count(pbf('a', 'ethernet1/2')), pbf('a', 'ethernet1/2').steersTraffic.yes], [1, true]);
+  assert.deepEqual([count(pbf('b', 'ethernet1/1')), pbf('b', 'ethernet1/1').steersTraffic.yes], [1, false]);
+  const gone = pbf('b', 'ethernet1/2');
+  assert.deepEqual([count(gone), gone.steersTraffic.yes, awayLines(gone, 'other').length > 1], [0, false, true]);
+});
+
+test('routers: next-vr routes and redistribution are not understood', () => {
+  const hop = (to) => `<entry name="n"><destination>10.9.0.0/16</destination><nexthop><next-vr>${to}</next-vr></nexthop></entry>`;
+  assert.equal(keys(here(split({ routes: hop('other') })), 'routes').length, 1);
+  assert.equal(keys(here(split({}, hop('default'))), 'routes').length, 1);
+  // the target router is part of the key
+  const change = (address) => keys(here(split({ routes: hop('other') }).replace('10.0.0.1/24', address)), 'routes');
+  assert.notDeepEqual(change('10.0.0.1/24'), change('10.0.0.2/24'));
+  const redist = here(split().replace('<routing-table>', '<protocol><redist-profile><entry name="x"/></redist-profile></protocol><routing-table>'));
+  assert.equal(keys(redist, 'routes').length, 1);
+});
+
+test('external zones are another place too', () => {
+  const zones = '<entry name="x"><network><external><member>vsys2</member></external></network></entry>';
+  const base = read(config({ zones }));
+  const what = 'external zone x, compare it on its own';
+  const found = (action) => read(config({ zones, rules: rule('r', { from: m('a'), to: m('x'), action }) }));
+  assert.notDeepEqual(keys(found('allow'), 'policy'), keys(found('deny'), 'policy'));
+  const only = read(config({ zones, rules: rule('r', { from: m('x'), to: m('x') }) }));
+  assert.equal(keys(only, 'policy').length, keys(base, 'policy').length);
+  assert.equal(only.notCompared.find((each) => each.what === what).lines.length, 2);
+});
