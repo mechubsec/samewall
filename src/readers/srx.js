@@ -487,6 +487,10 @@ function addPolicy(context, tokens) {
     model.defaultAction = rest[0] === 'permit-all' ? 'permit' : 'drop';
     return;
   }
+  // Streaming what a zone pair's sessions look like to a service is inspection: it decides nothing here.
+  if (first === 'from-zone' && rest[1] === 'to-zone' && rest[3] === 'application-services' && rest[4] === 'security-metadata-streaming-policy' && rest.length === 6) {
+    return note(context, `inspection: metadata streaming from ${rest[0]} to ${rest[2]}`);
+  }
   if (['policy-rematch', 'stats', 'traceoptions', 'pre-id-default-policy'].includes(first)) return;
   lost(context, 'policy');
 }

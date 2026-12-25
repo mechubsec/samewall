@@ -567,3 +567,9 @@ set security nat source rule-set s rule r then source-nat ${action}
     assert.ok(keys(split(`${leak}\n`), 'routes').length > 0, leak);
   }
 });
+
+test('metadata streaming on a zone pair is inspection', () => {
+  const firewall = small('set security policies from-zone trust to-zone untrust application-services security-metadata-streaming-policy m\n');
+  assert.deepEqual(firewall.notUnderstood, []);
+  assert.deepEqual(firewall.notCompared.map((each) => each.what), ['inspection: metadata streaming from trust to untrust']);
+});
