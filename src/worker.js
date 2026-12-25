@@ -3,6 +3,9 @@ import { compareFirewalls } from './compare.js';
 import { readConfig } from './readers/index.js';
 import { toMarkdown } from './report.js';
 
+// One config rule can be several model rules with the same lines; people count it once.
+const countRules = (firewall) => new Set(firewall.stages.flatMap((stage) => stage.rules).map((rule) => rule.lines.join() || rule.name)).size;
+
 self.onmessage = ({ data }) => {
   let side = null;
   try {
@@ -10,7 +13,7 @@ self.onmessage = ({ data }) => {
       side = each;
       const { text, context } = data[each];
       const firewall = readConfig(text, { context });
-      self.postMessage({ type: 'read', side, vendor: firewall.vendor, rules: firewall.stages.reduce((sum, stage) => sum + stage.rules.length, 0) });
+      self.postMessage({ type: 'read', side, vendor: firewall.vendor, rules: countRules(firewall) });
       return firewall;
     });
     side = null;

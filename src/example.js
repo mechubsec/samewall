@@ -48,6 +48,12 @@ export const EXAMPLE_LEFT = [
   'config firewall address',
   ...addresses.flatMap(([name, subnet]) => [`    edit "${name}"`, `        set subnet ${subnet}`, '    next']),
   'end',
+  // NTP is spelled out, as a backup does: the reader will not guess what a bare name means.
+  'config firewall service custom',
+  '    edit "NTP"',
+  '        set udp-portrange 123',
+  '    next',
+  'end',
   'config firewall policy',
   ...policies.flatMap(([name, from, to, source, destination, services, action], index) => [
     `    edit ${index + 1}`,

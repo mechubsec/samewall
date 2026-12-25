@@ -8,6 +8,9 @@ const VERDICTS = { same: ['=', 'Same'], different: ['≠', 'Different'], 'cannot
 const KINDS = { opened: 'now allowed', closed: 'now blocked', changed: 'handled differently' };
 const WORDS = { d: ['≠', 'different'], q: ['?', 'can’t tell'], s: ['=', 'same'] };
 const QUOTE_LIMIT = 40;
+const ITEM_LIMIT = 20;
+const BLAME_LIMIT = 4;
+const MANY = 60; // bricks get smaller and the wall scrolls past this many
 
 const state = { worker: null, map: new Map(), texts: { left: [], right: [] }, report: null, markdown: '', refocus: undefined };
 
@@ -86,7 +89,7 @@ function receive(data) {
     return;
   }
   if (data.type === 'progress') {
-    if (data.text) say(`Comparing… ${data.text}`);
+    if (data.text) say(`${data.text}…`);
     return;
   }
   stopWorker();
@@ -141,6 +144,9 @@ function show(report) {
 
 function showLinks(report) {
   const rightNames = report.links.map((row) => row.right).filter(Boolean);
+  const unpaired = report.links.filter((row) => row.how === null).length;
+  $('links-note').textContent = unpaired ? `? ${unpaired} not paired. Pick the partner here.` : `${report.links.filter((row) => row.left && row.right).length} paired`;
+  $('links-box').open = Boolean(unpaired || state.refocus);
   const how = { map: 'your choice', name: 'same name', subnet: 'same subnet', gone: 'gone on purpose' };
   $('links').replaceChildren(...report.links.map((row) => {
     const note = row.how === null ? '? not paired' : how[row.how] ?? row.how;
@@ -175,34 +181,53 @@ function ruleOf(rules, decided) {
   return exact >= 0 ? exact : rules.findIndex((rule) => rule.name === decided.rule);
 }
 
+// One config rule can be several model rules with the same lines: one brick for all of them.
+function bricksFor(rules, side) {
+  const byLines = new Map();
+  const at = rules.map((rule, index) => {
+    const key = rule.lines.length ? rule.lines.join(',') : `#${index}`;
+    if (!byLines.has(key)) byLines.set(key, { rule, side, items: [], indexes: [] });
+    byLines.get(key).indexes.push(index);
+    return byLines.get(key);
+  });
+  return { all: [...byLines.values()], at };
+}
+
 // One brick per old rule, then one per new rule (or "no rule") for items that no old rule decided.
 function bricksOf(report) {
-  const bricks = report.left.rules.map((rule) => ({ rule, side: 'left', items: [] }));
-  const extra = new Map();
+  const old = bricksFor(report.left.rules, 'left');
+  const fresh = bricksFor(report.right.rules, 'right');
+  const untied = { rule: null, side: 'right', items: [], indexes: [] };
+  const added = new Set();
   const items = [...report.differences.map((item) => ({ item, sure: true })), ...report.unsure.map((item) => ({ item, sure: false }))];
   for (const entry of items) {
-    const old = ruleOf(report.left.rules, entry.item.left);
-    if (old >= 0) {
-      bricks[old].items.push(entry);
-      continue;
+    const { left, right } = entry.item;
+    let named = new Set(left.ruleIndexes.map((index) => old.at[index]));
+    if (!named.size) {
+      named = new Set(right.ruleIndexes.map((index) => fresh.at[index]));
+      if (!named.size) named.add(untied);
+      for (const brick of named) added.add(brick);
     }
-    const added = ruleOf(report.right.rules, entry.item.right);
-    if (!extra.has(added)) extra.set(added, { rule: added >= 0 ? report.right.rules[added] : null, side: 'right', items: [] });
-    extra.get(added).items.push(entry);
+    for (const brick of named) brick.items.push(entry);
   }
   // A brick may only say "=" when the report leaves no room for that rule to be affected.
   let doubt = '';
-  if (items.some(({ item }) => item.count > 1)) doubt = 'A difference stands for several rules and names only one of them, so this rule cannot be cleared.';
-  if (items.some(({ item }) => item.truncated)) doubt = 'The list of differences was cut short, so this rule cannot be cleared.';
-  if (report.links.some((row) => row.how === null)) doubt = 'A link is not paired, so this rule cannot be cleared.';
   if (report.verdict !== 'same' && !items.length) doubt = 'The result as a whole is not "same". See the reasons below.';
-  for (const brick of [...bricks, ...extra.values()]) {
+  if (report.blockers.length) doubt = 'Something could not be judged (see the reasons below), so this rule cannot be cleared.';
+  if (items.some(({ item }) => item.truncated)) doubt = 'A list in the report was cut short, so this rule cannot be cleared.';
+  if (report.links.some((row) => row.how === null)) doubt = 'A link is not paired, so this rule cannot be cleared.';
+  // shortcut: an unsure item names the rule with the condition, not the later rules its traffic falls through to;
+  // drop this when compare.js lists them in ruleIndexes.
+  const conditional = Math.min(...report.unsure.filter((item) => item.left.result.startsWith('depends on')).map((item) => item.left.ruleIndex ?? Infinity));
+  const below = 'Traffic can reach this rule when a condition on a rule above it is not met, so this rule cannot be cleared.';
+  for (const brick of [...old.all, ...added]) {
+    const why = doubt || (brick.side === 'left' && brick.indexes.some((index) => index > conditional) ? below : '');
     if (brick.items.some((entry) => entry.sure)) brick.state = 'd';
-    else if (brick.items.length || doubt) brick.state = 'q';
+    else if (brick.items.length || why) brick.state = 'q';
     else brick.state = 's';
-    brick.doubt = brick.items.length ? '' : doubt;
+    brick.doubt = brick.items.length ? '' : why;
   }
-  return { old: bricks, added: [...extra.values()] };
+  return { old: old.all, added: [...added] };
 }
 
 function showWall(report) {
@@ -215,22 +240,48 @@ function showWall(report) {
     button.setAttribute('aria-pressed', 'false');
     const mark = element('span', sign, 'sign');
     mark.setAttribute('aria-hidden', 'true');
-    button.append(mark, element('span', brick.rule?.name ?? 'no rule'), element('span', `, ${word}`, 'hidden-text'));
+    button.append(mark, element('span', nameOf(brick)), element('span', `, ${word}`, 'hidden-text'));
     button.addEventListener('click', () => {
       select(button, brick);
-      say(`Showing ${brick.rule?.name ?? 'no rule'}, ${word}. Details follow the wall.`);
+      say(`Showing ${nameOf(brick)}, ${word}. Details follow the wall.`);
     });
     brick.button = button;
     return button;
   };
+  $('wall').className = old.length > MANY ? 'wall many' : 'wall';
   $('wall').replaceChildren(...old.map(draw));
   $('added').replaceChildren(...added.map(draw));
   $('added-block').hidden = !added.length;
   const count = (letter) => old.filter((brick) => brick.state === letter).length;
   $('tally').textContent = `${old.length} old rules: ${count('s')} same, ${count('d')} different, ${count('q')} can’t tell.`;
-  const first = all.find((brick) => brick.state === 'd') ?? all.find((brick) => brick.state === 'q') ?? all[0];
+  const first = all.find((brick) => brick.state === 'd') ?? all.find((brick) => brick.state === 'q' && brick.items.length) ?? all.find((brick) => brick.state === 'q') ?? all[0];
   if (first) select(first.button, first);
   else $('detail').replaceChildren();
+  showBlame(all);
+}
+
+const nameOf = (brick) => brick.rule?.name ?? 'no rule';
+
+// Next to the verdict: which rules are behind it, so nobody has to search the wall.
+function showBlame(all) {
+  const guilty = [...all.filter((brick) => brick.state === 'd'), ...all.filter((brick) => brick.state === 'q' && brick.items.length)];
+  const links = guilty.slice(0, BLAME_LIMIT).map((brick) => {
+    const [sign, word] = WORDS[brick.state];
+    const button = element('button', `${sign} ${nameOf(brick)} (${brick.side === 'left' ? 'old' : 'new'})`, `blame-rule ${brick.state}`);
+    button.type = 'button';
+    button.setAttribute('aria-label', `Show ${brick.side === 'left' ? 'old' : 'new'} rule ${nameOf(brick)}, ${word}`);
+    button.addEventListener('click', () => {
+      select(brick.button, brick);
+      const title = $('detail').querySelector('h3');
+      title.tabIndex = -1;
+      title.focus({ preventScroll: true });
+      $('detail').scrollIntoView();
+    });
+    return button;
+  });
+  const more = guilty.length - links.length;
+  $('blame').replaceChildren(element('span', 'Rules behind it:'), ...links, ...(more ? [element('span', `and ${more} more on the wall`)] : []));
+  $('blame').hidden = !guilty.length;
 }
 
 function quote(side, lines) {
@@ -244,7 +295,8 @@ function quote(side, lines) {
 }
 
 function sideBlock(title, side, decided) {
-  return group('div', 'side', element('h4', title), element('p', decided.result, 'result-line'), quote(side, decided.lines));
+  const among = decided.ruleIndexes.length > 1 ? `, for example (one of ${decided.ruleIndexes.length} rules)` : '';
+  return group('div', 'side', element('h4', title), element('p', `${decided.result}${among}`, 'result-line'), quote(side, decided.lines));
 }
 
 function itemBlock({ item, sure }) {
@@ -276,7 +328,8 @@ function select(button, brick) {
   const [sign, word] = WORDS[brick.state];
   const where = brick.side === 'left' ? 'Old rule' : 'New rule';
   const title = element('h3', `${sign} ${brick.rule ? `${where} ${brick.rule.name}` : 'Not tied to a rule'}: ${word}`);
-  const body = brick.items.map(itemBlock);
+  const body = brick.items.slice(0, ITEM_LIMIT).map(itemBlock);
+  if (brick.items.length > ITEM_LIMIT) body.push(element('p', `${brick.items.length - ITEM_LIMIT} more for this rule: use Copy report to read them all.`, 'muted'));
   if (!body.length) {
     body.push(element('p', brick.doubt || 'No difference was found for the traffic this rule decides.'));
     if (brick.rule) body.push(quote(brick.side, brick.rule.lines));
@@ -294,7 +347,12 @@ function showRest(report) {
   fill('blockers', report.blockers);
   fill('assumptions', report.assumptions);
   fill('unread', report.notUnderstood.map((each) => `${side(each.side)} config, line ${each.line}: ${each.text}`));
-  fill('skipped', report.notCompared.map((each) => `${side(each.side)} config: ${each.what}${each.lines.length ? ` (line ${each.lines.join(', ')})` : ''}`));
+  const skipped = new Map();
+  for (const each of report.notCompared) {
+    const text = `${each.what}${each.lines.length ? ` (${each.lines.length === 1 ? 'line' : 'lines'} ${each.lines.slice(0, 12).join(', ')}${each.lines.length > 12 ? ', …' : ''})` : ''}`;
+    skipped.set(text, [...(skipped.get(text) ?? []), side(each.side)]);
+  }
+  fill('skipped', [...skipped].map(([text, sides]) => `${sides.length > 1 ? 'both configs' : `${sides[0]} config`}: ${text}`));
   $('checked').textContent = `${report.checked} single packets were also worked out one by one, to check the answer.`;
 }
 
@@ -320,8 +378,7 @@ function loadExample() {
 for (const side of SIDES) {
   const area = $(`${side}-text`);
   area.addEventListener('input', () => changed(side));
-  area.addEventListener('dragover', (event) => event.preventDefault());
-  area.addEventListener('drop', (event) => {
+  $(`${side}-pane`).addEventListener('drop', (event) => {
     if (!event.dataTransfer.files.length) return;
     event.preventDefault();
     load(side, event.dataTransfer.files[0]);
@@ -331,6 +388,13 @@ for (const side of SIDES) {
     event.target.value = '';
   });
   $(`${side}-context`).addEventListener('change', compare);
+}
+
+// A file dropped beside a pane must not replace the page with that file.
+for (const type of ['dragover', 'drop']) {
+  window.addEventListener(type, (event) => {
+    if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+  });
 }
 
 $('compare').addEventListener('click', compare);
