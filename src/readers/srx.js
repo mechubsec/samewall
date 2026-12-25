@@ -154,6 +154,30 @@ const NOISE = /^\s*(\{(primary|secondary|master|backup|linecard)[^}]*\}|\[edit[^
 // Applying these depends on their order; ignoring one would give a different config the same reading.
 const EDIT_VERBS = new Set(['delete', 'insert', 'rename', 'copy', 'replace', 'activate', 'wildcard', 'load']);
 
+// What is shown of a statement is its path: never a value, which may be a password.
+// After these words comes a name.
+const NAMED = new Set(('address address-book address-set application application-set apply-groups apply-groups-except area filter from-zone '
+  + 'gateway group groups interface interface-range interfaces logical-systems neighbor policy policy-statement pool prefix-list rib route '
+  + 'routing-instances rule rule-set scheduler security-zone term to-zone traffic-selector unit vlans vpn zone').split(' '));
+// After these words comes another keyword.
+const CONTAINERS = new Set(('applications default-policy destination destination-nat family firewall forwarding-options from functional-zone '
+  + 'global host-inbound-traffic ike inet inet6 ipsec match mpls nat policies protocols routing-options schedulers security services source '
+  + 'source-nat static static-nat system then to zones').split(' '));
+
+/** A statement's path as far as it is known, the first word that is not, and "…" for the rest. */
+function shown(tokens) {
+  let end = 0;
+  while (end < tokens.length) {
+    const word = tokens[end];
+    // Junos keywords are lower case with hyphens. Anything else standing here is somebody's value.
+    if (!/^[a-z][a-z0-9.-]*$/.test(word)) break;
+    end++;
+    if (NAMED.has(word)) end++;
+    else if (!CONTAINERS.has(word)) break;
+  }
+  return `${tokens.slice(0, end).join(' ')}${end < tokens.length ? ' …' : ''}`;
+}
+
 /** Turn [ a b ] groups into one statement per member. */
 function expandLists(words) {
   const open = words.indexOf('[');
@@ -171,22 +195,31 @@ function setStatements(lines) {
   const sets = [];
   const deactivated = [];
   const bad = [];
-  lines.forEach((raw, index) => {
+  const odd = (text) => (text.replace(/\\./g, '').split('"').length - 1) % 2 === 1;
+  for (let index = 0; index < lines.length; index++) {
     const line = index + 1;
-    const text = raw.replace(PROMPT, '').trim();
-    if (NOISE.test(text) || text.startsWith('#')) return;
+    let text = lines[index].replace(PROMPT, '').trim();
+    if (/^(set|deactivate)\s/.test(text) && odd(text)) {
+      let last = index + 1;
+      while (last < lines.length && !odd(lines[last])) last++;
+      if (last < lines.length) {
+        text = [text, ...lines.slice(index + 1, last + 1)].join('\n');
+        index = last;
+      }
+    }
+    if (NOISE.test(text) || text.startsWith('#')) continue;
     const words = text.match(/"(?:[^"\\]|\\.)*"|<[^<>\s;{}"]*>|\[|\]|[^\s[\]"]+|"/g) ?? [];
     const verb = words.shift();
     if (EDIT_VERBS.has(verb)) throw new ReaderError(`Line ${line} is a "${verb}" command. Paste the output of "show configuration", not the commands that change it.`);
     const expanded = words.includes('"') ? null : expandLists(words);
     if ((verb !== 'set' && verb !== 'deactivate') || !expanded || !words.length) {
       bad.push({ line, text });
-      return;
+      continue;
     }
     for (const tokens of expanded) {
       (verb === 'set' ? sets : deactivated).push({ tokens: tokens.map(unquote), line, text });
     }
-  });
+  }
   const used = new Set();
   const live = sets.filter(({ tokens }) => {
     const hits = deactivated.filter((off) => off.tokens.every((word, i) => tokens[i] === word));
@@ -203,7 +236,7 @@ function curlyStatements(lines) {
     const text = raw.replace(PROMPT, '');
     return NOISE.test(text) ? '' : text;
   }).join('\n');
-  const lexer = /\/\*[\s\S]*?\*\/|#[^\n]*|"(?:[^"\\\n]|\\.)*"|<[^<>\s;{}"]*>|[{}[\];]|\n|[^\s{}[\];"]+|"/g;
+  const lexer = /\/\*[\s\S]*?\*\/|#[^\n]*|"(?:[^"\\]|\\.)*"|<[^<>\s;{}"]*>|[{}[\];]|\n|[^\s{}[\];"]+|"/g;
   const statements = [];
   const bad = [];
   const stack = [];
@@ -252,6 +285,7 @@ function curlyStatements(lines) {
       if (token === '"') report(line);
       if (!words.length) startLine = line;
       words.push(token);
+      line += token.split('\n').length - 1;
     }
   }
   if (words.length) report(startLine);
@@ -311,14 +345,14 @@ const newModel = () => ({
 
 // The place is the whole statement path: in curly form the line alone does not say which rule it sits in.
 const lost = (context, scope) => context.model.outside.push({
-  line: context.line, text: context.unexpanded ? `${context.text} ${ADVICE}` : context.text, place: context.tokens.join(' '), scope,
+  line: context.line, text: context.unexpanded ? `${shown(context.tokens)} ${ADVICE}` : shown(context.tokens), place: context.tokens.join(' '), scope,
 });
 /** Something in this statement makes the firewall learn routes. */
 const learns = (context, why) => {
   context.model.dynamic.push(why);
   context.model.dynamicLines.push(context.line);
 };
-const spoil = (context, object) => object.broken.push({ line: context.line, text: context.text });
+const spoil = (context, object) => object.broken.push({ line: context.line, text: shown(context.tokens) });
 const note = (context, what) => entry(context.model.notCompared, what, () => new Set()).add(context.line);
 
 function addInterface(context, tokens) {
@@ -358,7 +392,7 @@ function addInterface(context, tokens) {
   if (option === 'filter') {
     const [direction, filter] = values;
     if ((direction !== 'input' && direction !== 'output' && direction !== 'input-list' && direction !== 'output-list') || filter === undefined) return lost(context, 'links');
-    port.filters.push({ direction: direction.startsWith('input') ? 'input' : 'output', filter, line, text: context.text });
+    port.filters.push({ direction: direction.startsWith('input') ? 'input' : 'output', filter, line, text: `filter ${filter} on ${name}` });
     return;
   }
   if (option !== 'address') return lost(context, 'links');
@@ -738,7 +772,7 @@ function addIpsec(context, tokens) {
   if (key === 'bind-interface' && value !== undefined) vpn.bind = unitName(value);
   if (key !== 'traffic-selector') return;
   note(context, 'which traffic an IPsec tunnel encrypts (traffic selectors)');
-  if (option === 'remote-ip') vpn.remotes.push({ prefix: parsePrefix(prefixText), line, text: context.text, place: context.tokens.join(' ') });
+  if (option === 'remote-ip') vpn.remotes.push({ prefix: parsePrefix(prefixText), line, text: shown(context.tokens), place: context.tokens.join(' ') });
 }
 
 /** A forwarding table filter acts on all traffic: it can drop it or send it elsewhere. */
@@ -754,7 +788,7 @@ function addRoute(context, instance, family, tokens) {
   const prefix = parsePrefix(destination);
   if (!prefix || (prefix.family === 4) !== (family === 'inet')) return lost(context, 'routes');
   let target = model.routes.find((known) => known.instance === instance && known.prefix.family === prefix.family && known.prefix.value === prefix.value && known.prefix.length === prefix.length);
-  if (!target) model.routes.push(target = { instance, prefix, preference: 5, hops: new Map(), drop: false, lines: [], text: context.text, said: [] });
+  if (!target) model.routes.push(target = { instance, prefix, preference: 5, hops: new Map(), drop: false, lines: [], said: [] });
   target.lines.push(line);
   target.said.push(context.tokens.join(' '));
   const hop = (name) => entry(target.hops, name, () => ({ preference: null, via: null }));
@@ -1839,7 +1873,7 @@ function buildLinks(state, unexpanded) {
 
 function buildRoutes(state) {
   const { model, firewall } = state;
-  const unknown = (route, text) => firewall.notUnderstood.push({ ...state.unread({ line: route.lines[0], text: `${text}: ${route.text}` }, `${text}: ${[...route.said].sort().join('\n')}`), scope: 'routes' });
+  const unknown = (route, text) => firewall.notUnderstood.push({ ...state.unread({ line: route.lines[0], text: `${text}: route ${formatIp(route.prefix)}/${route.prefix.length}` }, `${text}: ${[...route.said].sort().join('\n')}`), scope: 'routes' });
   const connected = (address) => firewall.links.find((link) => link.enabled && link.addresses.some((prefix) => inside(prefix, address.family, address.value)));
   for (const route of model.routes.filter((each) => each.instance === state.instance)) {
     const { prefix, lines } = route;
@@ -2087,9 +2121,9 @@ export function readSrx(text, { context } = {}) {
   };
   for (const each of model.outside) firewall.notUnderstood.push({ ...unread(each, each.place), scope: each.scope });
   // A line that could not be split into words has no path, so its line number stands for its place.
-  for (const each of parsed.bad) firewall.notUnderstood.push({ ...unread(each, `${each.line} ${each.text}`), scope: 'policy' });
+  for (const each of parsed.bad) firewall.notUnderstood.push({ ...unread(each, `${each.line} ${each.text}`), text: 'a statement that could not be read …', scope: 'policy' });
   // A deactivate that removes nothing means we did not understand what it switches off.
-  for (const each of parsed.unmatched) firewall.notUnderstood.push({ ...unread(each, each.tokens.join(' ')), scope: 'policy' });
+  for (const each of parsed.unmatched) firewall.notUnderstood.push({ ...unread(each, each.tokens.join(' ')), text: `deactivate ${shown(each.tokens)}`, scope: 'policy' });
 
   buildLinks(state, statements.some((each) => each.unexpanded));
   const wiring = switching(statements);

@@ -1143,3 +1143,55 @@ set security nat source rule-set r rule a then source-nat pool p`;
     .notCompared.map((each) => each.what).sort();
   assert.deepEqual(noted, ['ALG settings', 'proxy NDP']);
 });
+
+// ---------------------------------------------------------------- no config text is shown
+
+const MARK = 'Zz9MARKER';
+const printed = (text) => {
+  try {
+    return JSON.stringify(read(text), (key, value) => (key === 'key' ? undefined : typeof value === 'bigint' ? String(value) : value));
+  } catch (error) {
+    return error.message;
+  }
+};
+
+test('no secret and no unknown value reaches anything that is shown', () => {
+  const secrets = [
+    `set interfaces pp0 unit 0 ppp-options chap default-chap-secret "${MARK}"`,
+    `set interfaces pp0 unit 0 ppp-options pap local-name me local-password "${MARK}"`,
+    `set interfaces pp0 unit 0 ppp-options pap local-password "${MARK}\n${MARK}"`,
+    `set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24 shiny ${MARK}`,
+    `set security ike policy p pre-shared-key ascii-text "${MARK}"`,
+    `set security forwarding-options family inet6 mode ${MARK}`,
+    `set routing-options static route 10.5.0.0/16 next-hop 203.0.113.1 shiny ${MARK}`,
+    `set shiny thing secret ${MARK}`,
+    `set security policies from-zone trust to-zone untrust policy m match source-address any destination-address any application any shiny ${MARK}`,
+    `deactivate interfaces pp0 unit 0 ppp-options pap local-password ${MARK}`,
+    `interfaces pp0 { unit 0 { ppp-options { pap { local-password "${MARK};\n} ${MARK}"; } } } }`,
+    `set interfaces pp0 unit 0 ppp-options pap local-password "${MARK}`,
+    `${MARK}" is the end of it`,
+  ];
+  for (const line of secrets) {
+    const curly = line.startsWith('interfaces');
+    const base = curly ? 'interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } }\nsecurity { zones { security-zone trust { interfaces { ge-0/0/1.0; } } } }\n' : BASE;
+    assert.equal(printed(`${base}${line}\n`).includes(MARK), false, line);
+  }
+  assert.ok(small(`${secrets[0]}\n`).notUnderstood.some((each) => each.text === 'interfaces pp0 unit 0 ppp-options …'));
+  // What is not shown still tells two configs apart.
+  assert.notDeepEqual(keysOf(`${secrets[0]}\n`), keysOf(`${secrets[0].replace(MARK, 'other')}\n`));
+});
+
+test('an invented statement beside any line of the sample shows no value', () => {
+  for (const file of ['office.srx.set', 'office.srx.conf']) {
+    const lines = sample(file).split('\n');
+    lines.forEach((line, at) => {
+      const words = line.trim().split(' ');
+      // After every word of a set line, and as a line of its own in the curly form.
+      const added = line.startsWith('set ') ? words.slice(1).map((_, n) => `${words.slice(0, n + 1).join(' ')} invented-word ${MARK}`) : [`invented-word ${MARK};`];
+      for (const each of new Set(added)) {
+        const text = [...lines.slice(0, at + 1), each, ...lines.slice(at + 1)].join('\n');
+        assert.equal(printed(text).includes(MARK), false, `${file} ${at + 1}: ${each}`);
+      }
+    });
+  }
+});
