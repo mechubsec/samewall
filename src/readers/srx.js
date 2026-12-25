@@ -2049,6 +2049,9 @@ function buildAttachments(state, wiring) {
       if (served.length === 1) vlan = wholeNumber(served[0].id);
       found = [...found, ...served.flatMap((each) => vlanStatements(wiring, each))];
       if (allShown && served.every((each) => portsOf(wiring, each).every(down))) link.enabled = false;
+    } else if (port.startsWith('reth')) {
+      // How many such interfaces the cluster holds decides whether this one exists.
+      found = [...found, ...wiring.statements.filter(({ tokens }) => tokens[0] === 'chassis' && tokens[1] === 'cluster')];
     } else if (port === 'st0') {
       const tunnels = wiring.statements.filter(({ tokens }) => tokens[1] === 'ipsec' && tokens[2] === 'vpn' && tokens[4] === 'bind-interface' && unitName(tokens[5] ?? '') === link.name)
         .map(({ tokens }) => tokens[3]);

@@ -1262,3 +1262,9 @@ test('what has no effect on which wire and VLAN a link is on stays out of the at
     assert.ok(read(`${SWITCHED}set interfaces ${line}\n`).notCompared.some((each) => each.what === 'interface MTU'), line);
   }
 });
+
+test('a redundant interface hangs on the chassis cluster too', () => {
+  const reth = (more) => attached(`${SWITCHED}set interfaces reth0 unit 0 family inet address 192.0.2.1/24\nset security zones security-zone trust interfaces reth0.0\n${more}`, 'reth0.0');
+  assert.notEqual(reth('set chassis cluster reth-count 2\n'), reth('set chassis cluster reth-count 1\n'));
+  assert.notEqual(reth('set chassis cluster reth-count 2\n'), reth(''));
+});
