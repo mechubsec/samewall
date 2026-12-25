@@ -230,7 +230,8 @@ function customTerms(node) {
     const number = Number(value(node, 'protocol-number', '0'));
     return Number.isInteger(number) && number >= 0 && number <= 255 ? [anyProtocol(number === 0 ? 'any' : number)] : null;
   }
-  if (protocol !== 'TCP/UDP/SCTP') return null;
+  // 7.6 spells the default with UDP-Lite. Its ports are a list of their own, which makes a service unread.
+  if (protocol !== 'TCP/UDP/SCTP' && protocol !== 'TCP/UDP/UDP-Lite/SCTP') return null;
   const terms = [['tcp-portrange', 6], ['udp-portrange', 17], ['sctp-portrange', 132]]
     .flatMap(([key, number]) => values(node, key).map((text) => portTerms(number, text)));
   return terms.length && terms.every(Boolean) ? terms : null;
@@ -305,7 +306,7 @@ const DEFAULTS = new Map([
     subnet=0.0.0.0 0.0.0.0 | type=ipmask | uuid=00000000-0000-0000-0000-000000000000 | wildcard=0.0.0.0 0.0.0.0 |`)],
   ['firewall service custom', defaults(`
     app-category application category comment fqdn icmpcode icmptype iprange sctp-portrange session-ttl tcp-portrange
-    udp-portrange`,
+    udp-portrange udplite-portrange`,
   `
     app-service-type=disable | check-reset-range=default | color=0 | fabric-object=disable | helper=auto |
     protocol=TCP/UDP/SCTP | protocol-number=0 | proxy=disable | tcp-halfclose-timer=0 | tcp-halfopen-timer=0 |
@@ -335,9 +336,9 @@ const DEFAULTS = new Map([
   ['firewall ippool', defaults('', 'permit-any-host=disable | nat64=disable')],
   ['router static', defaults('comment device dstaddr internet-service-custom sdwan-zone', `blackhole=disable | bfd=disable |
     distance=10 | dst=0.0.0.0 0.0.0.0 | dynamic-gateway=disable | gateway=0.0.0.0 | internet-service=0 | link-monitor-exempt=disable |
-    preferred-source=0.0.0.0 | priority=1 | src=0.0.0.0 0.0.0.0 | status=enable | tag=0 | vrf=unspecified | weight=0 | seq-num=0`)],
+    preferred-source=0.0.0.0 | src=0.0.0.0 0.0.0.0 | status=enable | tag=0 | vrf=unspecified | weight=0 | seq-num=0`)],
   ['router static6', defaults('comment device dstaddr sdwan-zone', `blackhole=disable | bfd=disable | devindex=0 | distance=10 |
-    dst=::/0 | dynamic-gateway=disable | gateway=:: | link-monitor-exempt=disable | priority=1024 | status=enable | vrf=unspecified |
+    dst=::/0 | dynamic-gateway=disable | gateway=:: | link-monitor-exempt=disable | status=enable | vrf=unspecified |
     weight=0 | seq-num=0`)],
   ['firewall address6', defaults(`
     comment country epg-name fqdn macaddr obj-id sdn sdn-tag template tenant ip value category tags`,
@@ -562,6 +563,10 @@ export function readFortigate(text, { context } = {}) {
     return `${lines.filter((line) => !UNKEYED.test(line)).join('; ')} | ${found.sort().join(' | ')}`;
   };
 
+  // The release, from the header: several defaults depend on it.
+  const version = /^#config-version=[^-\n]+-(\d+)\.(\d+)\.(\d+)/m.exec(String(text).replace(/^\uFEFF/, ''));
+  const release = version ? version.slice(1).join('.') : '';
+
   // ---- links ----
 
   const links = new Map();
@@ -679,6 +684,17 @@ export function readFortigate(text, { context } = {}) {
 
   const ROUTE_KEYS = words(`dst gateway device distance priority status blackhole comment weight bfd link-monitor-exempt dynamic-gateway
     uuid vrf virtual-wan-link sdwan sdwan-zone`);
+  /**
+   * The priority of an IPv4 static route that does not write one: 0 in the 7.0.0 CLI reference, 1 in 7.0.12,
+   * 7.2.0, 7.4.4 and 7.6.0. null: a release where the reference has not been read for it.
+   */
+  const unwrittenPriority = () => {
+    const [major, minor, patch] = version ? version.slice(1).map(Number) : [];
+    if (major !== 7) return null;
+    if (minor === 0) return patch === 0 ? 0 : patch >= 12 ? 1 : null;
+    return [2, 4, 6].includes(minor) ? 1 : null;
+  };
+  const tableRoutes = []; // {at, node, path, priorityUnknown}
   for (const [path, family] of [['router static', 4], ['router static6', 6]]) {
     for (const [id, node] of entries(path)) {
       if (value(node, 'status', 'enable') !== 'enable') continue;
@@ -699,7 +715,8 @@ export function readFortigate(text, { context } = {}) {
       if (value(node, 'dynamic-gateway', 'disable') !== 'disable') notUnderstood(whole, 'routes', path, node);
       const prefix = node.props.has('dst') ? prefixOf(values(node, 'dst')) : { family, value: 0n, length: 0 };
       const distance = Number(value(node, 'distance', '10'));
-      const priority = Number(value(node, 'priority', family === 4 ? '1' : '1024'));
+      const assumed = family === 6 ? 1024 : unwrittenPriority();
+      const priority = Number(value(node, 'priority', String(assumed ?? 1)));
       const gateway = parseIp(value(node, 'gateway'));
       const nextHop = gateway && gateway.value !== 0n ? gateway : null;
       const blackhole = value(node, 'blackhole', 'disable') === 'enable';
@@ -714,8 +731,19 @@ export function readFortigate(text, { context } = {}) {
       }
       if (out !== 'drop' && !links.get(out).enabled) continue;
       const hop = out === 'drop' || links.get(out).kind === 'tunnel' || !nextHop ? null : formatIp(nextHop);
-      firewall.routes.push({ family, prefix, out, nextHop: hop, preference: distance * 65536 + priority, lines: span(node) });
+      const route = { family, prefix, out, nextHop: hop, preference: distance * 65536 + priority, lines: span(node) };
+      firewall.routes.push(route);
+      const range = rangeOf(prefix);
+      tableRoutes.push({ node, path, destination: `${family} ${range.low}-${range.high} ${distance}`, unknown: assumed === null && !node.props.has('priority') });
     }
+  }
+  // Which of two equally distant routes wins then depends on a default that is not known.
+  for (const route of tableRoutes.filter((each) => each.unknown)) {
+    const tied = tableRoutes.filter((each) => each !== route && each.destination === route.destination);
+    if (!tied.length) continue;
+    const text = `${route.path} without a priority, in FortiOS ${release || '(version not in the config)'}`;
+    const key = keyOf(route.path, [text, ...route.node.body, ...tied.flatMap((each) => each.node.body)]);
+    firewall.notUnderstood.push({ line: route.node.line, text, key, shared: release !== '', scope: 'routes' });
   }
 
   if (steering.length) {
@@ -1021,7 +1049,6 @@ export function readFortigate(text, { context } = {}) {
 
   // ---- what depends on the release ----
 
-  const version = /^#config-version=[^-\n]+-(\d+)\.(\d+)\.(\d+)/m.exec(String(text).replace(/^\uFEFF/, ''));
   /** Whether a deny policy that does not say has match-vip on; null when this release is not in the table. */
   const matchVipDefault = () => {
     if (!version) return null;
@@ -1033,7 +1060,6 @@ export function readFortigate(text, { context } = {}) {
     return minor === 4 || minor === 6;
   };
 
-  const release = version ? version.slice(1).join('.') : '';
   /**
    * Whether srcaddr-negate and dstaddr-negate also negate the IPv6 lists. Up to 7.2.0 the reference has one
    * flag for both; from 7.2.3 IPv6 has its own. null: a release neither reference page covers.

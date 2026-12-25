@@ -1404,3 +1404,38 @@ test('I6: interface, IPv6, settings and IPv6 address blocks in full form read cl
   assert.deepEqual(firewall.stages[0].rules.flatMap((rule) => rule.unread), []);
   assert.deepEqual([firewall.links[1].addresses.length, firewall.links[1].enabled, firewall.learnsRoutes.yes, firewall.notCompared], [2, true, false, []]);
 });
+
+// ---- review round 2 ----
+
+const twoRoutes = (header, one = '', two = 'set priority 1') => read(config({ header, more: `config router static
+edit 1\nset device "wan1"\nset gateway 203.0.113.1\n${one}\nnext
+edit 2\nset device "port2"\nset gateway 10.0.2.254\n${two}\nnext\nend` }));
+const preferences = (firewall) => firewall.routes.map((route) => route.preference - 10 * 65536);
+
+test('R1: the default priority of a static route follows the release', () => {
+  for (const [number, expected] of [['7.0.0', 0], ['7.0.12', 1], ['7.0.14', 1], ['7.2.0', 1], ['7.4.4', 1], ['7.6.0', 1]]) {
+    const firewall = twoRoutes(release(number));
+    assert.deepEqual([preferences(firewall), firewall.notUnderstood], [[expected, 1], []], number);
+  }
+  assert.deepEqual(preferences(twoRoutes(release('7.0.0'), 'set priority 1')), [1, 1]);
+});
+
+test('R1: in a release with no stated default, a tie with an unwritten priority is not understood', () => {
+  for (const header of [release('7.0.5'), release('6.4.9'), release('8.0.0'), '']) {
+    const firewall = twoRoutes(header);
+    assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.shared]), [['routes', header !== '']], header);
+  }
+  assert.notDeepEqual(keysOf(twoRoutes(release('6.4.9'))), keysOf(twoRoutes(release('6.4.9'), '', 'set priority 5')));
+  assert.notDeepEqual(keysOf(twoRoutes(release('6.4.9'))), keysOf(twoRoutes(release('8.0.0'))));
+  // No tie, no doubt: a different distance, or both priorities written.
+  assert.deepEqual(twoRoutes(release('6.4.9'), '', 'set distance 20').notUnderstood, []);
+  assert.deepEqual(twoRoutes(release('6.4.9'), 'set priority 2').notUnderstood, []);
+});
+
+test('R1: the 7.6 spelling of the default service protocol', () => {
+  const read76 = (body) => read(config({ header: release('7.6.0'), more: object('firewall service custom', 's', `set protocol TCP/UDP/UDP-Lite/SCTP\n${body}`),
+    policy: policy(base.replace('"ALL"', '"s"')) })).stages[0].rules[0];
+  const rule = read76("set tcp-portrange 80\nset udplite-portrange ''");
+  assert.deepEqual([rule.unread, svc(rule.match.services)], [[], ['6/80']]);
+  assert.equal(read76('set udplite-portrange 80').unread.length, 1);
+});

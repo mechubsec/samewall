@@ -27,6 +27,12 @@
   reference does not list, or lists as model-dependent, stay "not understood" or unread.
 - A service with `set iprange 0.0.0.0` is read as unrestricted: the reference gives the default as empty.
 
+- An IPv4 static route without a priority has 0 in 7.0.0 and 1 in 7.0.12+, 7.2, 7.4 and 7.6 (the CLI reference
+  pages for 7.0.0, 7.0.12, 7.2.0, 7.4.4 and 7.6.0; other patches of 7.2 to 7.6 are assumed alike). Elsewhere, a route
+  without one that ties on destination and distance is "not understood".
+- UDP-Lite (protocol 136): a service has a separate `udplite-portrange`, so TCP and UDP ports do not match it. A service
+  that sets `udplite-portrange` is unread, because the model has no ports for protocol 136.
+
 ## Not compared, or only listed
 
 - VLAN tags and which ports carry each interface: a retagged VLAN under the same name compares the same.
