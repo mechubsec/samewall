@@ -1963,6 +1963,18 @@ function buildAttachments(state, wiring) {
   }
 }
 
+/** A VLAN with no routed interface still joins its ports to each other, which no link pair shows. */
+function noteSwitching(state, wiring) {
+  for (const vlan of wiring.vlans.values()) {
+    if (vlan.l3 !== null || portsOf(wiring, vlan).length < 2) continue;
+    const statements = [...new Set(vlanStatements(wiring, vlan))];
+    state.firewall.notUnderstood.push({
+      line: linesOf(vlan.statements)[0], text: `VLAN ${vlan.name} switches between ports, which is not compared`,
+      shared: true, key: `srx:l2:${hash(canonical(statements))}`, scope: 'links',
+    });
+  }
+}
+
 /** Auto route insertion: a route to each traffic selector's remote prefix through the bound tunnel. */
 function buildSelectorRoutes(state) {
   const { model, firewall } = state;
@@ -2077,6 +2089,7 @@ export function readSrx(text, { context } = {}) {
   const wiring = switching(statements);
   // Before the routes: an irb that is down carries none.
   buildAttachments(state, wiring);
+  noteSwitching(state, wiring);
   buildRoutes(state);
   buildSelectorRoutes(state);
   checkInstances(state);
