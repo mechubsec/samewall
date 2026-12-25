@@ -102,7 +102,8 @@ them is "can't tell" (`carries: null`). IPv4 on an interface without an IPv4 add
   and reported.
 
 - Multiple-context system configs, transparent mode, versions before 8.3.
-- Text shown for a line that is not understood is the place and the first word, never the rest of the line.
+- Text shown for a line that is not understood is the place and the first word, if that is an ASA command word the
+  reader lists, never the rest of the line.
 - VRFs: one routing table is read at a time, and every VRF route or interface line is reported as not understood.
 - NAT between IPv4 and IPv6, static NAT between address sets of different shapes, pools with interface fallback,
   NAT to an interface address that comes from DHCP: listed as not understood.

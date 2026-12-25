@@ -73,11 +73,27 @@ const services = (terms) => ({ terms, conditions: [], negated: false });
 const term = (protocol, extra = {}) => ({ protocol, sourcePorts: null, destinationPorts: null, icmp: null, ...extra });
 
 // Nothing from a config is shown but where a statement stands and its keyword: the rest can be a password or a key,
-// and the report may be posted. A second word is shown only if it is one of these.
+// and the report may be posted. A first word is shown only if it is an ASA command word listed here (a value wrapped
+// onto its own line is not one), a second word only if it is in the second list.
+const COMMAND_WORDS = new Set(('aaa aaa-server access-group access-list arp asdm asp attribute authentication auto-update banner boot '
+  + 'bridge-group call-home capture class class-map clock cluster compression config-register console crashinfo crypto cts '
+  + 'delay description dhcp dhcp-client dhcpd dhcprelay dns domain-name dynamic-access-policy-record eigrp enable established event '
+  + 'failover filter firewall fixup flow-export forward fqdn fragment ftp group-object group-policy hello hostname hpm http '
+  + 'icmp icmp-object igmp ikev1 ikev2 inspect interface ip ipsec ipv6 ipv6-vpn-addr-assign isakmp isis jumbo-frame key lacp ldap '
+  + 'license logging mac-address mac-address-table management-access match member-interface mode monitor-interface mroute mtu '
+  + 'multicast-routing name nameif names nat neighbor network network-object ntp object object-group object-group-search ospf pager '
+  + 'passwd password pim policy-map policy-route port port-object pppoe prefix-list privilege prompt protocol-object quota '
+  + 'radius-server range regex route route-map router same-security-traffic security-group security-level service service-object '
+  + 'service-policy set shutdown sla smtp-server snmp snmp-server ssh ssl standby subnet host sysopt tacacs-server tcp-map telnet '
+  + 'terminal threat-detection time-range timeout tls-proxy track trustpool tunnel tunnel-group url-block url-cache url-server '
+  + 'username virtual vlan vpdn vpn vpn-addr-assign vpn-filter vrf vrrp wccp webvpn xlate zone zone-member '
+  + 'extended standard ethertype webtype').split(' '));
 const SECOND_WORDS = new Set(['address', 'authentication', 'client', 'connection', 'enable', 'extended', 'route']);
 const shown = (statement, place) => {
-  const [first, second] = statement.split(' ');
-  return `${place ? `${place}: ` : ''}${first}${SECOND_WORDS.has(second) ? ` ${second}` : ''} …`;
+  const words = statement.split(' ');
+  const head = words.splice(0, words[0] === 'no' ? 2 : 1);
+  const known = COMMAND_WORDS.has(head.at(-1));
+  return `${place ? `${place}: ` : ''}${known ? `${head.join(' ')}${SECOND_WORDS.has(words[0]) ? ` ${words[0]}` : ''} …` : 'a statement that is not known'}`;
 };
 
 /** Something a statement names or says that the reader cannot use. */
@@ -666,7 +682,7 @@ export function readAsa(text, { context } = {}) {
     if (statement.startsWith('dynamic-access-policy-record ') && block.children.some((child) => !/^(description|user-message|priority) /.test(child.text))) {
       notUnderstood(line, shown(statement), 'policy', blockLines(block));
     }
-    if (block.children.some((child) => /^vpn-filter (?!none)/.test(child.text)) || /^username .*vpn-filter/.test(statement)) notUnderstood(line, `${words[0]} ${words[1]}: vpn-filter …`, 'policy', blockLines(block));
+    if (block.children.some((child) => /^vpn-filter (?!none)/.test(child.text)) || /^username .*vpn-filter/.test(statement)) notUnderstood(line, COMMAND_WORDS.has(words[0]) ? `${words[0]} ${words[1]}: vpn-filter …` : 'vpn-filter …', 'policy', blockLines(block));
 
     if (/^(:|ASA Version|PIX Version|Cryptochecksum|interface |object |object-group |hostname )/.test(statement)) {
       if (words[0] === 'hostname') firewall.name = words[1];
@@ -689,7 +705,7 @@ export function readAsa(text, { context } = {}) {
     else if (words[0] === 'route' || statement.startsWith('ipv6 route ')) {
       const rest = words.slice(words[0] === 'route' ? 1 : 2);
       readRoute(rest, words[0] === 'route' ? 4 : 6, line, statement);
-    } else if (/^(ipv6 )?router /.test(statement)) firewall.learnsRoutes = { ...firewall.learnsRoutes, yes: true, why: `${words.slice(0, 2).join(' ')} is configured` };
+    } else if (/^(ipv6 )?router /.test(statement)) firewall.learnsRoutes = { ...firewall.learnsRoutes, yes: true, why: `${/^(ipv6 )?router( (ospf|rip|eigrp|bgp|isis))?/.exec(statement)[0]} is configured` };
     else if (/^logging host \S+ \S+ (tcp|6)\b/.test(statement)) firewall.notCompared.push({ what: 'new sessions refused while a TCP log server is down', lines: [line] });
     else if (/^service-policy /.test(statement)) firewall.notCompared.push({ what: 'inspection and connection limits (service-policy)', lines: [line] });
     else if (/^ip verify reverse-path /.test(statement)) firewall.notCompared.push({ what: 'reverse-path checks', lines: [line] });

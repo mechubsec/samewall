@@ -712,7 +712,7 @@ access-list A extended permit ip object S any
 access-group A in interface inside`));
   assert.deepEqual(firewall.snat.map((rule) => rule.name), ['manual nat 1', 'manual nat 1 (reverse)', 'object nat S']);
   assert.equal(firewall.stages[0].rules[0].unread.length, 1);
-  assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]).sort(), [['nat', 'object M: wobble …'], ['nat', 'object P: wobble …'], ['nat', 'object S: wobble …']]);
+  assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]).sort(), [['nat', 'object M: a statement that is not known'], ['nat', 'object P: a statement that is not known'], ['nat', 'object S: a statement that is not known']]);
 });
 
 test('an unknown line under an object whose only NAT rule is inactive is not reported', () => {
@@ -1113,4 +1113,17 @@ test('N3: a section 1 rule after an object rule translated the destination back 
   assert.equal(send([]), 'dmz 10.0.2.10:80');
   assert.equal(send(['asa:a section 1 NAT rule applies after an object rule translated the destination']), 'dmz 10.0.2.10:80 from 10.0.2.1');
   assert.equal(compareFirewalls(firewall, elsewhere(web, lanPat)).verdict, 'same');
+});
+
+test('G: a value wrapped onto a line of its own is not taken for a keyword', () => {
+  const texts = [config(MARKER), config('', `${dmz} ${MARKER}\n`), config(`router ${MARKER}`), config(`no ${MARKER}`),
+    config(`object network S\n host 10.0.0.5\n ${MARKER}\n nat (inside,outside) static 192.0.2.9`),
+    config(`access-list A ${MARKER}\naccess-group A in interface inside`), config(`group-policy GP attributes\n vpn-filter value F\n${MARKER}\n vpn-filter value F`)];
+  for (const text of texts) {
+    const firewall = readAsa(text);
+    const shown = JSON.stringify(firewall, (key, value) => (key === 'key' || key === 'tieKey' ? undefined : typeof value === 'bigint' ? String(value) : value));
+    assert.ok(!shown.includes(MARKER), shown.slice(Math.max(0, shown.indexOf(MARKER) - 100), shown.indexOf(MARKER) + 20));
+  }
+  assert.deepEqual(readAsa(config(MARKER, `${dmz} ${MARKER}\n`)).notUnderstood.map((each) => each.text),
+    ['interface dmz: a statement that is not known', 'a statement that is not known']);
 });
