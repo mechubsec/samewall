@@ -5,6 +5,8 @@ import { ReaderError, checkModel } from '../../src/model.js';
 import { formatRange, parseIp } from '../../src/ip.js';
 import { pairLinks } from '../../src/links.js';
 import { outcomeOf } from '../../src/oracle.js';
+import { compareFirewalls } from '../../src/compare.js';
+import { toJson, toMarkdown, toText } from '../../src/report.js';
 import { readFortigate } from '../../src/readers/fortigate.js';
 
 const read = (text, options) => checkModel(readFortigate(text, options));
@@ -925,7 +927,7 @@ test('minor: names with quotes, several ports, gateways from DHCP, proxy ARP, VL
   const quiet = read(config({ more: VIP.replace('set extintf', 'set arp-reply disable\nset extintf'), policy: policy(toVip) }));
   assert.equal(quiet.notCompared[0].what, 'proxy ARP, which is off for virtual IP v1');
   const vlan = read(config().replace('edit "port1"', 'edit "port1"\nset vlanid 5\nset interface "port2"'));
-  assert.equal(vlan.notCompared[0].what, 'VLAN tags and which ports carry each interface');
+  assert.deepEqual(vlan.notCompared, []);
   const timed = small('set schedule "r"', { more: object('firewall schedule recurring', 'r', 'set day monday\nset start 09:00\nset end 17:00') });
   assert.equal(timed.notCompared[0].what, 'the clock and time zone, which decide when schedules apply');
 });
@@ -1592,4 +1594,106 @@ end`;
   assert.deepEqual(ports('HTTP'), [[6, [8080, 8080], null]]);
   const bare = services('NTP', '');
   assert.deepEqual([bare.terms.length, bare.conditions.length], [0, 1]);
+});
+
+// ---- wave 3 ----
+
+const wired = (interfaces, more = '') => read(`config system interface\n${interfaces}\nend\nconfig firewall policy\nend\n${more}`);
+const attached = (firewall) => new Map(firewall.links.map((link) => [link.name, link.attachment]));
+const vlans = (guest, srv, parent = 'internal') => wired(`edit "internal"\nset type physical\nnext\nedit "wan2"\nnext
+edit "guest"\nset interface "internal"\nset vlanid ${guest}\nnext\nedit "srv"\nset interface "${parent}"\nset vlanid ${srv}\nset description "d"\nnext`);
+
+test('E: a link says which port and VLAN it hangs on', () => {
+  const old = attached(vlans(20, 30));
+  assert.deepEqual([old.get('guest').vlan, old.get('srv').vlan, old.get('internal').vlan], [20, 30, null]);
+  assert.ok(old.get('srv').lines.length);
+  const swapped = attached(vlans(30, 20));
+  assert.notEqual(swapped.get('guest').key, old.get('guest').key);
+  assert.notEqual(swapped.get('srv').key, old.get('srv').key);
+  assert.notEqual(attached(vlans(20, 30, 'wan2')).get('srv').key, old.get('srv').key);
+  assert.equal(attached(vlans(20, 30)).get('srv').key, old.get('srv').key);
+  const key = (interfaces, more, name = 'lan') => attached(wired(interfaces, more)).get(name).key;
+  const differs = (one, two) => assert.notEqual(key(...one), key(...two));
+  const agg = (member, extra = '') => [`edit "lan"\nset type aggregate\nset member "${member}"\nnext\nedit "p1"\n${extra}\nnext`];
+  differs(agg('p1'), agg('p2'));
+  differs(agg('p1'), agg('p1', 'set status down'));
+  const hard = (port) => ['edit "lan"\nset type hard-switch\nnext', `config system virtual-switch\nedit "lan"\nconfig port\nedit "${port}"\nnext\nend\nnext\nend`];
+  differs(hard('p1'), hard('p2'));
+  const soft = (member) => ['edit "lan"\nset type switch\nnext', `config system switch-interface\nedit "lan"\nset member "${member}"\nnext\nend`];
+  differs(soft('p1'), soft('p2'));
+  const link = (port) => ['edit "fl"\nset fortilink enable\nnext\nedit "lan"\nset interface "fl"\nset vlanid 5\nnext', `config switch-controller managed-switch\nedit "s1"\nconfig ports\nedit "${port}"\nset vlan "lan"\nnext\nend\nnext\nend`];
+  differs(link('port1'), link('port2'));
+  const vpn = (on) => [`edit "lan"\nset type tunnel\nset interface "${on}"\nnext`];
+  differs(vpn('wan1'), vpn('wan2'));
+});
+
+const ecmp = ({ one = 90, two = 10, settings = 'set v4-ecmp-mode weight-based', port = '' } = {}) => read(`config system settings\n${settings}\nend
+config system interface\nedit "wan1"\nset ip 203.0.113.2/29\n${port}\nnext\nedit "wan2"\nset ip 192.0.2.2/29\nnext\nend
+config firewall policy\nedit 1\nset status disable\nnext\nend
+config router static\nedit 1\nset gateway 203.0.113.1\nset device "wan1"\nset weight ${one}\nnext\nedit 2\nset gateway 192.0.2.1\nset device "wan2"\nset weight ${two}\nnext\nend`);
+
+test('F: what decides how equal routes share traffic is in the tie key', () => {
+  const old = ecmp().tieKey;
+  assert.match(old, /^fortigate:/);
+  assert.equal(ecmp().tieKey, old);
+  for (const change of [{ one: 10, two: 90 }, { settings: 'set v4-ecmp-mode source-ip-based' }, { settings: 'set v4-ecmp-mode weight-based\nset ecmp-max-paths 1' }, { port: 'set weight 5' }, { port: 'set spillover-threshold 100' }]) {
+    assert.notEqual(ecmp(change).tieKey, old, JSON.stringify(change));
+  }
+  assert.ok(ecmp({ port: 'set weight 5' }).notUnderstood.every((each) => each.scope !== 'links'));
+});
+
+test('settings that can change what happens to transit packets are not passed over', () => {
+  const unread = (text) => read(config().replace('edit "port1"', `edit "port1"\n${text}`)).notUnderstood.length;
+  for (const line of ['set src-check disable', 'set dedicated-to management', 'set ip-managed-by-fortiipam enable']) assert.equal(unread(line), 1, line);
+  for (const line of ['set status disable', 'set tcp-session-without-syn enable', 'set default-voip-alg-mode kernel-helper-based', 'set sip-expectation enable', 'set sip-tcp-port 5070']) {
+    assert.equal(read(config({ settings: line })).notUnderstood.length, 1, line);
+  }
+  const vip = read(config({ more: VIP.replace('set extintf', 'set portforward enable\nset extport 80\nset portmapping-type m-to-n\nset extintf'), policy: policy(base.replace('"port1"', '"wan1"').replace('"wan1"\nset srcaddr', '"port2"\nset srcaddr').replace('set dstaddr "all"', 'set dstaddr "v1"')) }));
+  assert.ok(vip.dnat[0].unread.length);
+  const pool = (type) => small('set nat enable\nset ippool enable\nset poolname "pool"', { more: object('firewall ippool', 'pool', `set type ${type}\nset startip 203.0.113.5\nset endip 203.0.113.5`) }).stages[0].rules[0].unread.length;
+  assert.deepEqual([pool('overload'), pool('one-to-one')], [0, 1]);
+  const sdwan = (rate) => read(config({ more: 'config system sdwan\nset status enable\nend' }).replace('edit "port1"', `edit "port1"\nset estimated-upstream-bandwidth ${rate}`)).steersTraffic.key;
+  assert.notEqual(sdwan(10), sdwan(20));
+});
+
+test('G: no config value reaches the report or an error message', () => {
+  const marker = 'S3CRETMARKER';
+  const names = ['wifi-passphrase', 'pptp-password', 'eap-password', 'wifi-key', 'password', 'passwd', 'secret', 'psksecret', 'ppk-secret', 'x-invented'];
+  // Everything a report can quote: texts, what is not compared, and condition labels. Keys are never shown.
+  const shows = (text) => {
+    try {
+      const firewall = read(text);
+      return JSON.stringify(firewall, (key, each) => (key === 'key' || key === 'tieKey' ? undefined : typeof each === 'bigint' ? String(each) : each));
+    } catch (error) {
+      if (error.name !== 'ReaderError') throw error;
+      return error.message;
+    }
+  };
+  const rows = sample.split('\n');
+  // After every block opener: all the secret names, in each way a value is written.
+  for (const written of [`ENC ${marker}`, `"first\n${marker}\nlast"`, marker]) {
+    const added = names.map((name) => `set ${name} ${written}`);
+    assert.ok(!shows(rows.flatMap((row) => (/^\s*(edit |config )/.test(row) ? [row, ...added] : [row])).join('\n')).includes(marker), written);
+  }
+  // Next to every line, and as other kinds of line.
+  for (const statement of [(i) => `set x-invented-${i} ${marker}`, () => `frobnicate ${marker}`]) {
+    assert.ok(!shows(rows.flatMap((row, i) => (/^(\s|config )/.test(row) ? [row, statement(i)] : [row])).join('\n')).includes(marker), statement(0));
+  }
+  for (const statement of [`delete ${marker}`, `move ${marker} before ${marker}`]) {
+    assert.ok(!shows(sample.replace('config firewall policy', `config firewall policy\n${statement}`)).includes(marker), statement);
+  }
+  // And through the three report formats, once.
+  const marked = sample.replace('set name "hq-rdp"', `set name "hq-rdp"\nset wifi-key ENC ${marker}`);
+  assert.notEqual(marked, sample);
+  const report = compareFirewalls(read(sample), read(marked));
+  for (const written of [toText(report), toMarkdown(report), toJson(report)]) {
+    assert.ok(written.includes('wifi-key') && !written.includes(marker), written);
+  }
+  assert.ok(!shows(sample.replace('edit "kiosk"', `edit "kiosk"\nset type wildcard\nset wildcard ${marker}`)).includes(marker));
+});
+
+test('H: nesting no real config has is refused', () => {
+  const started = Date.now();
+  assert.throws(() => read(`config x\n`.repeat(500000)), { name: 'ReaderError', message: /deep/ });
+  assert.ok(Date.now() - started < 5000);
 });

@@ -443,7 +443,7 @@ test('"different" says in the headline how many statements were not understood',
 
 test('a statement with one text and two keys says that something behind it differs', () => {
   const lines = (key) => ({ notUnderstood: [{ line: 4, text: 'set odd thing', key, shared: true, scope: 'policy' }] });
-  assert.deepEqual(compare(lines('one'), lines('two')).blockers, ['set odd thing (line 4) is on both sides, but it or something it depends on differs']);
+  assert.deepEqual(compare(lines('one'), lines('two')).blockers, ['set odd thing (old line 4, new line 4) is on both sides, but it or something it depends on differs']);
 });
 
 test('an assumption across vendors is listed and is not a plain same', () => {
@@ -910,4 +910,140 @@ test('a when phrase says whether a name was matched as the destination', () => {
   const [item] = ipv4(compare({ rules: [to('permit')] }, { rules: [to('drop')] }));
   assert.match(item.text, /, when the destination matches FQDN updates\.example\.com\.$/);
   assert.deepEqual(item.when, ['the destination matches FQDN updates.example.com']);
+});
+
+test('with unrelated egresses, a line that a condition stops names the condition', () => {
+  const used = { key: 'application x', label: 'application x', shared: true, real: true, assumption: false, lines: [1] };
+  const rules = [rule('all', { in: ['wan'] })];
+  const asking = [rule('all', { in: ['wan'], match: match({ conditions: [[used]] }) })];
+  const closed = ipv4(compare({ rules }, { rules: asking, ...steers('a') })).filter((each) => each.kind === 'closed');
+  assert.ok(closed.length > 0);
+  for (const each of closed) assert.deepEqual([each.exact, each.when], [true, ['application x (new config only) does not apply']]);
+});
+
+test('a statement that is new on one side blocks, although the other side has its text elsewhere', () => {
+  const entry = (line, place) => ({ line, text: 'interface: set security-mode …', key: `${place} captive-portal`, shared: true, scope: 'links' });
+  const guest = { notUnderstood: [entry(3, 'guest')] };
+  const both = { notUnderstood: [entry(3, 'guest'), entry(9, 'lan')] };
+  for (const [left, right, word] of [[guest, both, 'new'], [both, guest, 'old']]) {
+    const report = compare(left, right);
+    assert.equal(report.verdict, 'cannot-tell');
+    assert.deepEqual(report.blockers, [`line 9 of the ${word} config was not understood: interface: set security-mode …`]);
+  }
+});
+
+test('no statement without a partner ends without a blocker, on random lists', () => {
+  let state = 7;
+  const random = (limit) => (state = (state * 48271) % 2147483647) % limit;
+  for (let round = 0; round < 150; round++) {
+    let line = 0;
+    const list = () => Array.from({ length: random(4) }, () => ({ line: ++line, text: `set ${'ab'[random(2)]} …`, key: `k${random(3)}`, shared: random(5) > 0, scope: 'policy' }));
+    const sides = [list(), list()];
+    const report = compare({ notUnderstood: sides[0] }, { notUnderstood: sides[1] });
+    const named = report.blockers.join('\n');
+    let lonely = 0;
+    sides.forEach((mine, index) => {
+      const spare = sides[1 - index].filter((each) => each.shared).map((each) => each.key);
+      const open = {};
+      for (const entry of mine) {
+        const at = entry.shared ? spare.indexOf(entry.key) : -1;
+        if (at === -1) (open[entry.key] ??= []).push(entry);
+        else spare.splice(at, 1);
+      }
+      for (const entries of Object.values(open)) {
+        // Of entries with one key, which of them is left over is free.
+        const alike = mine.filter((each) => each.key === entries[0].key);
+        const hit = alike.filter((each) => new RegExp(`(^|\\n)line ${each.line} of the|line ${each.line}[,)]`).test(named));
+        assert.ok(hit.length >= entries.length, `round ${round}: ${JSON.stringify(sides)} ${named}`);
+        lonely += entries.length;
+      }
+    });
+    assert.equal(report.verdict === 'same', lonely === 0, `round ${round}`);
+  }
+});
+
+test('many repeated lines are counted in good time', () => {
+  const text = 'next\n'.repeat(200_000);
+  const started = performance.now();
+  const report = compare({}, {}, { texts: { left: text, right: `${text}next\n` } });
+  assert.deepEqual(report.changedLines, { left: [], right: [200_001] });
+  assert.ok(performance.now() - started < 20_000);
+});
+
+test('a rule with a note of its own is still compared: only its links decide', () => {
+  const report = compare({ notCompared: [{ what: 'the antivirus profile of rule web', lines: [5] }] }, {});
+  assert.deepEqual(report.left.rules.map((each) => each.compared), [true]);
+});
+
+const hung = (key, vlan, line) => ({ links: [LINKS()[0], link('lan', '10.1.10.1/24', { attachment: { key, vlan, lines: [line] } }), LINKS()[2]] });
+const moved = 'lan and lan are the same network, although the port or VLAN is not the same (old line 3; new line 4)';
+
+test('false same: a link that hangs on another port or VLAN is an assumption', () => {
+  assert.equal(compare(hung('ge-0/0/1 vlan-id 10', 10, 3), hung('ge-0/0/1 vlan-id 10', 10, 4)).verdict, 'same');
+  const report = compare(hung('ge-0/0/1 vlan-id 10', 10, 3), hung('ge-0/0/1 vlan-id 20', 20, 4));
+  assert.deepEqual([report.verdict, report.headline, report.assumptions], ['cannot-tell', 'Same, if these assumptions hold.', [moved]]);
+  assert.doesNotMatch(JSON.stringify(report), /vlan-id/);
+});
+
+test('across vendors only the VLAN numbers can be held against each other', () => {
+  const port = [{ what: 'which port and VLAN each link uses', side: 'left', lines: [3] }, { what: 'which port and VLAN each link uses', side: 'right', lines: [4] }];
+  const asa = (vlan) => ({ ...hung('Ethernet0/1 secret-key', vlan, 4), vendor: 'asa' });
+  const other = compare(hung('ge-0/0/1', 10, 3), asa(20));
+  assert.deepEqual([other.verdict, other.assumptions.includes(moved)], ['cannot-tell', true]);
+  for (const vlan of [10, null]) {
+    const report = compare(hung('ge-0/0/1', 10, 3), asa(vlan));
+    assert.deepEqual([report.assumptions.includes(moved), report.notCompared.filter((each) => each.what === port[0].what)], [false, port]);
+    assert.doesNotMatch(JSON.stringify(report), /secret-key/);
+  }
+});
+
+const shared = (tieKey, outs = [['wan', '203.0.113.1'], ['dmz', '10.1.20.2']]) => ({
+  tieKey, routes: outs.map(([out, hop]) => route('0.0.0.0/0', out, hop)),
+});
+
+test('false same: equal routes over two links that share traffic differently', () => {
+  assert.equal(compare(shared('srx weights 1 1'), shared('srx weights 1 1')).verdict, 'same');
+  const report = compare(shared('srx weights 1 1'), shared('srx weights 1 9'));
+  assert.equal(report.verdict, 'cannot-tell');
+  assert.ok(report.unsure.some((each) => each.why.includes('the two sides share traffic over equal routes differently')));
+  assert.doesNotMatch(JSON.stringify(report), /weights/);
+});
+
+test('false same: equal routes over two next hops of one link that share traffic differently', () => {
+  const hops = [['wan', '203.0.113.1'], ['wan', '203.0.113.4']];
+  assert.equal(compare(shared('srx weights 1 1', hops), shared('srx weights 1 1', hops)).verdict, 'same');
+  const report = compare(shared('srx weights 1 1', hops), shared('srx weights 1 9', hops));
+  assert.deepEqual([report.verdict, report.blockers], ['cannot-tell', ['the two sides share traffic over equal routes to one link differently']]);
+  assert.doesNotMatch(JSON.stringify(report), /weights/);
+});
+
+test('across vendors the report always says that ports and VLANs were not compared', () => {
+  const what = 'which port and VLAN each link uses';
+  const entries = (left, right) => compare(left, right).notCompared.filter((each) => each.what === what).map(({ side, lines }) => [side, lines]);
+  assert.deepEqual(entries({}, { vendor: 'asa' }), [['left', []]]);
+  assert.deepEqual(entries({}, { ...hung('vlan 20', 20, 4), vendor: 'asa' }), [['right', [4]]]);
+  assert.deepEqual(entries({}, {}), []);
+});
+
+const tiedOnOneLink = 'the two sides share traffic over equal routes to one link differently';
+const retied = (routes, extra = {}) => compare({ routes, tieKey: 'srx weights 1 1', ...extra }, { routes, tieKey: 'srx weights 1 9', ...extra });
+
+test('false same: two spellings of one prefix share traffic', () => {
+  const report = retied([route('0.0.0.0/0', 'wan', '203.0.113.1'), route('0.0.0.1/0', 'wan', '203.0.113.4')]);
+  assert.deepEqual([report.verdict, report.blockers], ['cannot-tell', [tiedOnOneLink]]);
+});
+
+test('false same: a static route that ties with a connected one shares traffic', () => {
+  const report = retied([route('0.0.0.0/0', 'wan', '203.0.113.1'), route('203.0.113.0/29', 'wan', '203.0.113.4', 0)]);
+  assert.deepEqual([report.verdict, report.blockers], ['cannot-tell', [tiedOnOneLink]]);
+});
+
+test('equal routes that carry nothing do not count, however they share', () => {
+  const first = route('0.0.0.0/0', 'wan', '203.0.113.1');
+  assert.equal(retied([first, route('0.0.0.0/0', 'wan', '203.0.113.3', 5), route('0.0.0.0/0', 'wan', '203.0.113.4', 5)]).verdict, 'same');
+  const links = [...LINKS(), link('spare', '10.1.30.1/24', { enabled: false })];
+  assert.equal(retied([first, route('198.51.100.0/24', 'spare', '10.1.30.2'), route('198.51.100.0/24', 'spare', '10.1.30.3')], { links }).verdict, 'same');
+  // Shared, but only towards a prefix that no rule lets anything through to.
+  const rules = [web({ destination: addresses('198.51.100.0/24') })];
+  assert.equal(retied([first, route('192.0.2.0/24', 'wan', '203.0.113.3'), route('192.0.2.0/24', 'wan', '203.0.113.4')], { rules }).verdict, 'same');
 });
