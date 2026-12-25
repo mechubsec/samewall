@@ -1,9 +1,12 @@
 # Juniper SRX: limits
 
-What the reader does not judge, or judges on weaker evidence. None of it has been checked on a device.
+Checked on a vSRX running Junos 23.4R2-S5.5: 309 policy queries, all agree. Forwarding was not checked there.
+
+What the reader does not judge, or judges on weaker evidence. Unless said above, none of it has been checked on a device.
 
 ## Read as "can't tell"
 
+- A VLAN without a routed interface that joins two or more ports: what is switched between them is not compared.
 - An application that is not in the reader's table, such as `junos-snmp` (Junos has none), `junos-persistent-nat` (ports on
   protocol 255) and `junos-gprs-sctp` (port 0). A custom application matched by RPC program or UUID. The rule is unread.
 - Predefined applications matched by RPC program or UUID are a yes/no condition.
@@ -29,6 +32,11 @@ understood, and counts only when it differs between the two configs. Policies wh
 
 ## Assumptions
 
+- The port and VLAN a link hangs on are compared as text (for an `irb`, its VLAN, that VLAN's ports and their layer 2
+  filters; for `st0`, its VPN and IKE gateway). A difference is an assumption that both are the same network.
+- An `irb` that no VLAN names, or whose VLAN has no port that is configured and not disabled, is down. Whether a port has a
+  signal is not in a config. VXLAN, bridge domains and unexpanded groups leave it up.
+- Ports of one VLAN switch to each other without policy. With a routed interface this shows only in that link's assumption.
 - The order of policies with `dynamic-application` is not settled. Juniper's CLI reference says a policy without one, or with
   `none`, ends the lookup wherever it stands; other material says policies are tried as written. It is also not said where
   `any` stands, or whether a zone pair's policy for applications comes before a global policy without one. Where an order
