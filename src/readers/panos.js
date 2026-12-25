@@ -86,6 +86,9 @@ const short = (node) => `${node.name}${node.entry === null ? '' : ` ${node.entry
 const OBJECT_KINDS = ['address', 'address-group', 'service', 'service-group', 'application', 'application-group', 'application-filter', 'external-list', 'region', 'schedule'];
 const RULEBASES = ['pre-rulebase', 'rulebase', 'post-rulebase'];
 
+// Objects, profiles, logging and administrators: they cannot change which routes are learned.
+const WITHOUT_LEARNING = new Set(['address', 'address-group', 'service', 'service-group', 'schedule', 'profiles', 'profile-group', 'log-settings', 'local-user-database', 'admin-role', 'reports', 'report-group', 'pdf-summary-report', 'email-scheduler']);
+
 // Sections that do not change what happens to a forwarded packet.
 const NO_EFFECT_SHARED = words('profiles profile-group log-settings ssl-decrypt server-profile certificate certificate-profile ssl-tls-service-profile local-user-database authentication-profile authentication-sequence admin-role response-page botnet tag content-preview override gateways reports report-group pdf-summary-report email-scheduler user-id-hub authentication-object');
 const NO_EFFECT_VSYS = words('display-name setting profiles profile-group log-settings ssl-decrypt server-profile certificate certificate-profile ssl-tls-service-profile local-user-database authentication-profile authentication-sequence authentication-object admin-role response-page tag reports report-group pdf-summary-report email-scheduler user-id-collector user-id-agent user-id-ssl-auth ts-agent group-mapping captive-portal global-protect dns-proxy vm-info-source redistribution-agent url-admin-override threats');
@@ -216,8 +219,7 @@ export function readPanos(text, { context } = {}) {
       // Quoted and bare words too: filters and HIP match expressions name things inside a sentence.
       const quoted = [...each.text.matchAll(/'([^']*)'|"([^"]*)"/g)].map((hit) => hit[1] ?? hit[2]);
       for (const name of [each.entry, each.text, ...quoted, ...each.text.split(/[\s()]+/)]) referable.get(name)?.forEach(add);
-      // A remark names nothing, whatever words are in it.
-      each.children.forEach((inner) => { if (inner.name !== 'comment' && inner.name !== 'description') visit(inner); });
+      each.children.forEach(visit);
     };
     visit(node);
     const filter = at(node, 'dynamic/filter');
@@ -307,7 +309,7 @@ export function readPanos(text, { context } = {}) {
         link.dynamicAddress = true;
         if (child(each, 'create-default-route')?.text !== 'no') {
           learned.push(`${each.name} on ${name}`);
-          learnedFrom.push([name, each]);
+          learnedFrom.push(each);
         }
       } else if (each.name !== 'tag') lost('links', each, place);
     }
@@ -345,12 +347,31 @@ export function readPanos(text, { context } = {}) {
   if (satellites.length) learned.push('GlobalProtect satellite');
   firewall.learnsRoutes = { yes: learned.length > 0, why: learned.join(', '), key: '', lines: [] };
   if (learned.length) {
-    for (const node of [child(router, 'protocol'), child(router, 'admin-dists')]) if (node) learnedFrom.push(['', node]);
-    for (const each of satellites) learnedFrom.push(['', each]);
-    // Remarks are left out: they decide nothing about what is learned.
-    const text = learnedFrom.map(([name, node]) => `${name} ${deep(node)}`).join('').replace(/<(comment|description)>"(?:[^"\\]|\\.)*">/g, '');
-    const lines = learnedFrom.flatMap(([, node]) => Array.from({ length: node.end - node.line + 1 }, (_, i) => node.line + i));
-    firewall.learnsRoutes.key = `panos:${text}`;
+    learnedFrom.push(...[child(router, 'protocol'), child(router, 'admin-dists'), ...satellites].filter(Boolean));
+    // Far too many things can change what is learned to list them: the key is the whole config but what surely cannot.
+    const scopeNodes = new Set([...scopes, pushedShared, ...allVsys, ...entries(child(pushed, 'vsys'))]);
+    const surelyNot = (parent, node) => node.name === 'comment' || node.name === 'description'
+      || (scopeNodes.has(parent) && WITHOUT_LEARNING.has(node.name))
+      || (parent.name.endsWith('rulebase') && ['security', 'nat', 'default-security-rules'].includes(node.name))
+      || (parent === config && (node.name === 'mgt-config' || node.name === 'readonly'))
+      || (parent.name === 'system' && node.name === 'hostname');
+    // An object that a remaining element names, such as an address of a peer, comes back.
+    const back = new Map();
+    const text = (node) => {
+      for (const name of [node.entry, node.text]) {
+        for (const kind of ['address', 'address-group', 'service', 'service-group', 'schedule']) {
+          const object = objects.get(kind).get(name);
+          if (!object || back.has(object)) continue;
+          back.set(object, '');
+          back.set(object, `${kind} ${text(object)}`);
+        }
+      }
+      const inner = node.children.filter((each) => !surelyNot(node, each)).map(text).join('');
+      return `<${node.name}${node.entry === null ? '' : ` ${JSON.stringify(node.entry)}`}>${JSON.stringify(node.text)}${inner}>`;
+    };
+    const all = text(config);
+    firewall.learnsRoutes.key = `panos:${all}${[...back.values()].sort().join('')}`;
+    const lines = learnedFrom.flatMap((node) => Array.from({ length: node.end - node.line + 1 }, (_, i) => node.line + i));
     firewall.learnsRoutes.lines = [...new Set(lines)].sort((a, b) => a - b);
   }
 

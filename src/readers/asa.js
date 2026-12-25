@@ -616,8 +616,13 @@ export function readAsa(text, { context } = {}) {
         .map((child) => ({ line: child.line, text: `${nameif}: ${child.text}` }));
     });
     const lines = [...protocols.flatMap((block) => [block, ...block.children]), ...onInterfaces];
-    const parts = JSON.parse(closure(lines.map((each) => each.text))).filter((part) => !part.startsWith('description '));
-    firewall.learnsRoutes = { ...firewall.learnsRoutes, key: `asa:${JSON.stringify(parts)}`, lines: lines.map((each) => each.line).sort((a, b) => a - b) };
+    // Far too many things can change what is learned to list them: the key is the whole config but what surely cannot.
+    const without = /^(:|ASA Version|PIX Version|Cryptochecksum|hostname |username |user-identity |enable password|passwd |logging |time-range |access-list |object |object-group |nat |access-group (?!.* control-plane$))/;
+    const remark = /^(description |neighbor \S+ description |access-list \S+ (line \d+ )?remark )/;
+    const rest = blocks.filter((block) => !without.test(block.text)).flatMap(blockLines).filter((text) => !remark.test(text));
+    // What the remaining lines name, such as an access list in a route map, comes back with them.
+    const key = `asa:${JSON.stringify(JSON.parse(closure(rest)).filter((text) => !remark.test(text)))}`;
+    firewall.learnsRoutes = { ...firewall.learnsRoutes, key, lines: lines.map((each) => each.line).sort((a, b) => a - b) };
   }
 
   function readRoute(rest, family, line, statement) {

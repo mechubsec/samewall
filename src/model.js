@@ -102,8 +102,8 @@ import { formatRange, widthOf } from './ip.js';
  * @property {string} name
  * @property {Link[]} links
  * @property {Route[]} routes
- * @property {{yes: boolean, why: string, key?: string, lines?: number[]}} learnsRoutes  key: the text of everything
- *   that decides what is learned, starting with the vendor; '' when nothing is. A missing key never equals another.
+ * @property {{yes: boolean, why: string, key?: string, lines?: number[]}} learnsRoutes  key: the whole config but what surely cannot
+ *   change what is learned (rules, NAT, objects, logging, remarks), starting with the vendor; '' when nothing is learned. A missing key never equals another.
  * @property {{yes: boolean, why: string, key: string, lines: number[]}} steersTraffic  key: normalized text
  * @property {DestinationRule[]} dnat  first match wins
  * @property {{rules: Rule[], otherwise: {in: string[]|'any', out: string[]|'any', action: 'permit'|'drop'}[]}[]} stages

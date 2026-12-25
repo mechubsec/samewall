@@ -576,9 +576,7 @@ prefix-list P seq 5 permit 10.0.0.0/8
   for (const [from, to] of [['192.0.2.9 remote-as', '192.0.2.8 remote-as'], ['area 0', 'area 1'], ['route-map IN in', 'route-map IN out'], ['permit 10.0.0.0/8', 'permit 10.0.0.0/9']]) {
     assert.notEqual(learns(text.replace(from, to)).key, base.key, to);
   }
-  assert.equal(learns(text, `interface GigabitEthernet0/2
- description uplink to the lab
-`).key, base.key);
+  assert.equal(readAsa(config(text).replace(' nameif inside', ' description uplink to the lab\n nameif inside')).learnsRoutes.key, base.key);
   assert.equal(readAsa(config()).learnsRoutes.key, '');
   const dhcp = (distance) => readAsa(config('', `interface GigabitEthernet0/2
  nameif dmz
@@ -586,4 +584,30 @@ prefix-list P seq 5 permit 10.0.0.0/8
  ip address dhcp setroute
 `)).learnsRoutes.key;
   assert.notEqual(dhcp(1), dhcp(200));
+});
+
+test('the key of the learned routes holds the whole config but rules, NAT, objects and remarks', () => {
+  const text = `router ospf 1
+ network 10.0.0.0 255.0.0.0 area 0
+access-list OUT extended permit ip any any
+access-group OUT in interface outside
+access-list TOBOX extended deny ospf any any
+`;
+  const key = (extra = '', interfaces = '') => readAsa(config(text + extra, interfaces)).learnsRoutes.key;
+  const spare = (body) => `interface GigabitEthernet0/2\n nameif dmz\n security-level 50\n ip address 10.0.2.1 255.255.255.0\n${body}`;
+  const base = key('', spare(''));
+  for (const [extra, interfaces] of [['', ' shutdown\n'], ['', ' mtu 1400\n'], ['mtu dmz 1400\n', ''], ['route dmz 192.0.2.9 255.255.255.255 10.0.2.9\n', ''],
+    ['access-group TOBOX in interface dmz control-plane\n', ''], ['crypto ikev2 enable dmz\n', '']]) {
+    assert.notEqual(key(extra, spare(interfaces)), base, extra + interfaces);
+  }
+  assert.equal(key(`object network H
+ host 10.0.2.9
+object-group network G
+ network-object host 10.0.2.9
+access-list OUT extended deny ip object H object-group G
+nat (inside,outside) source dynamic H interface
+hostname other
+username x password y
+logging enable
+`, spare(' description ospf area 9\n')), base);
 });

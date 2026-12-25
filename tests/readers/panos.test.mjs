@@ -625,3 +625,14 @@ test('the key of the learned routes follows protocols and policies, not descript
   const dhcp = (metric) => learns(config().replace('<ip><entry name="192.0.2.1/24"/></ip>', `<dhcp-client><enable>yes</enable><default-route-metric>${metric}</default-route-metric></dhcp-client>`)).key;
   assert.notEqual(dhcp(10), dhcp(200));
 });
+
+test('the key of the learned routes holds the whole config but rules, NAT, objects and remarks', () => {
+  const protocol = '<protocol><ospf><enable>yes</enable></ospf></protocol>';
+  const key = (parts = {}, change = (each) => each) => read(change(config(parts).replace('<routing-table>', `${protocol}<routing-table>`))).learnsRoutes.key;
+  const base = key();
+  const port = (body) => (text) => text.replace('<entry name="ethernet1/2"><layer3>', `<entry name="ethernet1/2">${body}<layer3>`);
+  assert.notEqual(key({}, port('<link-state>down</link-state>')), base);
+  assert.notEqual(key({}, (text) => text.replace('<layer3><ip><entry name="10.0.0.1/24"/></ip>', '<layer3><mtu>1400</mtu><ip><entry name="10.0.0.1/24"/></ip>')), base);
+  assert.notEqual(key({ network: '<profiles><interface-management-profile><entry name="m"><ping>yes</ping></entry></interface-management-profile></profiles>' }), base);
+  assert.equal(key({ rules: rule('r'), objects: `<address>${object('H', 'ip-netmask', '10.0.0.9')}</address>`, system: '<hostname>other</hostname>', root: '<mgt-config><users><entry name="x"/></users></mgt-config>' }, port('<comment>ospf area 9</comment>')), key({ objects: '<address/>' }));
+});
