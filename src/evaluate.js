@@ -3,7 +3,7 @@
 // Everything is in original packet coordinates: what a rule says about translated fields is shifted back.
 
 import { parseIp, rangeOf, widthOf } from './ip.js';
-import { PORT_PROTOCOLS, outcomeKey, sourceText, unreadVariable, variableName } from './model.js';
+import { PORT_PROTOCOLS, carriesCondition, learnedBase, outcomeKey, sourceText, unreadVariable, variableName } from './model.js';
 
 const BLOCK_LIMIT = 1000;
 const ICMP = { 4: 1, 6: 58 };
@@ -67,6 +67,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
   const linkById = new Map(firewall.links.filter((link) => ids.has(link.name)).map((link) => [ids.get(link.name), link]));
   const labels = new Map();
   const assumptions = new Map();
+  const reals = new Map(); // name -> every condition behind it is real and shared
 
   const is = (field, value) => sets.range(field, value, value);
   const not = (set) => minus(ALL, set);
@@ -77,6 +78,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
   const variable = (place, condition) => {
     const name = variableName(side, place, condition);
     labels.set(name, condition.label);
+    reals.set(name, reals.get(name) !== false && condition.shared && condition.real === true);
     if (condition.assumption && condition.shared) assumptions.set(name, condition.label);
     return sets.variable(name);
   };
@@ -105,7 +107,15 @@ export function evaluate(sets, firewall, side, linkTable, family) {
     rowSet('egress', linkTable.rows),
     anyOf([ported, and(icmp, is('sourcePort', 0)), all([portless, is('sourcePort', 0), is('destinationPort', 0)])]),
   ]);
-  const ingressLive = anyOf([...linkById].filter(([, link]) => link.enabled).map(([id]) => is('ingress', id)));
+  const enabled = [...linkById].filter(([, link]) => link.enabled);
+  const ingressUp = anyOf(enabled.map(([id]) => is('ingress', id)));
+  // Up, and taking packets of this IP version.
+  const ingressLive = anyOf(enabled.map(([id, link]) => {
+    const carried = link.carries?.[family];
+    if (carried === false) return EMPTY;
+    if (carried !== null) return is('ingress', id);
+    return and(is('ingress', id), variable('rule', carriesCondition(firewall.vendor, family, id, link.name)));
+  }));
 
   // Each distinct address or service list is built once.
   const signatures = new WeakMap();
@@ -177,7 +187,12 @@ export function evaluate(sets, firewall, side, linkTable, family) {
     else if (each.preference === held[0].preference) held.push(each);
   }
   // What the table gives for one prefix, with steering and learning switched off.
+  // learnedText is the same with what decides whether a learned route would win.
   const baseOf = (best) => {
+    const base = tableSays(best);
+    return { ...base, learnedText: learnedBase(firewall, base.text, { length: best[0].prefix.length, preference: best[0].preference }) };
+  };
+  const tableSays = (best) => {
     if (best.every((each) => each.out === 'drop')) return { text: 'drop', kind: 'drop' };
     const items = (list) => [...new Set(list.map((each) => (each.out === 'drop' ? 'drop' : `${ids.get(each.out)} ${each.nextHop ?? '-'}`)))].sort();
     if (best.some((each) => each.out !== best[0].out)) return { text: items(best).join(','), kind: 'tie' };
@@ -196,42 +211,39 @@ export function evaluate(sets, firewall, side, linkTable, family) {
   /** @returns {{kind: 'settled'|'drop'|'unknown', id?: number, nextHop?: string|null, reason?: string, set: number}[]} */
   const lookup = (field) => {
     if (lookups.has(field)) return lookups.get(field);
-    const bases = new Map(); // base text -> {base, sets}
+    const bases = new Map(); // both texts of a base -> {base, sets}
+    const textsOf = (base) => `${base.text}|${base.learnedText}`;
     const add = (base, set) => {
       if (set === EMPTY) return;
-      if (!bases.has(base.text)) bases.set(base.text, { base, sets: [] });
-      bases.get(base.text).sets.push(set);
+      if (!bases.has(textsOf(base))) bases.set(textsOf(base), { base, sets: [] });
+      bases.get(textsOf(base)).sets.push(set);
     };
     let covered = EMPTY;
     for (const length of [...byLength.keys()].sort((a, b) => b - a)) {
       const groups = new Map();
       for (const { prefix, base } of byLength.get(length)) {
-        if (!groups.has(base.text)) groups.set(base.text, { base, list: [] });
-        groups.get(base.text).list.push(prefixSet(field, prefix));
+        if (!groups.has(textsOf(base))) groups.set(textsOf(base), { base, list: [] });
+        groups.get(textsOf(base)).list.push(prefixSet(field, prefix));
       }
       const unions = [...groups.values()].map(({ base, list }) => ({ base, set: anyOf(list) }));
       for (const { base, set } of unions) add(base, minus(set, covered));
       covered = or(covered, anyOf(unions.map((each) => each.set)));
     }
-    add({ text: 'drop', kind: 'drop' }, not(covered));
+    add({ text: 'drop', learnedText: 'no route', kind: 'drop' }, not(covered));
 
     const near = anyOf(connected.map((prefix) => prefixSet(field, prefix)));
     const steering = firewall.steersTraffic.yes ? `steering ${firewall.steersTraffic.key || `${side}!`}` : null;
     const classes = [];
     for (const { base, sets: list } of bases.values()) {
       const set = anyOf(list);
-      const unknown = (why, part) => {
-        if (part !== EMPTY) classes.push({ kind: 'unknown', reason: `${why} over ${base.text}`, set: part });
-      };
-      const settled = (part) => {
-        if (base.kind === 'tie') unknown('tie', part);
-        else if (part !== EMPTY) classes.push({ kind: base.kind, id: base.id, nextHop: base.nextHop, set: part });
-      };
-      if (steering) unknown(steering, set);
-      else if (firewall.learnsRoutes.yes) {
-        settled(and(set, near));
-        unknown('learned', minus(set, near));
-      } else settled(set);
+      // Outside the connected subnets a side that learns routes has one cause more.
+      const beyond = firewall.learnsRoutes.yes ? minus(set, near) : EMPTY;
+      for (const [part, learned] of [[minus(set, beyond), false], [beyond, true]]) {
+        if (part === EMPTY) continue;
+        const why = [steering, learned && 'learned', base.kind === 'tie' && 'tie'].filter(Boolean);
+        if (why.length) classes.push({ kind: 'unknown', reason: `${why.join(' ')} over ${learned ? base.learnedText : base.text}`, set: part });
+        else classes.push({ kind: base.kind, id: base.id, nextHop: base.nextHop, set: part });
+      }
     }
     lookups.set(field, classes);
     return classes;
@@ -504,10 +516,10 @@ export function evaluate(sets, firewall, side, linkTable, family) {
       outcome: { kind, egress: null, nextHop: null, destination: same, source: '', ...extra.outcome },
     });
     const inside = and(region, domain);
-    const dead = minus(inside, ingressLive);
+    const dead = minus(inside, ingressUp);
     if (dead !== EMPTY) yield leaf(dead, 'drop', 'no-route');
 
-    for (const [packets, branch] of dnatBranches(and(inside, ingressLive))) {
+    for (const [packets, branch] of dnatBranches(and(inside, ingressUp))) {
       const moved = { offset: branch.offset, portOffset: branch.portOffset };
       const base = { dnat: branch.dnat, translation: moved };
       let rest = packets;
@@ -516,6 +528,9 @@ export function evaluate(sets, firewall, side, linkTable, family) {
         if (self !== EMPTY) yield leaf(self, 'self', 'self', base);
         rest = minus(rest, self);
       }
+      const refused = minus(rest, ingressLive);
+      if (refused !== EMPTY) yield leaf(refused, 'drop', 'not-carried', base);
+      rest = and(rest, ingressLive);
       if (rest === EMPTY) continue;
 
       const classes = branch.forcesOut === null
@@ -611,6 +626,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
     outcomes: [...byKey].map(([key, { outcome, list }]) => ({ key, outcome, set: anyOf(list) })),
     egressUnknown: [...unknown].map(([key, set]) => ({ key, set })),
     assumptions,
+    reals,
     labels,
     domain,
     likelySources,

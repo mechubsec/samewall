@@ -1,12 +1,14 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { parseIp, parsePrefix, rangeOf } from '../src/ip.js';
 import { anyMatch, anyService, checkModel, newFirewall, outcomeKey } from '../src/model.js';
 
 // Traffic that leaves by the link it came in on is not compared, so against a drop it is the same.
 const compared = (outcome) => (outcome.kind === 'same-link' ? 'drop' : outcomeKey(outcome));
-import { alignSources, compareFirewalls } from '../src/compare.js';
+import { alignSources, compareFirewalls, testHooks } from '../src/compare.js';
 import { pairLinks } from '../src/links.js';
+import { readConfig } from '../src/readers/index.js';
 import { outcomeOf } from '../src/oracle.js';
 import { createSets } from '../src/sets.js';
 
@@ -38,7 +40,7 @@ const firewall = ({ rules = [web()], links = LINKS(), vendor = 'srx', otherwise 
 const compare = (left, right, options) => compareFirewalls(firewall(left), firewall(right), options);
 const ipv4 = (report) => report.differences.filter((each) => each.ipVersion === 4);
 const summary = (report) => ipv4(report).map((each) => `${each.kind} ${each.cause} ${each.services.join(',')}`);
-const bgp = { learnsRoutes: { yes: true, why: 'bgp' } };
+const bgp = { learnsRoutes: { yes: true, why: 'bgp', key: 'bgp' } };
 const steers = (key) => ({ steersTraffic: { yes: true, why: 'sd-wan', key, lines: [1] } });
 
 test('identical firewalls are the same', () => {
@@ -164,9 +166,24 @@ test('false same: nothing paired compares no traffic', () => {
   assert.match(report.headline, /no traffic was compared/);
 });
 
+test('a difference that happens only when a condition applies says so, and is not exact', () => {
+  const nights = [[condition('schedule:nights')]];
+  const report = compare({}, { rules: [web({ conditions: nights })], routes: [route('0.0.0.0/0', 'wan', '203.0.113.4')] });
+  assert.equal(report.verdict, 'different');
+  const line = (kind) => ipv4(report).find((each) => each.kind === kind);
+  assert.equal(line('closed').exact, false);
+  assert.match(line('closed').text, /^Some hosts on lan can no longer reach .* by tcp 443, when schedule:nights \(new config only\) does not apply\.$/);
+  assert.equal(line('changed').exact, false);
+  assert.match(line('changed').text, /by tcp 443 is handled differently, when schedule:nights \(new config only\) applies: before, /);
+});
+
+test('the headline of a cannot-tell names the first reason', () => {
+  assert.match(compare({}, steers('a')).headline, /^Cannot tell whether these two firewalls are the same: the new side steers traffic \(\d+ things?\)\.$/);
+});
+
 test('the headline says both what cannot be settled and what blocks', () => {
   const report = compare({}, { rules: [web({ conditions: [[condition('user:staff')]] })] }, { mapText: 'nonsense' });
-  assert.match(report.headline, /: 1 thing the configs cannot settle; line 1 of the link map cannot be read: nonsense\.$/);
+  assert.equal(report.headline, 'Cannot tell whether these two firewalls are the same: user:staff (new config only) (1 thing); line 1 of the link map cannot be read: nonsense.');
 });
 
 test('one side forwards and the other never can: opened, although the egress is unknown', () => {
@@ -191,6 +208,137 @@ test('false same: the static routes below learned ones differ', () => {
   const report = compare(bgp, { ...bgp, routes: [route('0.0.0.0/0', 'wan', '203.0.113.4')] });
   assert.equal(report.verdict, 'cannot-tell');
   assert.ok(report.unsure[0].why.includes('the static routes below the learned ones differ'));
+});
+
+// What decides whether a learned route beats a static one must be part of the comparison.
+const notProven = (left, right) => {
+  const report = compare(left, right);
+  assert.equal(report.verdict, 'cannot-tell');
+  assert.ok(report.unsure.length > 0);
+  return report;
+};
+const via = (...routes) => ({ ...bgp, routes });
+const uplink = route('0.0.0.0/0', 'wan', '203.0.113.1');
+
+test('false same: a more specific static route below learned ones is removed', () => {
+  notProven(via(uplink, route('10.5.0.0/16', 'wan', '203.0.113.1')), via(uplink));
+});
+
+test('false same: the distance of a static route below learned ones changes', () => {
+  notProven(via(uplink), via(route('0.0.0.0/0', 'wan', '203.0.113.1', 250)));
+});
+
+test('false same: a discard route appears where there was no route', () => {
+  const some = route('198.51.100.0/24', 'wan', '203.0.113.1');
+  notProven(via(some), via(some, route('10.0.0.0/8', 'drop')));
+});
+
+test('false same: both sides steer alike and only one learns routes', () => {
+  const report = notProven({ ...steers('a'), ...bgp }, steers('a'));
+  assert.ok(report.unsure[0].why.includes('routes are learned on one side only'));
+});
+
+test('false same: the review case through real SRX config text', () => {
+  const office = readFileSync(new URL('./samples/office.srx.set', import.meta.url), 'utf8');
+  const old = `${office}
+set protocols bgp group up type external
+set protocols bgp group up peer-as 65001
+set protocols bgp group up neighbor 203.0.113.1
+`;
+  const report = compareFirewalls(readConfig(old), readConfig(`${old}set routing-options static route 0.0.0.0/0 preference 250\n`));
+  assert.equal(report.verdict, 'cannot-tell');
+  assert.ok(report.unsure.some((each) => each.why.includes('the static routes below the learned ones differ')));
+});
+
+const sample = (name) => readFileSync(new URL(`./samples/office.${name}`, import.meta.url), 'utf8');
+const srxBgp = 'set protocols bgp group up type external\nset protocols bgp group up peer-as 65001\nset protocols bgp group up neighbor 203.0.113.1\n';
+const ofText = (old, fresh) => compareFirewalls(readConfig(old), readConfig(fresh));
+const belowDiffers = (report) => report.unsure.some((each) => each.why.includes('the static routes below the learned ones differ'));
+
+test('an SRX config with BGP is "same" as itself', () => {
+  const report = ofText(sample('srx.set') + srxBgp, sample('srx.set') + srxBgp);
+  assert.deepEqual([report.verdict, report.assumptions], ['same', []]);
+});
+
+test('false same: only the priority of a static route below BGP differs', () => {
+  const config = (priority) => `${sample('fortigate.conf')}
+config router bgp
+    set as 65000
+    config neighbor
+        edit "203.0.113.1"
+            set remote-as 65001
+        next
+    end
+end
+config router static
+    edit 9
+        set dst 10.50.0.0 255.255.0.0
+        set gateway 203.0.113.1
+        set device "wan1"
+        set distance 20
+        set priority ${priority}
+    next
+end
+`;
+  const report = ofText(config(1), config(100));
+  assert.equal(report.verdict, 'cannot-tell');
+  assert.ok(belowDiffers(report));
+});
+
+test('a static route below a leased route keeps its vendor\'s own rank', () => {
+  const srx = `${sample('srx.set')}set interfaces ge-0/0/0 unit 0 family inet6 dhcpv6-client client-type statefull\n`;
+  const fortigate = sample('fortigate.conf').replace('set ip6-address 2001:db8:ffff::2/64', 'set ip6-address 2001:db8:ffff::2/64\n            set ip6-mode dhcp');
+  assert.ok(belowDiffers(ofText(srx, fortigate)));
+});
+
+test('an internal error never shows a steering or learned-routes key', () => {
+  testHooks.answer = (answer) => ({ ...answer, unknown: { left: new Map(), right: new Map() } });
+  try {
+    assert.throws(() => compare({ ...steers('secret-in-a-key'), ...bgp }, {}), (error) => /internal error/.test(error.message)
+      && /(left|right) side/.test(error.message) && !error.message.includes('secret-in-a-key'));
+  } finally {
+    delete testHooks.answer;
+  }
+});
+
+test('the self-check catches a wrong answer where the two sides have unrelated egresses', () => {
+  testHooks.answer = (answer, sets) => ({ ...answer, maybe: sets.and(answer.maybe, answer.together) });
+  try {
+    assert.throws(() => compare({}, steers('a')), /the difference set does not match the outcomes/);
+  } finally {
+    delete testHooks.answer;
+  }
+});
+
+test('nothing but traffic to a link marked gone: the sentence speaks of compared links', () => {
+  const report = compare({}, { rules: [] }, { mapText: 'wan = none' });
+  assert.ok(!report.headline.includes('between the links'));
+  assert.ok(!report.blockers.some((each) => each.includes('between the links')));
+});
+
+// ---- A link that does not carry an IP version ----
+
+const ports = (carries) => ({
+  rules: [rule('all')],
+  links: LINKS().map((each, i) => ({ ...each, addresses: [...each.addresses, parsePrefix(`2001:db8:${i}::1/64`)], ...(each.name === 'lan' ? { carries } : {}) })),
+});
+const sixes = (report) => report.differences.filter((each) => each.ipVersion === 6);
+
+test('a packet of a version the ingress link does not carry is dropped, before destination NAT', () => {
+  const report = compare(ports(undefined), ports({ 6: false }));
+  assert.equal(report.verdict, 'different');
+  assert.deepEqual(ipv4(report), []);
+  assert.ok(sixes(report).length > 0);
+  assert.ok(sixes(report).every((each) => each.right.result === 'dropped, the interface does not carry IPv6' && each.from.join() === 'lan'));
+  assert.equal(compare(ports({ 6: false }), ports({ 6: false })).verdict, 'same');
+});
+
+test('carries null is a condition, shared within one vendor only', () => {
+  assert.equal(compare(ports({ 6: null }), ports({ 6: null })).verdict, 'same');
+  const unsure = compare(ports({ 6: null }), { ...ports({ 6: null }), vendor: 'asa' });
+  assert.equal(unsure.verdict, 'cannot-tell');
+  assert.ok(unsure.unsure.length > 0);
+  assert.equal(compare(ports({ 6: null }), ports({ 6: true })).verdict, 'cannot-tell');
 });
 
 test('false same: routes are learned on one side only', () => {
@@ -261,6 +409,40 @@ test('false same: an equal unknown statement does not cancel once anything else 
   assert.equal(compare({ snat: odd }, { snat: odd, rules: [web(), rule('more', { action: 'drop' })] }).verdict, 'cannot-tell');
   // Names and line numbers are display text.
   assert.equal(compare(whole, { ...other, rules: [{ ...half('renamed', '10.1.10.0/24'), lines: [99] }] }).verdict, 'same');
+});
+
+test('nothing passes on either side: there was nothing to compare, and that is not "same"', () => {
+  const report = compare({ rules: [] }, { rules: [] });
+  assert.equal(report.verdict, 'cannot-tell');
+  const sentence = 'No traffic passes between the compared links of this routing table on either side, so there was nothing to compare';
+  assert.equal(report.headline, `${sentence}.`);
+  assert.deepEqual(report.blockers, [sentence]);
+  const one = { links: [link('lan', '10.1.10.1/24')], rules: [rule('all')], routes: [] };
+  assert.equal(compare(one, one).verdict, 'cannot-tell');
+  assert.match(compare({ rules: [] }, { rules: [] }, { contexts: true }).headline, /Traffic between routing tables is not compared in this version\.$/);
+  assert.equal(compare({}, {}).verdict, 'same');
+});
+
+test('a same-vendor result that is not "different" points at the changed lines, never at their text', () => {
+  const texts = { left: 'set a\n  set secret hunter2\nset b\nset b\n', right: 'set a\r\nset b\r\n\r\nset   secret  other\r\n' };
+  const report = compare({}, {}, { texts });
+  assert.deepEqual(report.changedLines, { left: [2, 4], right: [4] });
+  assert.ok(!JSON.stringify(report).includes('hunter2'));
+  const long = { left: Array.from({ length: 80 }, (_, i) => `x${i}`).join('\n'), right: '' };
+  assert.equal(compare({}, {}, { texts: long }).changedLines.left.length, 50);
+  assert.equal(compare({}, { rules: [] }, { texts }).changedLines, null);
+  assert.equal(compare({}, { vendor: 'asa' }, { texts }).changedLines, null);
+  assert.equal(compare({}, {}).changedLines, null);
+});
+
+test('"different" says in the headline how many statements were not understood', () => {
+  const lines = { notUnderstood: [{ ...unreadLine(true), scope: 'policy' }] };
+  assert.match(compare(lines, { ...lines, rules: [] }).headline, /: 1 difference; 2 statements were not understood\.$/);
+});
+
+test('a statement with one text and two keys says that something behind it differs', () => {
+  const lines = (key) => ({ notUnderstood: [{ line: 4, text: 'set odd thing', key, shared: true, scope: 'policy' }] });
+  assert.deepEqual(compare(lines('one'), lines('two')).blockers, ['set odd thing (line 4) is on both sides, but something it depends on differs']);
 });
 
 test('an assumption across vendors is listed and is not a plain same', () => {
@@ -345,7 +527,7 @@ function generator(seed) {
   const some = (list) => (chance(50) ? 'any' : [...new Set([choose(list), choose(list)])]);
   const NAMES = ['wan', 'lan', 'dmz'];
   const PREFIXES = ['10.1.10.0/24', '10.1.10.0/28', '10.1.10.5', '10.1.20.0/24', '10.1.20.10', '198.51.100.0/24', '203.0.113.3', '0.0.0.0/0'];
-  const conditions = () => condition(choose(['app:a', 'app:b']), chance(85));
+  const conditions = () => ({ ...condition(choose(['app:a', 'app:b']), chance(85)), real: chance(75) });
   const list = () => ({
     ranges: chance(40) ? [range('0.0.0.0/0')] : [range(choose(PREFIXES))],
     conditions: chance(8) ? [conditions()] : [],
@@ -386,7 +568,7 @@ function generator(seed) {
       forcesOut: chance(10) ? choose(NAMES) : null, unread: unread(),
     }));
     const dnatNames = dnat.map((each) => each.name);
-    const links = [link('wan', '203.0.113.2/29'), link('lan', '10.1.10.1/24'), link('dmz', chance(5) ? '10.1.21.1/24' : '10.1.20.1/24', { enabled: !chance(5) })];
+    const links = [link('wan', '203.0.113.2/29'), link('lan', '10.1.10.1/24', chance(12) ? { carries: { 4: choose([false, null]) } } : {}), link('dmz', chance(5) ? '10.1.21.1/24' : '10.1.20.1/24', { enabled: !chance(5) })];
     const routes = [route('0.0.0.0/0', choose(['wan', 'wan', 'wan', 'drop']), choose(['203.0.113.1', '203.0.113.4']))];
     if (chance(20)) routes.push(route(choose(['198.51.100.0/24', '0.0.0.0/0', '10.9.0.0/16']), choose(['dmz', 'wan', 'drop']), '10.1.20.254'));
     const stages = [{ rules: Array.from({ length: 1 + next(8) }, (_, i) => makeRule(`r${i}`, dnatNames)), otherwise: [{ in: 'any', out: 'any', action: chance(15) ? 'permit' : 'drop' }] }];
@@ -466,3 +648,116 @@ for (let batch = 0; batch < 4; batch++) {
     assert.ok(verdicts.same > 0 && verdicts.different > 0, JSON.stringify(verdicts));
   });
 }
+
+test('routes learned on both sides are one assumption unless the keys are equal, for one vendor too', () => {
+  const learns = (key, lines = [3, 4]) => ({ learnsRoutes: { yes: true, why: 'bgp', key, lines } });
+  assert.equal(compare(learns('srx:a'), learns('srx:a')).verdict, 'same');
+  const report = compare(learns('srx:a'), learns('srx:b', [9]));
+  assert.equal(report.verdict, 'cannot-tell');
+  assert.equal(report.headline, 'Same, if these assumptions hold.');
+  assert.deepEqual(report.assumptions, ['both firewalls learn the same routes (old lines 3-4; new line 9)']);
+  // A reader that gives no key: never equal, not even to itself.
+  const none = { learnsRoutes: { yes: true, why: 'bgp' } };
+  assert.deepEqual(compare(none, none).assumptions, ['both firewalls learn the same routes']);
+  assert.ok(!compare(learns('srx:a'), {}).assumptions.length);
+});
+
+test('a NAT rule that maps a range one to one says the range it maps to, not one address', () => {
+  const rules = [rule('in', { in: ['wan'] })];
+  const mapped = (to) => ({ rules, dnat: [dnatRule('pub', to, {
+    match: match({ destinationView: 'original', destination: addresses('198.51.100.0/24') }),
+    map: [{ low: ip('198.51.100.0'), high: ip('198.51.100.255'), toLow: ip(to) }],
+  })] });
+  const [line] = ipv4(compare(mapped('10.1.10.0'), mapped('10.1.20.0'))).filter((each) => each.cause === 'destination-nat');
+  assert.match(line.left.result, /destination becomes 10\.1\.10\.0\/24, one for one$/);
+  assert.match(line.right.result, /destination becomes 10\.1\.20\.0\/24, one for one$/);
+  assert.match(line.text, /before, .*10\.1\.10\.0\/24, one for one; now, /);
+});
+
+test('an unsure item names each side\'s deciding rules, also those the traffic falls through to', () => {
+  const app = web({ destination: { ranges: [], conditions: [condition('app:crm')], negated: false } }, { name: 'app' });
+  const report = compare({ rules: [web()] }, { rules: [app, web({}, { name: 'rest', action: 'drop' })] });
+  const [line] = report.unsure.filter((each) => each.ipVersion === 4);
+  assert.deepEqual(line.right.ruleIndexes, [0, 1]);
+  assert.equal(line.right.rule, 'app');
+});
+
+test('a cut list says so for the list that was cut, and truncated is only about shortened values', () => {
+  const rules = Array.from({ length: 600 }, (_, i) => rule(`c${i}`, {
+    in: ['lan'], out: ['wan'], match: match({ services: tcp(1000 + 2 * i), destination: { ranges: [], conditions: [condition(`app:x${i}`)], negated: false } }),
+  }));
+  const report = compare({ rules: [web(), ...rules] }, { rules: [] });
+  assert.equal(report.cut, true);
+  assert.ok(report.unsure.length >= 500);
+  assert.match(report.headline, /: 1 difference, and at least \d+ things the configs cannot settle\.$/);
+  assert.deepEqual(report.unsure.filter((each) => each.truncated), []);
+  assert.equal(compare({}, {}).cut, false);
+});
+
+// "Different, when": one real shared condition is enough to say "different".
+const real = (key, shared = true) => ({ ...condition(key, shared), real: true });
+const app = (name, keys, action = 'permit') => web({ conditions: keys.map((each) => [each]) }, { name, action });
+
+test('permit to deny on a rule for one application is "different", with when', () => {
+  const report = compare({ rules: [app('a', [real('app:fb')])] }, { rules: [app('a', [real('app:fb')], 'drop')] });
+  assert.equal(report.verdict, 'different');
+  assert.deepEqual(report.unsure.length, 0);
+  const [line] = ipv4(report);
+  assert.deepEqual([ipv4(report).length, line.kind, line.when], [1, 'closed', ['app:fb']]);
+  assert.match(line.text, /by tcp 443, when app:fb applies\.$/);
+});
+
+test('one-sided, unknown or two conditions at once stay "cannot-tell"', () => {
+  const flip = (keys, extra = []) => compare({ rules: [...extra, app('a', keys)] }, { rules: [...extra, app('a', keys, 'drop')] });
+  assert.equal(flip([real('app:fb', false)]).verdict, 'cannot-tell');
+  assert.equal(flip([condition('app:fb')]).verdict, 'cannot-tell');
+  assert.equal(flip([real('app:a'), real('app:b')]).verdict, 'cannot-tell');
+  // Something this tool does not know could hide it: a policy order, or a rule it did not understand.
+  assert.equal(flip([real('app:fb'), condition('policy order')]).verdict, 'cannot-tell');
+  assert.equal(flip([real('app:fb')], [app('odd', [], 'drop')].map((each) => ({ ...each, unread: [unreadLine(true)] }))).verdict, 'cannot-tell');
+});
+
+test('opposite effects under two different conditions are two items', () => {
+  const rules = (first, second) => [app('a', [real('app:a')], first), app('b', [real('app:b')], second)];
+  const report = compare({ rules: rules('drop', 'permit') }, { rules: rules('permit', 'drop') });
+  assert.deepEqual(ipv4(report).map((each) => [each.kind, each.when]).sort(), [['closed', ['app:b']], ['opened', ['app:a']]]);
+});
+
+test('alternatives in one rule make one item; what happens without a condition says so', () => {
+  const either = (action) => web({ conditions: [[real('app:a'), real('app:b')]] }, { action });
+  const both = compare({ rules: [either('permit')] }, { rules: [either('drop')] });
+  assert.deepEqual(ipv4(both).map((each) => each.when), [['app:a', 'app:b']]);
+  assert.match(both.differences[0].text, /when app:a or app:b applies\.$/);
+
+  const blocked = app('a', [real('app:a')], 'drop');
+  const without = compare({ rules: [blocked, web()] }, { rules: [blocked, web({}, { action: 'drop' })] });
+  assert.equal(without.verdict, 'different');
+  assert.deepEqual(ipv4(without).map((each) => each.when), [['app:a does not apply']]);
+  assert.match(without.differences[0].text, /when app:a does not apply\.$/);
+});
+
+test('a change that no condition touches carries an empty when', () => {
+  assert.deepEqual(ipv4(compare({}, { rules: [] }))[0].when, []);
+});
+
+/** Whether a destination as the report writes it ("a", "a/n" or "a-b") holds an address. */
+const holds = (text, address) => {
+  if (text === 'any') return true;
+  const [first, last] = text.split('-');
+  const { low, high } = last ? { low: ip(first), high: ip(last) } : range(first);
+  return low <= ip(address) && ip(address) <= high;
+};
+
+test('traffic to an own address does not depend on what the link carries', () => {
+  const report = compare(ports(undefined), ports({ 6: null }));
+  assert.equal(report.verdict, 'cannot-tell');
+  const items = report.unsure.filter((each) => each.ipVersion === 6);
+  assert.ok(items.length > 0);
+  // The links own 2001:db8:0::1, 2001:db8:1::1 and 2001:db8:2::1.
+  for (const each of items) {
+    for (const own of ['2001:db8::1', '2001:db8:1::1', '2001:db8:2::1']) {
+      assert.ok(!each.destinations.some((text) => holds(text, own)), `${own} in ${each.destinations}`);
+    }
+  }
+  assert.equal(compare(ports({ 6: false }), ports({ 6: null })).verdict, 'cannot-tell');
+});

@@ -24,8 +24,11 @@ export const clean = (value) => String(value).replace(UNSAFE, (char) => {
   return `\\u{${code.toString(16)}}`;
 });
 
-/** [70,71,72,90] -> " (lines 70-72, 90)". */
-function lineList(lines) {
+/**
+ * [70,71,72,90] -> " (lines 70-72, 90)".
+ * @param {number[]} [lines] @returns {string}
+ */
+export function lineList(lines) {
   if (!lines?.length) return '';
   const runs = [];
   for (const line of lines) {
@@ -64,6 +67,7 @@ function differenceEntry(difference, index) {
       ['sources', list(difference.sources)],
       ['destinations', list(difference.destinations)],
       ['services', list(difference.services)],
+      ...(difference.when?.length ? [['when', difference.when.join(' or ')]] : []),
       ['example', examplePacket(difference.example)],
       ['old', decided(left)],
       ['new', decided(right)],
@@ -81,11 +85,14 @@ function outline(report) {
     if (!how) return ['not mapped', `${left ?? right}`];
     return [`by ${how}`, left === right ? `${left}` : `${left} = ${right}`];
   };
+  const changed = Object.entries(sides).map(([key, word]) => [word, lineList(report.changedLines?.[key]).slice(2, -1)]).filter(([, lines]) => lines);
   const sections = [
+    ['Cut short', report.cut ? [['-', 'Not every difference is listed: there are too many. Fix these and compare again.']] : []],
     ['Differences', report.differences.map(differenceEntry), true],
     ['Could not be settled', report.unsure.map(differenceEntry), true],
     ['Why it cannot be "same"', report.blockers.map((why) => ['-', why])],
     ['Assumptions', report.assumptions.map((assumption) => ['-', assumption])],
+    ['Changed lines', changed],
     ['Not understood', report.notUnderstood.map((each) => [`${sides[each.side]} line ${Number(each.line)}`, each.text])],
     ['Links', report.links.map(link)],
     ['Not compared', report.notCompared.map((each) => [sides[each.side], `${each.what}${lineList(each.lines)}`])],

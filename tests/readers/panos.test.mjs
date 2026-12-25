@@ -584,3 +584,189 @@ test('external zones are another place too', () => {
   assert.equal(keys(only, 'policy').length, keys(base, 'policy').length);
   assert.equal(only.notCompared.find((each) => each.what === what).lines.length, 2);
 });
+
+test('a name that resolves to nothing never makes a PBF or SD-WAN rule vanish', () => {
+  const book = (type, body) => here(split({ rulebase: `<${type}><rules><entry name="p">${body}</entry></rules></${type}>` }));
+  const pbf = (from) => book('pbf', `<from>${from}</from><action><discard/></action>`);
+  const reported = (firewall) => firewall.notUnderstood.filter((each) => each.text.includes('is not defined')).map((each) => each.shared);
+  for (const from of [`<zone>${m('nozone')}</zone>`, `<interface>${m('ethernet1/9')}</interface>`, `<zone>${m('b', 'nozone')}</zone>`]) {
+    assert.deepEqual([pbf(from).steersTraffic.yes, reported(pbf(from))], [true, [false]], from);
+  }
+  assert.equal(pbf(`<zone>${m('b')}</zone>`).steersTraffic.yes, false);
+  assert.equal(pbf(`<interface>${m('ethernet1/2')}</interface>`).steersTraffic.yes, false);
+  const sdwan = book('sdwan', `<from>${m('nozone')}</from><to>${m('b')}</to>`);
+  assert.deepEqual([sdwan.steersTraffic.yes, reported(sdwan)], [true, [false]]);
+  const lost = here(split({ rules: rule('r', { from: m('nozone'), to: m('b') }), nat: natRule('n', '', { from: m('nozone'), to: m('b') }) }));
+  assert.equal(lost.stages[0].rules[0].unread.length, 1);
+  assert.equal(lost.dnat[0].unread.length, 1);
+});
+
+test('a next-vr route that is not installed for unicast is not reported', () => {
+  const hop = (table) => `<entry name="n"><destination>10.9.0.0/16</destination><nexthop><next-vr>other</next-vr></nexthop><route-table><${table}/></route-table></entry>`;
+  for (const [table, count] of [['unicast', 1], ['both', 1], ['multicast', 0], ['no-install', 0]]) {
+    assert.equal(keys(here(split({ routes: hop(table) })), 'routes').length, count, table);
+    assert.equal(keys(here(split({}, hop(table).replace('>other<', '>default<'))), 'routes').length, count, table);
+  }
+});
+
+test('the key of the learned routes follows protocols and policies, not descriptions', () => {
+  const protocol = '<protocol><redist-profile><entry name="R"><filter><destination><member>10.0.0.0/8</member></destination></filter></entry></redist-profile><ospf><enable>yes</enable><area><entry name="0.0.0.0"><interface><entry name="ethernet1/2"/></interface></entry></area><export-rules><entry name="R"/></export-rules></ospf></protocol>';
+  const text = config().replace('<routing-table>', `${protocol}<routing-table>`);
+  const learns = (each) => read(each).learnsRoutes;
+  const base = learns(text);
+  assert.match(base.key, /^panos:/);
+  assert.ok(base.lines.length > 0);
+  for (const [from, to] of [['name="0.0.0.0"', 'name="0.0.0.1"'], ['10.0.0.0/8', '10.0.0.0/9'], ['<export-rules><entry name="R"/></export-rules>', '']]) {
+    assert.notEqual(learns(text.replace(from, to)).key, base.key, to);
+  }
+  const described = text.replace('<entry name="ethernet1/2"><layer3>', '<entry name="ethernet1/2"><comment>to the core</comment><layer3>').replace('<ospf>', '<ospf><comment>a &quot;quoted&quot; note</comment>');
+  assert.equal(learns(described).key, base.key);
+  assert.equal(learns(config()).key, '');
+  const dhcp = (metric) => learns(config().replace('<ip><entry name="192.0.2.1/24"/></ip>', `<dhcp-client><enable>yes</enable><default-route-metric>${metric}</default-route-metric></dhcp-client>`)).key;
+  assert.notEqual(dhcp(10), dhcp(200));
+});
+
+test('the key of the learned routes holds the whole config but rules, NAT, objects and remarks', () => {
+  const protocol = '<protocol><ospf><enable>yes</enable></ospf></protocol>';
+  const key = (parts = {}, change = (each) => each) => read(change(config(parts).replace('<routing-table>', `${protocol}<routing-table>`))).learnsRoutes.key;
+  const base = key();
+  const port = (body) => (text) => text.replace('<entry name="ethernet1/2"><layer3>', `<entry name="ethernet1/2">${body}<layer3>`);
+  assert.notEqual(key({}, port('<link-state>down</link-state>')), base);
+  assert.notEqual(key({}, (text) => text.replace('<layer3><ip><entry name="10.0.0.1/24"/></ip>', '<layer3><mtu>1400</mtu><ip><entry name="10.0.0.1/24"/></ip>')), base);
+  assert.notEqual(key({ network: '<profiles><interface-management-profile><entry name="m"><ping>yes</ping></entry></interface-management-profile></profiles>' }), base);
+  assert.equal(key({ rules: rule('r'), objects: `<address>${object('H', 'ip-netmask', '10.0.0.9')}</address>`, system: '<hostname>other</hostname>', root: '<mgt-config><users><entry name="x"/></users></mgt-config>' }, port('<comment>ospf area 9</comment>')), key({ objects: '<address/>' }));
+});
+
+// ---------------------------------------------------------------- wave 2
+
+const noticed = (text) => {
+  let firewall;
+  try { firewall = read(text); } catch (error) { if (error instanceof ReaderError) return true; throw error; }
+  return firewall.notUnderstood.length > 0 || firewall.stages[0].rules.some((each) => each.unread.length) || [...firewall.dnat, ...firewall.snat].some((each) => each.unread.length);
+};
+
+test('wave 2: an invented element next to any line of the office is noticed', () => {
+  const lines = office.split('\n');
+  const passed = [];
+  for (let i = 2; i < lines.length - 1; i++) {
+    const text = [...lines.slice(0, i), '<x-invented/>', ...lines.slice(i)].join('\n');
+    // Management settings (hostname and the like) do not touch forwarded packets.
+    const management = /<system>|<hostname>/.test(lines[i - 1]) || /<\/system>/.test(lines[i - 1]);
+    if (!management && !noticed(text)) passed.push(`${i}: after ${lines[i - 1].trim()}`);
+  }
+  assert.deepEqual(passed, []);
+});
+
+test('wave 2: unknown elements in places a single check would miss', () => {
+  for (const [from, to] of [
+    ['<entry name="ethernet1/1"><layer3>', '<entry name="ethernet1/1"><x/><layer3>'],
+    ['<interface><ethernet>', '<interface><x/><ethernet>'],
+    ['<interface><member>ethernet1/1</member>', '<interface><x/><member>ethernet1/1</member>'],
+    ['<routing-table><ip>', '<routing-table><ip><x/>'],
+    ['<vsys><entry name="vsys1">', '<vsys><entry name="vsys1"><import><x/></import>'],
+  ]) {
+    const text = config();
+    assert.ok(text.includes(from), from);
+    assert.ok(noticed(text.replace(from, to)), to);
+  }
+  const scheduled = (body) => first({}, '<schedule>s</schedule>', { objects: `<schedule><entry name="s"><schedule-type><recurring><daily><member>09:00-17:00</member></daily>${body}</recurring></schedule-type></entry></schedule>` }).unread.length;
+  assert.deepEqual([scheduled(''), scheduled('<x/>')], [0, 1]);
+  assert.equal(first({}, '<option><disable-server-response-inspection>yes</disable-server-response-inspection></option><target><negate>no</negate></target><log-setting>x</log-setting>').unread.length, 0);
+});
+
+test('wave 2: a large config still reads quickly', () => {
+  const many = Array.from({ length: 3000 }, (_, i) => rule(`r${i}`, { source: m('10.0.0.1'), destination: m('10.0.0.2') })).join('');
+  const started = Date.now();
+  assert.equal(read(config({ rules: many })).stages[0].rules.length, 3000);
+  assert.ok(Date.now() - started < 3000);
+});
+
+test('wave 2 A: IPv6 is carried only by an interface that enables it', () => {
+  assert.deepEqual(read(office).links.map((link) => [link.name, link.carries]), [
+    ['ethernet1/1', { 6: true }], ['ethernet1/2', { 6: true }], ['ethernet1/3', { 6: false }], ['ethernet1/4', { 6: false }], ['tunnel.1', { 6: false }],
+  ]);
+  const off = office.replaceAll('<system>', '<setting><session><ipv6-firewalling>no</ipv6-firewalling></session></setting><system>');
+  assert.deepEqual(read(off).links.map((link) => link.carries[6]), [null, null, false, false, false]);
+});
+
+test('wave 2 B: conditions that are true for some traffic are marked real', () => {
+  const real = (change, extra, more, list = 'conditions') => {
+    const { match } = first(change, extra, more);
+    return (list === 'conditions' ? match.conditions.flat() : match[list].conditions).map((each) => each.real === true);
+  };
+  const schedule = (kind) => ({ objects: `<schedule><entry name="s"><schedule-type>${kind}</schedule-type></entry></schedule>` });
+  assert.deepEqual(real({ application: m('ssl') }), [true]);
+  assert.deepEqual(real({ application: m('ssl'), service: m('application-default') }), [true, false]);
+  assert.deepEqual(real({}, `<category>${m('gambling')}</category>`), [true]);
+  assert.deepEqual(real({}, '<category><member>empty</member></category>', { objects: '<profiles><custom-url-category><entry name="empty"><type>URL List</type><list/></entry></custom-url-category></profiles>' }), [false]);
+  const site = { objects: `<address>${object('f', 'fqdn', 'a.example.com')}</address>` };
+  assert.deepEqual(real({ source: m('f'), destination: m('US') }, '', site, 'source'), [true]);
+  assert.deepEqual(real({ destination: m('US', 'panw-known-ip-list') }, '', {}, 'destination'), [true, true]);
+  const user = `<source-user>${m('bob')}</source-user>`;
+  assert.deepEqual(real({}, user), [false], 'no user identification in the zone, so it is never true');
+  assert.equal(read(config({ rules: rule('r', {}, user) }).replace('<entry name="b"><network>', '<entry name="b"><enable-user-identification>yes</enable-user-identification><network>')).stages[0].rules[0].match.conditions[0][0].real, true);
+  assert.equal(read(config({ rules: rule('r', {}, `<source-user>${m('known-user')}</source-user>`) }).replace('<entry name="b"><network>', '<entry name="b"><enable-user-identification>yes</enable-user-identification><network>')).stages[0].rules[0].match.conditions[0][0].real, undefined);
+  assert.deepEqual(real({}, '<schedule>s</schedule>', schedule(`<recurring><daily>${m('09:00-17:00')}</daily></recurring>`)), [true]);
+  assert.deepEqual(real({}, '<schedule>s</schedule>', schedule(`<non-recurring>${m('2026/01/01@00:00-2026/01/02@00:00')}</non-recurring>`)), [false]);
+  assert.deepEqual(real({}, '<schedule>s</schedule>', schedule('<recurring><daily/></recurring>')), [false]);
+  assert.deepEqual(real({}, `<source-hip>${m('no-hip')}</source-hip>`), [false]);
+});
+
+test('wave 2 C: an unknown option keeps what was read of a route or NAT rule', () => {
+  const route = (body) => read(config({ routes: `<entry name="x"><destination>10.9.0.0/16</destination><interface>ethernet1/1</interface>${body}</entry>` }));
+  for (const body of ['<frob/>', '<metric>x</metric>', '<admin-dist>x</admin-dist>', '<nexthop><ip-address>192.0.2.9</ip-address><fqdn>a.example.com</fqdn></nexthop>']) {
+    assert.deepEqual([route(body).routes.length, route(body).notUnderstood.map((each) => each.scope)], [1, ['routes']], body);
+  }
+  assert.equal(route('<nexthop><next-lr>x</next-lr></nexthop>').routes.length, 0);
+  const nat = read(config({ nat: natRule('n', '<frob/><source-translation><dynamic-ip-and-port><translated-address><member>192.0.2.20</member></translated-address></dynamic-ip-and-port></source-translation><destination-translation><translated-address>10.0.0.9</translated-address></destination-translation>', { destination: m('192.0.2.9') }) }));
+  assert.deepEqual([nat.snat[0].to.kind, nat.dnat[0].map.length, nat.snat[0].unread.length, nat.notUnderstood.map((each) => each.scope)], ['pool', 1, 1, ['nat']]);
+  // what cannot be read is left out, and the model stays valid
+  const six = read(config({ nat: natRule('n', '<source-translation><static-ip><translated-address>2001:db8::1</translated-address><bi-directional>yes</bi-directional></static-ip></source-translation>', { source: m('10.0.0.10') }) }));
+  assert.deepEqual([six.snat[0].to.kind, six.dnat.length, six.dnat[0].unread.length > 0], ['none', 1, true]);
+  const port = read(config({ nat: natRule('n', '<destination-translation><translated-address>10.0.0.9</translated-address><translated-port>abc</translated-port></destination-translation>', { destination: m('192.0.2.9') }) }));
+  assert.deepEqual(port.dnat[0].ports, []);
+});
+
+/** Ordinary settings of the sections the reader reads, default values written out, and two virtual routers. */
+function ordinary() {
+  const l3 = (address) => `<ip><entry name="${address}"/></ip><ipv6><enabled>no</enabled><interface-id>EUI-64</interface-id><neighbor-discovery><enable-dad>no</enable-dad></neighbor-discovery><address><entry name="2001:db8::1/64"><enable-on-interface>yes</enable-on-interface><advertise><enable>no</enable></advertise></entry></address></ipv6><mtu>1500</mtu><adjust-tcp-mss><enable>no</enable></adjust-tcp-mss><interface-management-profile>ping</interface-management-profile><lldp><enable>no</enable></lldp><ndp-proxy><enabled>no</enabled></ndp-proxy><arp><entry name="192.0.2.77"><hw-address>00:00:5e:00:53:01</hw-address></entry></arp><untagged-sub-interface>no</untagged-sub-interface><sdwan-link-settings><enable>no</enable></sdwan-link-settings><dhcp-client><enable>no</enable><create-default-route>yes</create-default-route></dhcp-client>`;
+  const port = (name, address, units = '') => `<entry name="${name}"><link-state>auto</link-state><comment>c</comment><layer3>${l3(address)}${units}</layer3></entry>`;
+  const unit = (name, address) => `<units><entry name="${name}"><tag>5</tag><comment>c</comment>${l3(address)}</entry></units>`;
+  const route = (name, to, table) => `<entry name="${name}"><destination>${to}</destination><interface>ethernet1/1</interface><nexthop><ip-address>192.0.2.254</ip-address></nexthop><metric>10</metric><admin-dist>10</admin-dist><route-table><${table}/></route-table><bfd><profile>None</profile></bfd><path-monitor><enable>no</enable><failure-condition>any</failure-condition></path-monitor></entry>`;
+  const router = (name, names, routes) => `<entry name="${name}"><interface>${m(...names)}</interface><ecmp><enable>no</enable><max-path>2</max-path></ecmp><multicast><enable>no</enable></multicast><admin-dists><static>10</static><static-ipv6>10</static-ipv6><ebgp>20</ebgp></admin-dists><protocol><bgp><enable>no</enable></bgp><ospf><enable>no</enable></ospf><ospfv3><enable>no</enable></ospfv3><rip><enable>no</enable></rip></protocol><routing-table><ip><static-route>${routes}</static-route></ip><ipv6><static-route/></ipv6></routing-table></entry>`;
+  const zone = (name, member) => `<entry name="${name}"><network><layer3>${m(member)}</layer3><zone-protection-profile>z</zone-protection-profile><log-setting>l</log-setting><enable-packet-buffer-protection>yes</enable-packet-buffer-protection></network><enable-user-identification>no</enable-user-identification><enable-device-identification>no</enable-device-identification><user-acl><include-list/><exclude-list/></user-acl><device-acl><include-list/></device-acl></entry>`;
+  const all = ['ethernet1/1', 'ethernet1/2', 'ethernet1/3', 'ethernet1/1.5', 'ethernet1/2.5', 'tunnel.1', 'tunnel.2'];
+  const logging = '<log-start>no</log-start><log-end>yes</log-end>';
+  return `<config><mgt-config/><shared><application/><certificate/></shared><devices><entry name="localhost.localdomain">
+<deviceconfig><system><hostname>fw</hostname><timezone>UTC</timezone></system><setting><session><ipv6-firewalling>yes</ipv6-firewalling></session></setting></deviceconfig>
+<network><interface><ethernet>${port('ethernet1/1', '192.0.2.1/24', unit('ethernet1/1.5', '10.5.0.1/24'))}${port('ethernet1/2', '10.0.0.1/24', unit('ethernet1/2.5', '10.6.0.1/24'))}${port('ethernet1/3', '10.3.0.1/24')}${port('ethernet1/4', '10.4.0.1/24')}</ethernet>
+<loopback><units/></loopback><vlan><units/></vlan><tunnel><units><entry name="tunnel.1"><comment>c</comment><mtu>1400</mtu></entry><entry name="tunnel.2"><mtu>1400</mtu><ip><entry name="10.7.0.1/30"/></ip></entry></units></tunnel></interface>
+<profiles/><ike/><tunnel><ipsec><entry name="t"><tunnel-interface>tunnel.1</tunnel-interface></entry></ipsec></tunnel><virtual-wire/><dns-proxy/>
+<virtual-router>${router('default', ['ethernet1/1', 'ethernet1/3', 'ethernet1/1.5', 'tunnel.1'], route('u', '10.9.0.0/16', 'unicast') + route('b', '10.10.0.0/16', 'both'))}${router('other', ['ethernet1/2', 'ethernet1/2.5', 'tunnel.2'], route('o', '10.11.0.0/16', 'unicast'))}</virtual-router></network>
+<vsys><entry name="vsys1"><display-name>one</display-name><setting/><import><network><interface>${m(...all)}</interface></network></import>
+<zone>${zone('a', 'ethernet1/1')}${zone('c', 'ethernet1/3')}${zone('b', 'ethernet1/2')}</zone>
+<address><entry name="h"><ip-netmask>10.3.0.9</ip-netmask><description>d</description><tag>${m('t')}</tag></entry></address>
+<address-group><entry name="g"><static>${m('h')}</static><description>d</description></entry></address-group>
+<service><entry name="s"><protocol><tcp><port>443</port><override><no/></override></tcp></protocol><description>d</description></entry></service>
+<service-group><entry name="sg"><members>${m('s')}</members></entry></service-group>
+<schedule><entry name="w"><schedule-type><recurring><daily>${m('09:00-17:00')}</daily></recurring></schedule-type></entry></schedule>
+<rulebase><security><rules>${rule('r', { from: m('c'), to: m('a'), source: m('g'), service: m('sg'), 'source-user': m('any'), category: m('any') }, `<schedule>w</schedule><rule-type>universal</rule-type><negate-source>no</negate-source><negate-destination>no</negate-destination><disabled>no</disabled><source-hip>${m('any')}</source-hip><destination-hip>${m('any')}</destination-hip><option><disable-server-response-inspection>no</disable-server-response-inspection></option>${logging}`)}</rules></security>
+<nat><rules>${natRule('n', '<to-interface>any</to-interface><active-active-device-binding>0</active-active-device-binding><nat-type>ipv4</nat-type><disabled>no</disabled>', { from: m('c'), to: m('a') })}</rules></nat>
+<default-security-rules><rules><entry name="interzone-default"><action>deny</action>${logging}</entry></rules></default-security-rules><application-override><rules/></application-override><pbf><rules/></pbf></rulebase>
+</entry></vsys></entry></devices></config>`;
+}
+
+test('ordinary optional settings are all understood', () => {
+  const firewall = read(ordinary(), { context: 'vsys1/default' });
+  // Two routers always bring the entry for the default rules between them.
+  assert.deepEqual(firewall.notUnderstood.filter((each) => !each.key.startsWith('panos:defaults between routers')).map((each) => `${each.line} ${each.scope} ${each.text}`), []);
+  assert.deepEqual(firewall.stages[0].rules.flatMap((each) => each.unread.map((u) => u.text)), []);
+  assert.deepEqual(firewall.dnat.flatMap((each) => each.unread.map((u) => u.text)), []);
+  assert.equal(firewall.routes.length, 2);
+  assert.equal(firewall.notCompared.filter((each) => each.what.includes('IPsec tunnel t ')).length, 1);
+});
+
+test('an unknown route-table value is still reported', () => {
+  const routes = '<entry name="x"><destination>10.9.0.0/16</destination><interface>ethernet1/1</interface><route-table><frob/></route-table></entry>';
+  assert.deepEqual(read(config({ routes })).notUnderstood.map((each) => each.scope), ['routes']);
+});

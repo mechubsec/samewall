@@ -571,6 +571,8 @@ export function readFortigate(text, { context } = {}) {
 
   const links = new Map();
   const dynamicWhy = [];
+  const learnedFrom = []; // {lines} for what learns routes outside the router sections
+  let byLease = false;
   const INTERFACE_KEYS = words(`vdom mode ip type interface vlanid vlan-protocol member alias description comment role status snmp-index
     allowaccess device-identification device-user-identification lldp-reception lldp-transmission lldp-network-policy monitor-bandwidth
     inbandwidth outbandwidth estimated-upstream-bandwidth estimated-downstream-bandwidth measured-upstream-bandwidth
@@ -612,10 +614,14 @@ export function readFortigate(text, { context } = {}) {
       if (ipv6.props.has('ip6-address')) address(values(ipv6, 'ip6-address'), ipv6.props.get('ip6-address'));
       for (const prefix of ipv6.children.get('ip6-extra-addr')?.entries.keys() ?? []) address([prefix], { line: ipv6.line, text: prefix });
       dynamic6 = value(ipv6, 'ip6-mode', 'static') !== 'static' || value(ipv6, 'autoconf', 'disable') === 'enable';
-      if (dynamic6) link.dynamicAddress = true;
+      if (dynamic6) Object.assign(link, { dynamicAddress: true, dynamic6 });
       for (const each of strangers(ipv6, IPV6_KEYS, ['ip6-extra-addr', 'ip6-prefix-list', 'ip6-delegated-prefix-list'])) notUnderstood(each, 'links', `interface ${name}`, node);
     }
-    if (link.enabled && (dynamic6 || (mode !== 'static' && value(node, 'defaultgw', 'enable') === 'enable'))) dynamicWhy.push(`${name} gets its default route by DHCP or PPPoE`);
+    if (link.enabled && (dynamic6 || (mode !== 'static' && value(node, 'defaultgw', 'enable') === 'enable'))) {
+      dynamicWhy.push(`${name} gets its default route by DHCP or PPPoE`);
+      byLease = true;
+      learnedFrom.push({ lines: span(node) });
+    }
     for (const each of strangers(node, INTERFACE_KEYS, ['ipv6', 'secondaryip', 'client-options', 'tagging'])) notUnderstood(each, 'links', `interface ${name}`, node);
     if (value(node, 'vrf', '0') !== '0') notUnderstood(node.props.get('vrf'), 'routes', `interface ${name}`, node);
     if (value(node, 'security-mode', 'none') !== 'none') notUnderstood(node.props.get('security-mode'), 'policy', `interface ${name}`, node);
@@ -627,13 +633,21 @@ export function readFortigate(text, { context } = {}) {
   for (const [name, node] of entries('vpn ipsec phase1-interface')) {
     if (!links.has(name)) addLink(name, node, 'tunnel');
     links.get(name).kind = 'tunnel';
-    if (value(node, 'type', 'static') === 'dynamic' && value(node, 'add-route', 'enable') === 'enable') dynamicWhy.push(`dial-up tunnel ${name} adds routes`);
-    if (value(node, 'mode-cfg', 'disable') === 'enable') dynamicWhy.push(`tunnel ${name} takes its settings from the peer`);
+    const adds = value(node, 'type', 'static') === 'dynamic' && value(node, 'add-route', 'enable') === 'enable';
+    const takes = value(node, 'mode-cfg', 'disable') === 'enable';
+    if (adds) dynamicWhy.push(`dial-up tunnel ${name} adds routes`);
+    if (takes) dynamicWhy.push(`tunnel ${name} takes its settings from the peer`);
+    if (adds || takes) learnedFrom.push({ lines: span(node) });
   }
   for (const path of ['system virtual-wire-pair']) {
     for (const [name, node] of entries(path)) notUnderstood({ line: node.line, text: `${path} ${name}` }, 'links', path, node);
   }
 
+  // Whether IPv6 arriving on an interface with no IPv6 set up is forwarded is not documented.
+  for (const link of links.values()) {
+    if (!link.dynamic6 && !link.addresses.some((each) => each.family === 6)) link.carries = { 6: null };
+    delete link.dynamic6;
+  }
   firewall.links = [...links.values()];
   const tagged = [...links.keys()].map((name) => entries('system interface').get(name)).filter((node) => node?.props.has('vlanid') || node?.props.has('member'));
   if (tagged.length) notCompared('VLAN tags and which ports carry each interface', tagged.flatMap(span));
@@ -678,7 +692,36 @@ export function readFortigate(text, { context } = {}) {
     ['router rip', ['network', 'interface']], ['router ripng', ['interface', 'network']], ['router isis', ['isis-net', 'isis-interface']]]) {
     if (children.some((child) => section(path).children.get(child)?.entries.size)) dynamicWhy.push(`${path.split(' ')[1].toUpperCase()} is configured`);
   }
-  firewall.learnsRoutes = { yes: dynamicWhy.length > 0, why: dynamicWhy.join('; ') };
+  firewall.learnsRoutes = { yes: dynamicWhy.length > 0, why: dynamicWhy.join('; '), key: '', lines: [], byLease };
+  if (dynamicWhy.length) {
+    const protocols = [...sections].filter(([path]) => /^router (?!static|policy)/.test(path));
+    // Far too many things can change what is learned to list them: the key is the whole config but what surely cannot.
+    const without = /^(firewall (policy6?|central-snat-map|ippool6?|vip6?|vipgrp6?|address6?|address6-template|addrgrp6?|multicast-address6?|internet-service[\w-]*|service (custom|group|category)|schedule (onetime|recurring|group)|ssl-ssh-profile|profile-protocol-options|profile-group|shaper [\w-]+|shaping-policy|shaping-profile)$|(antivirus|ips|webfilter|application|dnsfilter|emailfilter|file-filter|videofilter|waf|voip|dlp|log|user) |system (admin|accprofile|api-user|sso-admin)$)/;
+    const decides = (path) => (line) => !/^set (description|comments?|alias) /.test(line) && !(path === 'system global' && line.startsWith('set hostname '));
+    const kept = [...sections].filter(([path]) => !without.test(path)).sort(([one], [other]) => (one < other ? -1 : 1))
+      // An export may write an encrypted value anew, so its text says nothing.
+      .map(([path, node]) => [path, node.body.filter(decides(path)).map((line) => line.replace(/\bENC \S+/g, 'ENC'))])
+      .filter(([, body]) => body.some((line) => line !== 'end' && line !== 'next'));
+    // An object that a remaining line names, such as an address in a static route, comes back.
+    const named = new Set();
+    const queue = namesIn(kept.flatMap(([, body]) => body));
+    const back = [];
+    while (queue.length) {
+      const name = queue.pop();
+      if (named.has(name) || /^\d+$/.test(name)) continue;
+      named.add(name);
+      for (const { path, body } of definitions.get(name) ?? []) {
+        if (!without.test(path)) continue;
+        back.push([path, name, body.filter(decides(path))]);
+        queue.push(...namesIn(back.at(-1)[2]));
+      }
+    }
+    const secret = protocols.filter(([, node]) => node.body.some((line) => UNKEYED.test(line)));
+    if (secret.length) notCompared('passwords and keys of routing protocols', secret.flatMap(([, node]) => span(node)));
+    firewall.learnsRoutes.key = `fortigate:${JSON.stringify([kept, back.map((each) => JSON.stringify(each)).sort()])}`;
+    const all = [...protocols.map(([, node]) => ({ lines: span(node) })), ...learnedFrom];
+    firewall.learnsRoutes.lines = [...new Set(all.flatMap((each) => each.lines))].sort((a, b) => a - b);
+  }
 
   // ---- routes ----
 
@@ -758,7 +801,8 @@ export function readFortigate(text, { context } = {}) {
   // ---- addresses ----
 
   const condition = (key, label, node, extra = {}) => ({ key, label, shared: true, assumption: false, ...extra, lines: span(node) });
-  const fqdnCondition = (name, node) => condition(`fqdn:${name.toLowerCase().replace(/\.$/, '')}`, `FQDN ${name}`, node, { assumption: true });
+  // real: true for some traffic and false for other, independently of the next condition.
+  const fqdnCondition = (name, node) => condition(`fqdn:${name.toLowerCase().replace(/\.$/, '')}`, `FQDN ${name}`, node, { assumption: true, real: true });
 
   /** One address object: {ranges, conditions, bad}. */
   function addressObject(name, node, family) {
@@ -772,7 +816,8 @@ export function readFortigate(text, { context } = {}) {
     result.bad = strangers(node, known, ['tagging']);
     const opaque = () => {
       const content = fields.map((field) => values(node, field).join(' ')).join(' ');
-      result.conditions.push(condition(`fortigate:${type}:${name}:${content}:${expand(node.body)}`, `${type} address ${name}`, node));
+      const real = type === 'wildcard-fqdn' && content.trim() ? { real: true } : {};
+      result.conditions.push(condition(`fortigate:${type}:${name}:${content}:${expand(node.body)}`, `${type} address ${name}`, node, real));
       return result;
     };
     if (type === 'ipmask' || type === 'ipprefix') {
@@ -802,7 +847,7 @@ export function readFortigate(text, { context } = {}) {
       // "system geoip-override" redefines what a country holds.
       const overrides = section('system geoip-override').body;
       const key = `fortigate:geography:${value(node, 'country')}${overrides.length ? `:${expand(overrides)}` : ''}`;
-      result.conditions.push(condition(key, `geography ${value(node, 'country')}`, node));
+      result.conditions.push(condition(key, `geography ${value(node, 'country')}`, node, value(node, 'country') ? { real: true } : {}));
       return result;
     }
     return opaque();
@@ -874,7 +919,7 @@ export function readFortigate(text, { context } = {}) {
       const each = values(group, 'member').map((member) => schedule(member, statement, new Set(seen).add(name)));
       return { always: each.some((one) => one.always), conditions: each.flatMap((one) => one.conditions), bad: each.flatMap((one) => one.bad) };
     }
-    const timed = (content, node) => ({ always: false, conditions: [condition(`schedule:${content}`, `schedule ${name}`, node, { assumption: true })], bad: [] });
+    const timed = (content, node, extra = {}) => ({ always: false, conditions: [condition(`schedule:${content}`, `schedule ${name}`, node, { assumption: true, ...extra })], bad: [] });
     const clock = (text) => (/^([01]\d|2[0-3]):[0-5]\d$/.test(text) ? text : null);
     const recurring = entries('firewall schedule recurring').get(name);
     if (recurring) {
@@ -886,7 +931,7 @@ export function readFortigate(text, { context } = {}) {
       // Equal times mean 24 hours; an end of 00:00 is the end of the day.
       if (days.length === 7 && start === end) return { always: true, conditions: [], bad: [] };
       const times = `${start}-${end === '00:00' ? '24:00' : end}`;
-      return timed(days.length === 7 ? `daily=${times}` : `weekly ${days.map((day) => `${day}=${times}`).join(';')}`, recurring);
+      return timed(days.length === 7 ? `daily=${times}` : `weekly ${days.map((day) => `${day}=${times}`).join(';')}`, recurring, { real: true });
     }
     const once = entries('firewall schedule onetime').get(name);
     if (once) {
@@ -1111,14 +1156,17 @@ export function readFortigate(text, { context } = {}) {
     for (const [key, paths] of [['groups', ['user group']], ['users', ['user local']], ['fsso-groups', ['user adgrp']]]) {
       for (const each of values(node, key)) {
         const definition = paths.map((path) => expand(entries(path).get(each)?.body ?? [])).join('');
-        identities.push(condition(`fortigate:${key}:${each}:${definition}`, `${key} ${each}`, node));
+        // A name the config does not define, a disabled user or an empty group may match nothing.
+        const entry = paths.map((path) => entries(path).get(each)).find(Boolean);
+        const real = entry && value(entry, 'status', 'enable') !== 'disable' && (key !== 'groups' || values(entry, 'member').length > 0);
+        identities.push(condition(`fortigate:${key}:${each}:${definition}`, `${key} ${each}`, node, real ? { real: true } : {}));
       }
     }
     if (identities.length) extra.push(identities);
     if (node.props.has('application')) {
       extra.push(values(node, 'application').map((app) => {
         const shared = sharedAppName('fortigate', app);
-        return condition(shared ? `app:${shared}` : `fortigate:application:${app}`, `application ${app}`, node, { assumption: Boolean(shared) });
+        return condition(shared ? `app:${shared}` : `fortigate:application:${app}`, `application ${app}`, node, { assumption: Boolean(shared), real: true });
       }));
     }
 
@@ -1133,7 +1181,7 @@ export function readFortigate(text, { context } = {}) {
     const database = (prefix) => {
       const items = [`name`, `id`].flatMap((kind) => values(node, `${prefix}-${kind}`).map((item) => [`${prefix}-${kind}`, item]));
       if (!items.length) bad.push(statement(prefix));
-      return items.map(([kind, item]) => condition(`fortigate:${kind}:${item}${databaseText}`, `${prefix} ${item}`, node));
+      return items.map(([kind, item]) => condition(`fortigate:${kind}:${item}${databaseText}`, `${prefix} ${item}`, node, { real: true }));
     };
     const toDatabase = on('internet-service');
     const fromDatabase = on('internet-service-src');

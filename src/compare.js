@@ -6,6 +6,7 @@ import { evaluate, withinLimits } from './evaluate.js';
 import { pairLinks, parseMap } from './links.js';
 import { PORT_PROTOCOLS, outcomeKey, unreadVariable } from './model.js';
 import { outcomeOf } from './oracle.js';
+import { lineList } from './report.js';
 import { TooLarge, createSets } from './sets.js';
 
 const SIDES = ['left', 'right'];
@@ -67,6 +68,8 @@ const comparedKey = (outcome) => (isDrop(outcome) ? 'drop' : outcomeKey(outcome)
 
 /**
  * Compare two firewalls, packet for packet.
+ * options.texts: {left, right}, the config texts, only to report which line numbers changed.
+ * options.contexts: the user picked one of several contexts of a config.
  * @returns the report described in the plan ("Shared interfaces")
  */
 export function compareFirewalls(left, right, options = {}) {
@@ -80,7 +83,7 @@ export function compareFirewalls(left, right, options = {}) {
   }
 }
 
-function compare(left, right, { mapText = '', maxNodes, onProgress = () => {} }) {
+function compare(left, right, { mapText = '', maxNodes, onProgress = () => {}, texts, contexts = false }) {
   const started = performance.now();
   const map = parseMap(mapText);
   const table = pairLinks(left, right, map.entries);
@@ -91,13 +94,14 @@ function compare(left, right, { mapText = '', maxNodes, onProgress = () => {} })
     return row.left && row.right && row.left !== row.right ? `${row.left} / ${row.right}` : row.left ?? row.right;
   };
 
-  const context = { firewalls, ids, table, rowName, assumptions: new Set(), sameLink: null, differences: [], unsure: [], checked: 0, nodes: 0, different: false, unsettled: false };
+  const context = { firewalls, ids, table, rowName, assumptions: new Set(), sameLink: null, differences: [], unsure: [], checked: 0, nodes: 0, passes: false, different: false, unsettled: false, cut: { differences: false, unsure: false } };
   for (const family of [4, 6]) {
     onProgress(`Comparing IPv${family}`);
     compareFamily(context, family, maxNodes, onProgress);
   }
 
-  const report = buildReport(context, left, right, map);
+  const report = buildReport(context, left, right, map, contexts);
+  report.changedLines = report.verdict !== 'different' && left.vendor === right.vendor && texts ? changedLines(texts) : null;
   report.stats = { nodes: context.nodes, milliseconds: Math.round(performance.now() - started) };
   return report;
 }
@@ -150,6 +154,8 @@ function compareFamily(context, family, maxNodes, onProgress) {
   const strays = { left: where('left', unmapped), right: where('right', unmapped) };
   const drops = { left: where('left', isDrop), right: where('right', isDrop) };
 
+  if (and(or(forwards.left, forwards.right), domain) !== EMPTY) context.passes = true;
+
   // Whose egress is unknown, and whether both sides leave it unknown for the same reason.
   const unknown = { left: new Map(a.egressUnknown.map((each) => [each.key, each.set])), right: new Map(b.egressUnknown.map((each) => [each.key, each.set])) };
   const same = anyOf([...unknown.left].map(([key, set]) => and(set, unknown.right.get(key) ?? EMPTY)));
@@ -201,7 +207,9 @@ function compareFamily(context, family, maxNodes, onProgress) {
     if (and(and(back, gone), together) !== EMPTY || and(noEgress(and(back, apart)), noEgress(and(gone, apart))) !== EMPTY) context.sameLink ??= side;
   }
 
-  const different = sets.forAll(difference, 'conditions');
+  const certain = sets.forAll(difference, 'conditions');
+  const alone = underOneCondition(sets, [a, b], difference, certain, keys);
+  const different = anyOf([certain, ...alone.map((each) => each.fields)]);
   const unsure = minus(sets.forSome(maybe, 'conditions'), different);
   if (different !== EMPTY) context.different = true;
   if (unsure !== EMPTY) context.unsettled = true;
@@ -210,20 +218,89 @@ function compareFamily(context, family, maxNodes, onProgress) {
   for (const [name, label] of a.assumptions) if (b.assumptions.has(name)) context.assumptions.add(label);
 
   const space = { family, sets, a, b, keys, addresses, unknown, apart, forwards, drops, domain, strays };
-  explainDifferences(context, space, and(difference, different), context.differences, false);
+  explainDifferences(context, space, and(difference, certain), context.differences, false);
+  for (const { mode, part } of alone) explainDifferences(context, space, and(difference, part), context.differences, false, mode);
   explainDifferences(context, space, and(maybe, unsure), context.unsure, true);
 
   onProgress('Checking the answer');
-  checkAnswer(context, space, { difference, maybe, together });
+  const answer = { difference, maybe, together, unknown };
+  const checked = testHooks.answer?.(answer, sets) ?? answer;
+  checkAnswer(context, { ...space, unknown: checked.unknown }, checked);
   context.nodes += sets.nodeCount();
+}
+
+// ---- "Different, when" ----
+
+/**
+ * The packets that differ when exactly one real shared condition is true, or none, and every other real one is false,
+ * whatever the conditions are that are not real or not shared.
+ * @returns {{mode: object, part: number, fields: number}[]} part keeps the conditions it holds under; fields does not
+ */
+function underOneCondition(sets, results, difference, certain, keys) {
+  const { EMPTY, ALL, and, or, minus } = sets;
+  const asked = sets.variablesIn(difference);
+  const real = asked.filter((name) => results.some((each) => each.reals.has(name)) && results.every((each) => each.reals.get(name) !== false));
+  if (!real.length) return [];
+  const isReal = new Set(real);
+  const known = sets.forAllOf(difference, new Set(asked.filter((name) => !isReal.has(name))));
+  const vars = real.map((name) => sets.variable(name));
+  let none = ALL;
+  let one = EMPTY;
+  for (const variable of [...vars].reverse()) {
+    one = or(and(one, minus(ALL, variable)), and(none, variable));
+    none = and(none, minus(ALL, variable));
+  }
+  const atMostOne = or(one, none);
+  const within = and(known, atMostOne);
+  const project = (set) => sets.forSome(set, 'conditions');
+  const withoutAny = project(and(within, none));
+
+  // relevant: per condition, the packets for which it changes what happens.
+  const relevant = new Map();
+  const under = [];
+  for (const [i, name] of real.entries()) {
+    const cube = and(atMostOne, vars[i]);
+    const fields = project(and(within, vars[i]));
+    let changed = EMPTY;
+    if (and(withoutAny, fields) !== EMPTY) {
+      for (const side of SIDES) {
+        for (const { set } of keys[side].values()) {
+          const [on, off] = [project(and(set, cube)), project(and(set, none))];
+          changed = or(changed, or(minus(on, off), minus(off, on)));
+        }
+      }
+    }
+    relevant.set(name, or(minus(withoutAny, fields), changed));
+    // Where the condition changes nothing, the line about no condition already says it.
+    const extra = minus(minus(fields, certain), minus(withoutAny, changed));
+    if (extra !== EMPTY) under.push({ name, cube, extra });
+  }
+
+  const found = [];
+  const unconditional = minus(withoutAny, certain);
+  if (unconditional !== EMPTY) found.push({ mode: { none: true, relevant }, part: and(unconditional, none), fields: unconditional });
+  if (under.length) {
+    found.push({
+      mode: { names: under.map((each) => each.name) },
+      part: sets.any(under.map((each) => and(each.extra, each.cube))),
+      fields: sets.any(under.map((each) => each.extra)),
+    });
+  }
+  return found;
 }
 
 // ---- Explaining ----
 
-function explainDifferences(context, space, part, list, isUnsure) {
+function explainDifferences(context, space, part, list, isUnsure, mode = null) {
   const { sets, a, b, apart, forwards, drops, domain, family, addresses } = space;
   const { EMPTY, and, minus, or } = sets;
-  if (part === EMPTY || list.length >= DIFFERENCE_LIMIT) return;
+  const which = isUnsure ? 'unsure' : 'differences';
+  if (part === EMPTY) return;
+  // A list already full from the other address family leaves this part out, and must say so.
+  if (list.length >= DIFFERENCE_LIMIT) {
+    context.cut[which] = true;
+    return;
+  }
   const results = { left: a, right: b };
   const groups = new Map();
   let pairs = 0;
@@ -270,15 +347,15 @@ function explainDifferences(context, space, part, list, isUnsure) {
   // The list must speak for every packet of the part, unless it says that it was cut short.
   const covered = sets.forSome(sets.any([...groups.values()].flatMap((group) => group.sets)), 'egress');
   if (!cut && minus(sets.forSome(part, 'egress'), covered) !== EMPTY) throw internal('the listed differences leave packets out');
-  if (cut) context.cut = true;
+  if (cut) context.cut[which] = true;
 
-  const found = [...groups.values()].map((group) => describe(context, space, group, domain));
-  if (cut && found.length) found.at(-1).truncated = true;
+  const found = [...groups.values()].map((group) => describe(context, space, group, domain, mode));
   list.push(...found);
 }
 
 const causeOf = (left, right) => {
   if ((left.outcome.kind === 'self') !== (right.outcome.kind === 'self')) return 'own-address';
+  if (left.reason === 'not-carried' || right.reason === 'not-carried') return 'policy';
   if (left.translation.offset !== right.translation.offset || left.translation.portOffset !== right.translation.portOffset) return 'destination-nat';
   if (left.via !== right.via || left.hop !== right.hop || left.reasonKey !== right.reasonKey
     || (left.reason === 'no-route') !== (right.reason === 'no-route') || left.outcome.kind === 'same-link' || right.outcome.kind === 'same-link') return 'route';
@@ -299,19 +376,25 @@ const detailOf = (context, space, leaf, cause) => {
     if (source.startsWith('+')) return `, source moved by ${source.slice(1)} (one to one)`;
     return `, source becomes ${source}`;
   }
-  if (cause === 'destination-nat') {
-    const { offset, portOffset } = leaf.translation;
-    if (!offset && !portOffset) return ', destination not changed';
-    const sample = space.sets.pick(leaf.set);
-    const parts = [];
-    if (offset) parts.push(`destination becomes ${formatIp({ family, value: sample.destination + offset })}`);
-    if (portOffset) parts.push(`port becomes ${sample.destinationPort + portOffset}`);
-    return `, ${parts.join(', ')}`;
-  }
   return '';
 };
 
-const baseResult = (leaf) => {
+/** Where destination NAT takes a set of packets: every address and port they can end up with. */
+const translated = ({ sets, family }, set, { offset, portOffset }) => {
+  if (!offset && !portOffset) return ', destination not changed';
+  const moved = (field, shift, format) => {
+    const { ranges, complete } = sets.values(set, field, LIST_LIMIT);
+    const one = ranges.length === 1 && ranges[0][0] === ranges[0][1];
+    return `${joined(ranges.map(([low, high]) => format(low + shift, high + shift)))}${complete ? '' : ' and more'}${one ? '' : ', one for one'}`;
+  };
+  const parts = [];
+  if (offset) parts.push(`destination becomes ${moved('destination', offset, (low, high) => formatRange({ family, low, high }))}`);
+  if (portOffset) parts.push(`port becomes ${moved('destinationPort', portOffset, (low, high) => (low === high ? `${low}` : `${low}-${high}`))}`);
+  return `, ${parts.join(', ')}`;
+};
+
+const baseResult = (leaf, family) => {
+  if (leaf.reason === 'not-carried') return `dropped, the interface does not carry IPv${family}`;
   if (leaf.outcome.kind === 'self') return 'delivered to the firewall itself';
   if (leaf.outcome.kind === 'same-link') return 'sent back out of the link it came in on';
   if (leaf.reason === 'no-route') return 'dropped, there is no route or the link is off';
@@ -327,7 +410,8 @@ function addPair(context, space, groups, pair) {
   const why = isUnsure ? reasonsFor(context, space, pair) : [];
   const sides = {};
   for (const [side, leaf] of [['left', left], ['right', right]]) {
-    sides[side] = { result: baseResult(leaf) + detailOf(context, space, leaf, cause), rule: leaf.rule, ruleIndex: leaf.ruleIndex };
+    sides[side] = { result: baseResult(leaf, space.family) + detailOf(context, space, leaf, cause), rule: leaf.rule, ruleIndex: leaf.ruleIndex };
+    if (cause === 'destination-nat') sides[side].translation = leaf.translation;
     if (isUnsure) sides[side] = dependsOn(context, space, pair, side) ?? sides[side];
   }
   // A difference in policy belongs to its pair of rules. Any other cause is one thing, however many rules,
@@ -359,7 +443,8 @@ function addPair(context, space, groups, pair) {
     for (const side of SIDES) if (rank(sides[side]) < rank(group.sides[side])) group.sides[side] = sides[side];
     group.pairs.add(`${left.ruleIndex} ${right.ruleIndex}`);
     for (const [side, leaf] of [['left', left], ['right', right]]) {
-      if (sides[side].ruleIndex !== null) group.rules[side].add(sides[side].ruleIndex);
+      // For an unsure pair also the rules that take the traffic when the condition does not hold.
+      for (const index of [sides[side].ruleIndex, leaf.ruleIndex, ...(sides[side].also ?? [])]) if (index !== null) group.rules[side].add(index);
       if (leaf.outcome.kind === 'forward') group.egress[side].add(leaf.outcome.egress);
     }
     // Both sides leave the egress open for the same reason: the report says "if it leaves by".
@@ -381,20 +466,25 @@ function dependsOn(context, space, pair, side) {
   const names = [...new Set(found.flatMap((leaf) => sets.variablesIn(leaf.set)))];
   if (!names.length) return null;
   const conditional = found.find((leaf) => leaf.rule !== null && sets.variablesIn(leaf.set).length) ?? found[0];
-  return { result: `depends on ${joined(names.map((name) => labelOf(space, name)))}`, rule: conditional.rule, ruleIndex: conditional.ruleIndex };
+  return {
+    result: `depends on ${joined(names.map((name) => labelOf(space, name)))}`, rule: conditional.rule, ruleIndex: conditional.ruleIndex,
+    also: found.map((leaf) => leaf.ruleIndex),
+  };
 }
 
 const labelOf = (space, name) => space.a.labels.get(name) ?? space.b.labels.get(name) ?? name;
 
+/** A condition's label, saying so when only one config asks about it. */
+const labelledBy = (space, name) => {
+  const inLeft = space.a.labels.has(name);
+  if (inLeft && space.b.labels.has(name)) return labelOf(space, name);
+  return `${labelOf(space, name)} (${inLeft ? 'old' : 'new'} config only)`;
+};
+
 /** Why one pair of decisions cannot be settled, in words. */
 function reasonsFor(context, space, { both, left, right, separate }) {
-  const { sets, a, b, unknown } = space;
-  const why = sets.variablesIn(both).map((name) => {
-    const inLeft = a.labels.has(name);
-    const inRight = b.labels.has(name);
-    if (inLeft && inRight) return labelOf(space, name);
-    return `${labelOf(space, name)} (${inLeft ? 'old' : 'new'} config only)`;
-  });
+  const { sets, unknown } = space;
+  const why = sets.variablesIn(both).map((name) => labelledBy(space, name));
   if (separate) {
     const reasonOf = (side) => [...unknown[side]].find(([, set]) => sets.and(set, both) !== sets.EMPTY)?.[0] ?? null;
     why.push(reasonWords(reasonOf('left'), reasonOf('right')));
@@ -406,19 +496,27 @@ function reasonsFor(context, space, { both, left, right, separate }) {
   return [...new Set(why)];
 }
 
+/** The causes in a reason key: see rule e of oracle.js. */
+const causesOf = (reason) => {
+  if (reason === null) return { steering: '', learned: false, tie: false };
+  const why = reason.slice(0, reason.lastIndexOf(' over '));
+  const rest = why.replace(/(^| )tie$/, '');
+  return { steering: rest.replace(/(^| )learned$/, ''), learned: /(^| )learned$/.test(rest), tie: rest !== why };
+};
+
 const reasonWords = (left, right) => {
-  const why = (reason) => reason?.split(' ')[0] ?? null;
-  const [old, fresh] = [why(left), why(right)];
-  if (old === 'steering' && fresh === 'steering') {
-    const rules = (reason) => reason.slice(0, reason.lastIndexOf(' over '));
-    return rules(left) === rules(right) ? 'the routes below the traffic steering differ' : 'the two sides steer traffic differently';
+  const [old, fresh] = [causesOf(left), causesOf(right)];
+  if (old.steering && fresh.steering) {
+    if (old.steering !== fresh.steering) return 'the two sides steer traffic differently';
+    if (old.learned !== fresh.learned) return 'routes are learned on one side only';
+    return 'the routes below the traffic steering differ';
   }
-  if (old === 'steering') return 'the old side steers traffic';
-  if (fresh === 'steering') return 'the new side steers traffic';
-  if (old === 'learned' && fresh === 'learned') return 'the static routes below the learned ones differ';
-  if (old === 'learned' || fresh === 'learned') return 'routes are learned on one side only';
-  if (old === 'tie' && fresh === 'tie') return 'equal routes leave the link open, and they differ between the sides';
-  return `equal routes leave the link open on the ${old === 'tie' ? 'old' : 'new'} side`;
+  if (old.steering) return 'the old side steers traffic';
+  if (fresh.steering) return 'the new side steers traffic';
+  if (old.learned && fresh.learned) return 'the static routes below the learned ones differ';
+  if (old.learned || fresh.learned) return 'routes are learned on one side only';
+  if (old.tie && fresh.tie) return 'equal routes leave the link open, and they differ between the sides';
+  return `equal routes leave the link open on the ${old.tie ? 'old' : 'new'} side`;
 };
 
 /** The services of a set as text, and the set of everything that text names. */
@@ -469,7 +567,7 @@ function servicesOf(sets, family, set, domain) {
   return { services, box: and(boxes.reduce(or, EMPTY), whole), truncated };
 }
 
-function describe(context, space, group, domain) {
+function describe(context, space, group, domain, mode) {
   const { sets, family, a, b } = space;
   const { EMPTY, ALL, and, or, any } = sets;
   const set = any(group.sets);
@@ -496,7 +594,7 @@ function describe(context, space, group, domain) {
   boxes.push(service.box);
   const projected = sets.forSome(sets.forSome(set, 'conditions'), 'egress');
   const box = sets.forSome(and(boxes.reduce((result, each) => and(result, each), ALL), domain), 'egress');
-  const exact = !truncated && projected === box;
+  let exact = !truncated && projected === box;
 
   // Sources that the routes place behind the link they arrive on make the better example.
   const likely = or(a.likelySources(), b.likelySources());
@@ -542,7 +640,7 @@ function describe(context, space, group, domain) {
     const rules = context.firewalls[side].stages.flatMap((stage) => stage.rules);
     const ruleIndex = indexes[0] ?? null;
     return {
-      result: group.sides[side].result,
+      result: group.sides[side].result + (group.sides[side].translation ? translated(space, set, group.sides[side].translation) : ''),
       rule: ruleIndex === null ? null : rules[ruleIndex].name,
       ruleIndex,
       ruleIndexes: indexes,
@@ -550,18 +648,53 @@ function describe(context, space, group, domain) {
     };
   };
 
+  // A line that holds only for some answers to a condition must say which.
+  let phrase = '';
+  let when = [];
+  const labelsOf = (names) => names.map((name) => labelledBy(space, name));
+  if (mode?.names) {
+    // Exactly one of these is true in every member: take them off one by one. Trying each name on each line is far slower.
+    const found = new Set();
+    for (let rest = set; rest !== EMPTY;) {
+      const { conditions } = sets.pick(rest);
+      const name = mode.names.find((each) => conditions.get(each));
+      found.add(name);
+      rest = sets.minus(rest, sets.variable(name));
+    }
+    const held = mode.names.filter((name) => found.has(name)).map((name) => [name, sets.forSome(and(set, sets.variable(name)), 'conditions')]);
+    when = labelsOf(held.map(([name]) => name));
+    phrase = `when ${when.length < 3 ? when.join(' or ') : `${when.slice(0, -1).join(', ')} or ${when.at(-1)}`} applies`;
+    // "Hosts" would claim every host for every one of the conditions.
+    if (new Set(held.map(([, fields]) => fields)).size > 1) exact = false;
+  } else if (mode?.none) {
+    const fields = sets.forSome(set, 'conditions');
+    const names = labelsOf([...mode.relevant].filter(([, where]) => and(fields, where) !== EMPTY).map(([name]) => name));
+    if (names.length === 1) when = [`${names[0]} does not apply`];
+    else when = [names.length ? `none of ${joined(names)} applies` : 'no two of its conditions apply at once'];
+    phrase = `when ${when[0]}`;
+  } else if (!group.isUnsure && sets.forSome(set, 'conditions') !== sets.forAll(set, 'conditions')) {
+    const phrases = sets.variablesIn(set).map((name) => {
+      const variable = sets.variable(name);
+      const label = labelledBy(space, name);
+      if (and(set, variable) === EMPTY) return `${label} does not apply`;
+      return sets.minus(set, variable) === EMPTY ? `${label} applies` : `depending on ${label}`;
+    });
+    phrase = phrases.every((each) => each.startsWith('depending')) ? joined(phrases) : `when ${joined(phrases)}`;
+    exact = false;
+  }
+
   const difference = {
     kind: group.kind, cause: group.cause, ipVersion: family,
     from: from.map(nameOf), to: to.map(nameOf), sources, destinations, services: service.services,
-    exact, truncated, example, left: sideOf('left'), right: sideOf('right'),
+    exact, truncated, when, example, left: sideOf('left'), right: sideOf('right'),
     unlikelySource, count: group.pairs.size, text: '',
     ...(group.isUnsure ? { why: group.why.length ? group.why : ['the configs do not settle it'] } : {}),
   };
-  difference.text = sentence(difference, group.byPacketEgress);
+  difference.text = sentence(difference, group.byPacketEgress, phrase);
   return difference;
 }
 
-function sentence(difference, byPacketEgress) {
+function sentence(difference, byPacketEgress, when) {
   const anyHost = difference.sources[0] === 'any';
   const who = anyHost ? '' : joined(difference.sources);
   const where = difference.destinations[0] === 'any' ? 'any address' : joined(difference.destinations);
@@ -576,12 +709,16 @@ function sentence(difference, byPacketEgress) {
     const verb = { opened: 'can newly reach', closed: 'can still reach', changed: 'are treated the same when they reach' }[difference.kind];
     return `Cannot tell whether ${hosts} ${verb} ${where}${on} by ${by}: ${difference.why.join('; ')}.`;
   }
-  if (difference.kind === 'opened') return `${Hosts} can now reach ${where}${on} by ${by}.`;
-  if (difference.kind === 'closed') return `${Hosts} can no longer reach ${where}${on} by ${by}.`;
-  return `${difference.exact ? 'Traffic' : 'Some traffic'} from ${anyHost ? '' : `${who} on `}${from} to ${where}${on} by ${by} is handled differently: before, ${difference.left.result}; now, ${difference.right.result}.`;
+  const only = when ? `, ${when}` : '';
+  if (difference.kind === 'opened') return `${Hosts} can now reach ${where}${on} by ${by}${only}.`;
+  if (difference.kind === 'closed') return `${Hosts} can no longer reach ${where}${on} by ${by}${only}.`;
+  return `${difference.exact ? 'Traffic' : 'Some traffic'} from ${anyHost ? '' : `${who} on `}${from} to ${where}${on} by ${by} is handled differently${only}: before, ${difference.left.result}; now, ${difference.right.result}.`;
 }
 
 // ---- Checking the answer with the oracle ----
+
+/** Only the tests set this, to see that a wrong answer is caught. */
+export const testHooks = {};
 
 /** The set holding exactly one packet: its fields and the conditions that `within` mentions. */
 function pointOf(sets, within, packet, fields) {
@@ -609,7 +746,11 @@ function checkPacket(context, space, side, packet) {
   const actual = outcomeKey(oracle.outcome);
   if (expected !== actual) throw internal(`${shown()} gives "${actual}", the sets say "${expected}"`);
   const reason = [...unknown[side]].find(([, set]) => sets.has(set, packet))?.[0] ?? null;
-  if (reason !== oracle.egressReason) throw internal(`${shown()} has egress reason "${oracle.egressReason}", the sets say "${reason}"`);
+  // A reason key holds config text, which can be a secret: name where to look instead.
+  if (reason !== oracle.egressReason) {
+    const { steersTraffic, learnsRoutes } = context.firewalls[side];
+    throw internal(`${shown()} has another egress reason than the sets say (${side} side; steering${lineList(steersTraffic.lines)}, learned routes${lineList(learnsRoutes.lines)})`);
+  }
   return comparedKey(oracle.outcome);
 }
 
@@ -693,7 +834,13 @@ function checkAnswer(context, space, { difference, maybe, together }) {
     context.checked++;
     const [one, other] = SIDES.map((side) => checkPacket(context, space, side, packet));
     // Where the egress is one packet field, the difference set must say exactly what the two outcomes say.
-    if (!sets.has(together, packet)) return;
+    if (!sets.has(together, packet)) {
+      // Elsewhere each side has its own egress: "no difference" then means one outcome, not a forward, for all of them.
+      if (!sets.has(domain, packet) || sets.has(maybe, packet)) return;
+      const seen = new Set(context.table.rows.flatMap((row, egress) => SIDES.map((side) => checkPacket(context, space, side, { ...packet, egress }))));
+      if (seen.size !== 1 || [...seen][0].startsWith('forward')) throw internal('the difference set does not match the outcomes');
+      return;
+    }
     if (one === other ? sets.has(maybe, packet) : !sets.has(maybe, packet)) throw internal('the difference set does not match the outcomes');
     if (sets.has(difference, packet) && one === other) throw internal('the difference set holds a packet that does not differ');
     if (one !== other && !sets.has(difference, packet) && !sets.has(strays.left, packet) && !sets.has(strays.right, packet)) {
@@ -734,15 +881,35 @@ function checkAnswer(context, space, { difference, maybe, together }) {
 
 // ---- The report ----
 
+const CHANGED_LIMIT = 50;
+
+/**
+ * Line numbers of the lines that one text has more often than the other, spacing aside. Numbers only:
+ * a config line can hold a password, and the report may be posted where others read it.
+ */
+function changedLines(texts) {
+  const [old, fresh] = SIDES.map((side) => {
+    const lines = new Map();
+    String(texts[side]).split(/\r\n?|\n/).forEach((raw, index) => {
+      const line = raw.trim().replace(/\s+/g, ' ');
+      if (line) lines.set(line, [...(lines.get(line) ?? []), index + 1]);
+    });
+    return lines;
+  });
+  const extra = (mine, theirs) => [...mine].flatMap(([line, numbers]) => numbers.slice(theirs.get(line)?.length ?? 0))
+    .sort((one, other) => one - other).slice(0, CHANGED_LIMIT);
+  return { left: extra(old, fresh), right: extra(fresh, old) };
+}
+
 /** Everything in a firewall that can affect an outcome, with links as row ids and without names or display text. */
 function structureOf(firewall, ids) {
   const row = (name) => (name === 'drop' ? name : ids.get(name) ?? null);
   const parts = {
     links: firewall.links.filter((link) => ids.has(link.name))
-      .map(({ name, kind, enabled, addresses, dynamicAddress }) => ({ id: ids.get(name), kind, enabled, addresses, dynamicAddress }))
+      .map(({ name, kind, enabled, addresses, dynamicAddress, carries }) => ({ id: ids.get(name), kind, enabled, addresses, dynamicAddress, carries }))
       .sort((one, other) => one.id - other.id),
     routes: firewall.routes.map(({ family, prefix, out, nextHop, preference }) => ({ family, prefix, to: row(out), nextHop, preference })),
-    learns: firewall.learnsRoutes.yes,
+    learns: [firewall.learnsRoutes.yes, firewall.learnsRoutes.key],
     steers: [firewall.steersTraffic.yes, firewall.steersTraffic.key],
     dnat: firewall.dnat,
     stages: firewall.stages,
@@ -786,7 +953,11 @@ function blockersOf(context, left, right, map) {
   };
   for (const [word, mine, theirs] of [['old', left, right], ['new', right, left]]) {
     const alone = unmatched(mine.notUnderstood, theirs.notUnderstood);
-    for (const entry of alone) blockers.push(`line ${entry.line} of the ${word} config was not understood: ${entry.text}`);
+    for (const entry of alone) {
+      if (!theirs.notUnderstood.some((other) => other.text === entry.text && other.key !== entry.key)) {
+        blockers.push(`line ${entry.line} of the ${word} config was not understood: ${entry.text}`);
+      } else if (word === 'old') blockers.push(`${entry.text} (line ${entry.line}) is on both sides, but something it depends on differs`);
+    }
     if (alone.length) lonely = true;
     if (word === 'old') matched.push(...mine.notUnderstood.filter((entry) => !alone.includes(entry)));
   }
@@ -801,7 +972,9 @@ function blockersOf(context, left, right, map) {
           continue;
         }
         lonely = true;
-        blockers.push(`NAT rule ${rule.name} of the ${word} config was not fully understood (line ${rule.unread[0].line}: ${rule.unread[0].text})`);
+        const { line, text, key } = rule.unread[0];
+        if (!theirs.some((other) => other.rule.unread[0].text === text && other.rule.unread[0].key !== key)) blockers.push(`NAT rule ${rule.name} of the ${word} config was not fully understood (line ${line}: ${text})`);
+        else if (word === 'old') blockers.push(`${text} (line ${line}) is on both sides, but something it depends on differs`);
       }
     }
   }
@@ -855,24 +1028,44 @@ const spread = (difference) => (difference.services[0] === 'any' ? 1e9 : differe
 const byUrgency = (one, other) => Number(one.unlikelySource) - Number(other.unlikelySource)
   || ORDER[one.kind] - ORDER[other.kind] || spread(other) - spread(one);
 
-function buildReport(context, left, right, map) {
+function buildReport(context, left, right, map, contexts) {
   const { table, differences, unsure } = context;
   differences.sort(byUrgency);
   unsure.sort(byUrgency);
   const blockers = blockersOf(context, left, right, map);
+  // Names mean one thing within a vendor. What routing protocols deliver is only known equal when the keys are.
   const assumptions = left.vendor === right.vendor ? [] : [...context.assumptions].sort().map((label) => `${label} means the same on both sides`);
+  const learnKey = (firewall, side) => firewall.learnsRoutes.key || `${side}!`;
+  if (left.learnsRoutes.yes && right.learnsRoutes.yes && learnKey(left, 'left') !== learnKey(right, 'right')) {
+    const where = [['old', left], ['new', right]].map(([word, firewall]) => [word, lineList(firewall.learnsRoutes.lines).slice(2, -1)])
+      .filter(([, lines]) => lines).map(([word, lines]) => `${word} ${lines}`);
+    assumptions.push(`both firewalls learn the same routes${where.length ? ` (${where.join('; ')})` : ''}`);
+  }
+
+  // "Same" about nothing is worthless.
+  const nothing = !context.different && !context.passes;
+  const alone = nothing && !context.unsettled && !blockers.length;
+  const sentenceOfNothing = 'No traffic passes between the compared links of this routing table on either side, so there was nothing to compare';
+  if (nothing) blockers.push(sentenceOfNothing);
 
   let verdict = 'same';
   if (context.different) verdict = 'different';
   else if (context.unsettled || blockers.length || assumptions.length) verdict = 'cannot-tell';
 
-  const count = `${context.cut ? 'at least ' : ''}${plural(differences.length, 'difference')}`;
-  const unsettled = unsure.length ? `${plural(unsure.length, 'thing')} the configs cannot settle` : '';
+  const atLeast = (which) => (context.cut[which] ? 'at least ' : '');
+  const count = `${atLeast('differences')}${plural(differences.length, 'difference')}`;
+  const unsettled = unsure.length ? `${atLeast('unsure')}${plural(unsure.length, 'thing')} the configs cannot settle` : '';
   let headline = 'These two firewalls treat every packet the same, for the traffic compared.';
-  if (verdict === 'different') headline = `These two firewalls do not treat every packet the same: ${count}${unsettled ? `, and ${unsettled}` : ''}.`;
+  if (alone) headline = `${sentenceOfNothing}.${contexts ? ' Traffic between routing tables is not compared in this version.' : ''}`;
+  else if (verdict === 'different') {
+    const unread = left.notUnderstood.length + right.notUnderstood.length;
+    const missed = unread ? `; ${plural(unread, 'statement')} ${unread === 1 ? 'was' : 'were'} not understood` : '';
+    headline = `These two firewalls do not treat every packet the same: ${count}${unsettled ? `, and ${unsettled}` : ''}${missed}.`;
+  }
   else if (context.unsettled || blockers.length) {
+    const reason = unsure.length ? `${unsure[0].why[0]} (${atLeast('unsure')}${plural(unsure.length, 'thing')})` : '';
     const blocked = blockers.length ? `${blockers[0]}${blockers.length > 1 ? `, and ${plural(blockers.length - 1, 'more reason')}` : ''}` : '';
-    headline = `Cannot tell whether these two firewalls are the same: ${[unsettled, blocked].filter(Boolean).join('; ')}.`;
+    headline = `Cannot tell whether these two firewalls are the same: ${[reason, blocked].filter(Boolean).join('; ')}.`;
   } else if (assumptions.length) headline = 'Same, if these assumptions hold.';
 
   const side = (firewall) => ({
@@ -889,6 +1082,7 @@ function buildReport(context, left, right, map) {
     links: table.rows.map(({ left: old, right: fresh, how }) => ({ left: old, right: fresh, how })),
     differences,
     unsure,
+    cut: context.cut.differences || context.cut.unsure,
     assumptions,
     blockers,
     notUnderstood: [['left', left], ['right', right]].flatMap(([name, firewall]) => firewall.notUnderstood.map(({ line, text }) => ({ side: name, line, text }))),

@@ -20,12 +20,14 @@
     { "left": "dmz", "right": "ge-0/0/2.0", "how": "map" },
     { "left": "wan2", "right": null, "how": "gone" }
   ],
+  "cut": false,
+  "changedLines": null,
   "differences": [
     {
       "kind": "closed", "cause": "policy", "ipVersion": 4,
       "from": ["internal1 / ge-0/0/1.0"], "to": ["wan1 / ge-0/0/0.0"],
       "sources": ["10.1.10.0/24"], "destinations": ["any"], "services": ["tcp 53"],
-      "exact": true, "truncated": false,
+      "exact": true, "truncated": false, "when": [],
       "example": { "from": "internal1 / ge-0/0/1.0", "source": "10.1.10.7", "sourcePort": 40000, "protocol": "tcp", "destination": "198.51.100.53", "destinationPort": 53, "to": "wan1 / ge-0/0/0.0" },
       "left": { "result": "allowed by 2 users-dns", "rule": "2 users-dns", "ruleIndex": 1, "lines": [70, 71, 72, 73, 74, 75, 76, 77, 78] },
       "right": { "result": "dropped, no rule matches", "rule": null, "ruleIndex": null, "lines": [] },
@@ -36,7 +38,7 @@
       "kind": "opened", "cause": "policy", "ipVersion": 4,
       "from": ["internal1 / ge-0/0/1.0"], "to": ["dmz / ge-0/0/2.0"],
       "sources": ["10.1.10.0/24"], "destinations": ["10.1.20.0-10.1.20.9", "10.1.20.11-10.1.20.255"], "services": ["tcp 443"],
-      "exact": true, "truncated": false,
+      "exact": true, "truncated": false, "when": [],
       "example": { "from": "internal1 / ge-0/0/1.0", "source": "10.1.10.7", "sourcePort": 40000, "protocol": "tcp", "destination": "10.1.20.99", "destinationPort": 443, "to": "dmz / ge-0/0/2.0" },
       "left": { "result": "dropped, no rule matches", "rule": null, "ruleIndex": null, "lines": [] },
       "right": { "result": "allowed by trust to dmz/vendor-app", "rule": "trust to dmz/vendor-app", "ruleIndex": 2, "lines": [49, 50, 51, 52] },
@@ -49,7 +51,7 @@
       "kind": "closed", "cause": "policy", "ipVersion": 4,
       "from": ["internal1 / ge-0/0/1.0"], "to": ["wan1 / ge-0/0/0.0"],
       "sources": ["10.1.10.0/24"], "destinations": ["198.51.100.0/24"], "services": ["tcp 443"],
-      "exact": false, "truncated": false,
+      "exact": false, "truncated": false, "when": [],
       "example": { "from": "internal1 / ge-0/0/1.0", "source": "10.1.10.7", "sourcePort": 40000, "protocol": "tcp", "destination": "198.51.100.20", "destinationPort": 443, "to": "wan1 / ge-0/0/0.0" },
       "left": { "result": "allowed by 4 updates", "rule": "4 updates", "ruleIndex": 3, "lines": [88, 89, 90, 91, 92, 93, 94, 95, 96] },
       "right": { "result": "depends on application vendor-updates", "rule": "trust to untrust/updates", "ruleIndex": 3, "lines": [53, 54, 55, 56] },

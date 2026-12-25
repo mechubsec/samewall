@@ -65,15 +65,17 @@ test('office: the rules, in order, with exact ranges and services', () => {
     ['OUTSIDE-IN line 2', 'outside', 'permit', '198.51.100.128/26', '10.1.20.10', '6:22-22'],
     ['OUTSIDE-IN line 3', 'outside', 'permit', '198.51.100.128/26', '10.1.20.20', '6:22-22'],
     ['USERS-IN line 1', 'users', 'drop', '10.1.10.200', all4, 'any'],
-    ['USERS-IN line 2', 'users', 'permit', '10.1.10.0/24', all4, '6:80-80,6:443-443,17:443-443'],
-    ['USERS-IN line 3', 'users', 'permit', '10.1.10.0/24', all4, '6:53-53,17:53-53,17:123-123'],
-    ['USERS-IN line 4', 'users', 'permit', '10.1.10.0/24', all4, '1:icmp8'],
-    ['USERS-IN line 5', 'users', 'permit', '10.1.10.0/24', '10.1.20.10', '6:22-22,6:443-443'],
-    ['USERS-IN line 6', 'users', 'permit', '10.1.10.0/24', '10.1.20.20', '6:445-445'],
-    ['USERS-IN line 7', 'users', 'permit', '10.1.10.0/24', '10.9.0.0/16', 'any'],
-    ['USERS-IN line 8', 'users', 'permit', '2001:db8:1:10::/64', '::/0', '6:443-443'],
+    ['USERS-IN line 2', 'users', 'permit', '10.1.10.0/24', '10.1.20.10', '6:22-22,6:443-443'],
+    ['USERS-IN line 3', 'users', 'permit', '10.1.10.0/24', '10.1.20.20', '6:445-445'],
+    ['USERS-IN line 4', 'users', 'permit', '10.1.10.0/24', '10.9.0.0/16', 'any'],
+    ['USERS-IN line 5', 'users', 'drop', '10.1.10.0/24', '10.1.10.0/24,10.1.20.0/24,10.1.30.0/24,10.9.0.0/16', 'any'],
+    ['USERS-IN line 6', 'users', 'permit', '10.1.10.0/24', all4, '6:80-80,6:443-443,17:443-443'],
+    ['USERS-IN line 7', 'users', 'permit', '10.1.10.0/24', all4, '6:53-53,17:53-53,17:123-123'],
+    ['USERS-IN line 8', 'users', 'permit', '10.1.10.0/24', all4, '1:icmp8'],
+    ['USERS-IN line 9', 'users', 'permit', '2001:db8:1:10::/64', '::/0', '6:443-443'],
     ['SERVERS-IN line 1', 'servers', 'permit', '10.1.20.16/28', '198.51.100.0/24', '6:443-443'],
-    ['GUEST-IN line 1', 'guest', 'permit', '10.1.30.0/24', all4, '6:80-80,6:443-443,6:53-53,17:53-53'],
+    ['GUEST-IN line 1', 'guest', 'drop', '10.1.30.0/24', '10.1.10.0/24,10.1.20.0/24,10.1.30.0/24,10.9.0.0/16', 'any'],
+    ['GUEST-IN line 2', 'guest', 'permit', '10.1.30.0/24', all4, '6:80-80,6:443-443,6:53-53,17:53-53'],
     ['VPN-IN line 1', 'vpn', 'permit', '10.9.0.0/16', '10.1.20.10', '6:443-443'],
     ['VPN-IN line 2', 'vpn', 'permit', '10.9.5.0/24', '10.1.10.50-10.1.10.80', '6:3389-3389'],
   ]);
@@ -91,6 +93,9 @@ packetTest('office: packets through NAT, access lists and reverse-path check', (
   assert.equal(send('outside', '198.51.100.130', '10.1.20.20', 22), 'drop');
   assert.equal(send('users', '10.1.10.5', '192.0.2.9', 443), 'outside 192.0.2.9:443 from 203.0.113.2');
   assert.equal(send('users', '10.1.10.200', '192.0.2.9', 443), 'drop');
+  assert.equal(send('users', '10.1.10.5', '10.1.20.20', 443), 'drop');
+  assert.equal(send('guest', '10.1.30.5', '10.1.20.10', 443), 'drop');
+  assert.equal(send('guest', '10.1.30.5', '192.0.2.9', 443), 'outside 192.0.2.9:443 from 203.0.113.2');
   assert.equal(send('users', '10.1.10.5', '10.1.20.10', 22), 'servers 10.1.20.10:22');
   assert.equal(send('servers', '10.1.20.17', '198.51.100.7', 443), 'outside 198.51.100.7:443 from 203.0.113.2');
   assert.equal(send('servers', '10.1.20.10', '198.51.100.7', 443), 'drop');
@@ -555,4 +560,162 @@ nat (outside,inside) source static any any unidirectional`));
   assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.9', 80, { holds }), 'drop');
   assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.8', 80, { holds }), 'inside 10.0.0.8:80');
   assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.8', 80), 'drop');
+});
+
+test('the key of the learned routes follows protocols and policies, not descriptions', () => {
+  const text = `router bgp 65000
+ address-family ipv4 unicast
+  neighbor 192.0.2.9 remote-as 65001
+  neighbor 192.0.2.9 route-map IN in
+  passive-interface inside
+router ospf 1
+ network 10.0.0.0 255.0.0.0 area 0
+route-map IN permit 10
+ match ip address prefix-list P
+prefix-list P seq 5 permit 10.0.0.0/8
+`;
+  const learns = (body, interfaces = '') => readAsa(config(body, interfaces)).learnsRoutes;
+  const base = learns(text);
+  assert.match(base.key, /^asa:/);
+  assert.ok(base.lines.length > 0);
+  for (const [from, to] of [['192.0.2.9 remote-as', '192.0.2.8 remote-as'], ['area 0', 'area 1'], ['route-map IN in', 'route-map IN out'], ['permit 10.0.0.0/8', 'permit 10.0.0.0/9']]) {
+    assert.notEqual(learns(text.replace(from, to)).key, base.key, to);
+  }
+  assert.equal(readAsa(config(text).replace(' nameif inside', ' description uplink to the lab\n nameif inside')).learnsRoutes.key, base.key);
+  assert.equal(readAsa(config()).learnsRoutes.key, '');
+  const dhcp = (distance) => readAsa(config('', `interface GigabitEthernet0/2
+ nameif dmz
+ dhcp client route distance ${distance}
+ ip address dhcp setroute
+`)).learnsRoutes.key;
+  assert.notEqual(dhcp(1), dhcp(200));
+});
+
+test('the key of the learned routes holds the whole config but rules, NAT, objects and remarks', () => {
+  const text = `router ospf 1
+ network 10.0.0.0 255.0.0.0 area 0
+access-list OUT extended permit ip any any
+access-group OUT in interface outside
+access-list TOBOX extended deny ospf any any
+`;
+  const key = (extra = '', interfaces = '') => readAsa(config(text + extra, interfaces)).learnsRoutes.key;
+  const spare = (body) => `interface GigabitEthernet0/2\n nameif dmz\n security-level 50\n ip address 10.0.2.1 255.255.255.0\n${body}`;
+  const base = key('', spare(''));
+  for (const [extra, interfaces] of [['', ' shutdown\n'], ['', ' mtu 1400\n'], ['mtu dmz 1400\n', ''], ['route dmz 192.0.2.9 255.255.255.255 10.0.2.9\n', ''],
+    ['access-group TOBOX in interface dmz control-plane\n', ''], ['crypto ikev2 enable dmz\n', '']]) {
+    assert.notEqual(key(extra, spare(interfaces)), base, extra + interfaces);
+  }
+  assert.equal(key(`object network H
+ host 10.0.2.9
+object-group network G
+ network-object host 10.0.2.9
+access-list OUT extended deny ip object H object-group G
+nat (inside,outside) source dynamic H interface
+hostname other
+username x password y
+logging enable
+`, spare(' description ospf area 9\n')), base);
+});
+
+test('two nat lines for one object: the later one is read and the other is reported', () => {
+  const twice = `object network S
+ host 10.0.0.5
+ nat (inside,outside) static 192.0.2.8
+ nat (inside,outside) static 192.0.2.9`;
+  const blocks = twice.replace(' nat (inside,outside) static 192.0.2.9', 'object network S\n nat (inside,outside) static 192.0.2.9');
+  for (const text of [twice, blocks]) {
+    const firewall = readAsa(config(text));
+    assert.deepEqual(firewall.snat.map((rule) => formatIp({ family: 4, value: rule.to.map[0].toLow })), ['192.0.2.9']);
+    assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]), [['nat', 'nat (inside,outside) static 192.0.2.8']]);
+  }
+});
+
+test('config text never ends in "bad model"', () => {
+  const odd = [
+    'interface GigabitEthernet0/3\n nameif inside\n security-level 100',
+    'access-list A extended permit tcp any any range 80 70\naccess-group A in interface inside',
+    'object network S\n host 10.0.0.5\n nat (inside,outside) static 192.0.2.8 service ip 1 2',
+    'route outside 10.9.0.0 255.255.0.0 192.0.2.254 ' + '9'.repeat(400),
+  ];
+  for (const extra of odd) {
+    const firewall = readAsa(config(extra));
+    const reported = firewall.notUnderstood.length + firewall.stages[0].rules.filter((rule) => rule.unread.length).length;
+    assert.ok(reported > 0, extra);
+  }
+  const lines = office.split('\n');
+  lines.forEach((_, i) => {
+    for (const changed of [lines.toSpliced(i, 1), lines.toSpliced(i, 0, lines[i])]) {
+      try {
+        readAsa(changed.join('\n'));
+      } catch (error) {
+        assert.ok(error instanceof ReaderError, `line ${i + 1}: ${error.message}`);
+      }
+    }
+  });
+});
+
+test('an interface without IPv6 configured: whether it takes IPv6 packets is not settled', () => {
+  const firewall = readAsa(config('', `${dmz} ipv6 enable
+`));
+  assert.deepEqual(firewall.links.map((link) => [link.name, link.carries]), [['outside', { 6: null }], ['inside', { 6: null }], ['dmz', undefined]]);
+  assert.deepEqual(readAsa(office).links.map((link) => link.carries?.[6]), [undefined, undefined, null, null, null]);
+});
+
+test('conditions that are true for some traffic and not other traffic are marked real', () => {
+  const rule = (time) => rulesOf(config(`time-range T
+${time.map((each) => ` ${each}`).join('\n')}
+object network SITE
+ fqdn updates.example.com
+access-list A extended permit tcp user LOCAL\\alex any object SITE eq 443 time-range T
+access-group A in interface inside`))[0].match;
+  const real = (time) => rule(time).conditions.flat().map((each) => each.real ?? false);
+  assert.equal(rule(['periodic daily 9:00 to 17:00']).destination.conditions[0].real, true);
+  assert.deepEqual(real(['periodic daily 9:00 to 17:00']), [true, true]);
+  assert.deepEqual(real(['periodic monday 8:00 to friday 17:00']), [true, true]);
+  assert.deepEqual(real(['absolute start 09:00 24 December 2026 end 09:00 25 December 2026']), [true, false]);
+  assert.deepEqual(real(['absolute end 09:00 25 December 2026', 'periodic daily 9:00 to 17:00']), [true, false]);
+  const vpn = rulesOf(config('crypto map M interface outside\naccess-list A extended deny ip any any\naccess-group A in interface outside'));
+  assert.equal(vpn[0].match.conditions[0][0].real, undefined);
+});
+
+test('a route or NAT rule with an unknown option is kept and reported', () => {
+  const route = readAsa(config('route outside 10.9.0.0 255.255.0.0 192.0.2.254 1 wobble'));
+  assert.deepEqual(route.routes.map((each) => each.nextHop), ['192.0.2.254']);
+  assert.deepEqual(route.notUnderstood.map((each) => each.scope), ['routes']);
+  for (const text of [
+    'nat (inside,outside) source static any any wobble',
+    'nat (inside,outside) after-auto source dynamic any interface wobble 7',
+    'object network S\n host 10.0.0.5\n nat (inside,outside) static 192.0.2.9 wobble',
+  ]) {
+    const firewall = readAsa(config(text));
+    assert.equal(firewall.snat.length, 1, text);
+    assert.deepEqual(firewall.notUnderstood.map((each) => each.scope), ['nat'], text);
+  }
+});
+
+test('an unknown line under an object keeps its NAT rules; access list entries that use it are unread', () => {
+  const firewall = readAsa(config(`object network S
+ wobble
+ host 10.0.0.5
+ nat (inside,outside) static 192.0.2.9
+object network M
+ host 192.0.2.8
+ wobble
+object service P
+ service tcp destination eq 80
+ wobble
+nat (inside,outside) source static any any destination static M S service P P
+access-list A extended permit ip object S any
+access-group A in interface inside`));
+  assert.deepEqual(firewall.snat.map((rule) => rule.name), ['manual nat 1', 'manual nat 1 (reverse)', 'object nat S']);
+  assert.equal(firewall.stages[0].rules[0].unread.length, 1);
+  assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]).sort(), [['nat', 'object M: wobble'], ['nat', 'object P: wobble'], ['nat', 'object S: wobble']]);
+});
+
+test('an unknown line under an object whose only NAT rule is inactive is not reported', () => {
+  const firewall = readAsa(config(`object network S
+ host 10.0.0.5
+ wobble
+ nat (inside,outside) static 192.0.2.9 inactive`));
+  assert.deepEqual(firewall.notUnderstood, []);
 });
