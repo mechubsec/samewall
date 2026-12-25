@@ -53,7 +53,7 @@ function readAny(text, vendor) {
 }
 
 /** How many config statements a list of model rules came from: one rule may be read as several. */
-const distinct = (rules) => new Set(rules.map((rule) => rule.lines[0])).size;
+const distinct = (rules) => new Set(rules.filter((rule) => rule.lines.length).map((rule) => rule.lines[0])).size;
 
 console.log('Counts: rules and NAT rules, theirs / ours. Objects cannot be compared: our model holds resolved values only.');
 for (const sample of [...theirSamples, ...ourSamples]) {
