@@ -17,6 +17,11 @@ What the reader does not judge, or judges on weaker evidence. None of it has bee
 - `apply-groups` with a group that holds more than system, SNMP, chassis or management port settings. Paste the output with `| display inheritance` instead.
 - `next-table`, several next hops of equal preference, and a next hop that is not on a connected network.
 
+## Routing instances
+
+One instance is compared at a time. A policy, NAT rule set or route-sharing statement that joins it to another is listed as not
+understood, and counts only when it differs between the two configs. Policies wholly in other instances are listed as not compared.
+
 ## Assumptions
 
 - An IPsec tunnel with a traffic selector is taken to be up, so the route to its `remote-ip` exists. A selector for

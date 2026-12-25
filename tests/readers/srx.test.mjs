@@ -231,7 +231,7 @@ test('statements outside rules that are not understood are listed with their sco
   const scopes = (text) => small(text).notUnderstood.map((each) => each.scope);
   assert.deepEqual(scopes('set interfaces ge-0/0/1 unit 0 family inet shiny'), ['links']);
   assert.deepEqual(scopes('set security zones security-zone trust shiny'), ['links']);
-  assert.deepEqual(scopes('set routing-options static route 10.5.0.0/16 next-table other.inet.0'), ['routes', 'routes']);
+  assert.deepEqual(scopes('set routing-options static route 10.5.0.0/16 next-table other.inet.0'), ['routes', 'routes', 'routes']);
   assert.deepEqual(scopes('set routing-options static route 10.5.0.0/16 next-hop 192.0.2.99'), ['routes']);
   assert.deepEqual(scopes('set security nat shiny'), ['nat']);
   assert.deepEqual(scopes('set security shiny on'), ['policy']);
@@ -503,4 +503,67 @@ ${policy('p', '', 'source-address A destination-address any application any')}`)
 test('a schedule says that the clock is not compared', () => {
   const firewall = small(`set system time-zone Europe/Oslo\nset schedulers scheduler s daily all-day\n${policy('p', 'scheduler-name s')}`);
   assert.deepEqual(firewall.notCompared, [{ what: 'the clock and time zone, which decide when schedules apply', lines: [6] }]);
+});
+
+// ---------------------------------------------------------------- device check, fix round 2
+
+// The LAN is in the main instance, the WAN and a lab network are in routers of their own.
+const SPLIT = `set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.2/29
+set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24
+set interfaces ge-0/0/2 unit 0 family inet address 10.0.2.1/24
+set routing-instances wan instance-type virtual-router
+set routing-instances wan interface ge-0/0/0.0
+set routing-instances lab instance-type virtual-router
+set routing-instances lab interface ge-0/0/2.0
+set security zones security-zone untrust interfaces ge-0/0/0.0
+set security zones security-zone trust interfaces ge-0/0/1.0
+set security zones security-zone lab interfaces ge-0/0/2.0
+set security address-book global address lan 10.0.1.0/24
+`;
+const split = (more, context = 'default') => read(SPLIT + more, { context });
+const keys = (firewall, scope = 'policy') => firewall.notUnderstood.filter((each) => each.scope === scope).map((each) => each.key).sort();
+const rulePair = (name, action, from, to, match = 'source-address any destination-address any application any') => {
+  const head = `set security policies from-zone ${from} to-zone ${to} policy ${name}`;
+  return `${head} match ${match}\n${head} then ${action}\n`;
+};
+
+test('a policy to a zone in another routing instance is not lost', () => {
+  for (const context of ['default', 'wan']) {
+    const permit = split(rulePair('out', 'permit', 'trust', 'untrust'), context);
+    const deny = split(rulePair('out', 'deny', 'trust', 'untrust'), context);
+    assert.equal(keys(permit).length, 1, context);
+    assert.notDeepEqual(keys(permit), keys(deny), context);
+    assert.deepEqual(keys(permit), keys(split(rulePair('out', 'permit', 'trust', 'untrust'), context)));
+    assert.match(permit.notUnderstood[0].text, /out.*routing instance/);
+  }
+  // Order among such policies is part of what they mean.
+  const two = (first, second) => keys(split(rulePair(first, first === 'a' ? 'permit' : 'deny', 'trust', 'untrust') + rulePair(second, second === 'a' ? 'permit' : 'deny', 'trust', 'untrust')));
+  assert.notDeepEqual(two('a', 'b'), two('b', 'a'));
+  // What the policy names is in the key.
+  const named = rulePair('out', 'permit', 'trust', 'untrust', 'source-address lan destination-address any application any');
+  assert.notDeepEqual(keys(split(named)), keys(split(`${named}set security address-book global address lan 10.0.3.0/24\n`)));
+  // A global rule for every zone crosses too, and so does a default permit.
+  assert.equal(keys(split('set security policies global policy g match source-address any destination-address any application any\nset security policies global policy g then deny\n')).length, 1);
+  assert.equal(keys(split('set security policies default-policy permit-all\n')).length, 1);
+});
+
+test('a policy wholly in another instance is named as not compared, once for each instance', () => {
+  const firewall = split(rulePair('a', 'permit', 'lab', 'lab') + rulePair('b', 'deny', 'lab', 'lab'));
+  assert.deepEqual(keys(firewall), []);
+  assert.deepEqual(firewall.notCompared, [{ what: 'routing instance lab, compare it on its own', lines: [12, 13, 14, 15] }]);
+});
+
+test('NAT rule sets and route leaking between instances are not lost', () => {
+  const nat = (action) => `set security nat source rule-set s from zone trust
+set security nat source rule-set s to zone untrust
+set security nat source rule-set s rule r match source-address 0.0.0.0/0
+set security nat source rule-set s rule r then source-nat ${action}
+`;
+  assert.equal(keys(split(nat('off')), 'nat').length, 1);
+  assert.notDeepEqual(keys(split(nat('off')), 'nat'), keys(split(nat('interface')), 'nat'));
+  assert.deepEqual(keys(split(nat('off'), 'lab'), 'nat'), []);
+  for (const leak of ['set routing-options static route 10.7.0.0/16 next-table wan.inet.0', 'set routing-options rib-groups g import-rib [ inet.0 wan.inet.0 ]',
+    'set routing-options instance-import from-wan', 'set routing-instances wan routing-options interface-routes rib-group inet g']) {
+    assert.ok(keys(split(`${leak}\n`), 'routes').length > 0, leak);
+  }
 });

@@ -805,10 +805,14 @@ const harmlessGroup = (groups, name) => {
     || (tokens[2] === 'interfaces' && MANAGEMENT_PORT.test(tokens[3] ?? '')));
 };
 
+/** Statements that carry routes from one routing table to another. */
+const LEAKS = words('next-table rib-group rib-groups instance-import instance-export import-rib');
+
 function addStatement(context, tokens, groups) {
   const { model, line } = context;
   const [top, ...rest] = tokens;
   if (top === 'groups') return;
+  if (['routing-options', 'routing-instances', 'protocols'].includes(top) && tokens.some((word) => LEAKS.has(word))) lost(context, 'routes');
   if (directive(tokens, 'apply-groups') || directive(tokens, 'apply-groups-except')) {
     if (!harmlessGroup(groups, tokens.at(-1))) lost(context, 'policy');
     return;
@@ -892,6 +896,69 @@ function scheduleCondition(state, name, body, lines) {
 }
 
 // ---------------------------------------------------------------- build
+
+/** The routing instances that the interfaces of a list of {type, name} are in; every one of them for no list. */
+function instancesOf({ model }, entries) {
+  const at = (name) => model.instanceOf.get(name) ?? 'default';
+  const zoned = [...model.zones.values()].flatMap((zone) => [...zone.interfaces.keys()]).filter((name) => !MANAGEMENT_PORT.test(name));
+  if (!entries.length) return new Set(zoned.map(at));
+  return new Set(entries.flatMap(({ type, name }) => {
+    if (type === 'interface') return [at(name)];
+    if (type === 'routing-instance') return [instanceName(name)];
+    return [...(model.zones.get(name)?.interfaces.keys() ?? [])].map(at);
+  }));
+}
+
+/**
+ * One instance is read at a time, so what joins it to another, or lies wholly in others, must not just vanish.
+ * `from` and `to` are the instances at each end; `place` says where the statement sits and all it holds.
+ */
+function acrossInstances(state, { from, to, lines, what, place, scope }) {
+  const all = new Set([...from, ...to]);
+  if (!from.size || !to.size || (all.size === 1 && all.has(state.instance))) return;
+  if (all.has(state.instance)) {
+    state.firewall.notUnderstood.push({ ...state.unread({ line: lines[0], text: `${what} joins routing instance ${state.instance} to another` }, place), scope });
+    return;
+  }
+  for (const instance of all) {
+    const seen = entry(state.elsewhere, instance, () => new Set());
+    for (const line of lines) seen.add(line);
+  }
+}
+
+/** Every policy and NAT rule set, held against the routing instances of the links it names. */
+function checkInstances(state) {
+  const { model } = state;
+  const zones = (names) => names.filter((name) => name !== 'any' && name !== 'junos-host').map((name) => ({ type: 'zone', name }));
+  const policy = (name, raw, from, to, position) => acrossInstances(state, {
+    from: instancesOf(state, from), to: instancesOf(state, to), lines: raw.lines, what: `policy ${name}`, scope: 'policy',
+    // Which of two such policies comes first matters, so the position is part of the place.
+    place: `${position}\n${name}\n${raw.texts.join('\n')}`,
+  });
+  for (const { from, to, rules } of model.pairs.values()) {
+    [...rules].forEach(([name, raw], position) => policy(name, raw, zones([from]), zones([to]), `${from} ${to} ${position}`));
+  }
+  [...model.global].forEach(([name, raw], position) => policy(name, raw,
+    zones([...(raw.match.get('from-zone') ?? [])]), zones([...(raw.match.get('to-zone') ?? [])]), `global ${position}`));
+  if (model.defaultAction === 'permit') {
+    const everywhere = instancesOf(state, []);
+    acrossInstances(state, { from: everywhere, to: everywhere, lines: [1], what: 'the default permit', scope: 'policy', place: 'default-policy permit-all' });
+  }
+  for (const [kind, { ruleSets }] of Object.entries(model.nat)) {
+    for (const set of ruleSets.values()) {
+      const rules = [...set.rules.values()];
+      if (!rules.length || !set.from.length) continue;
+      acrossInstances(state, {
+        // Without "to" (static NAT also works backwards) the other end may be anywhere.
+        from: instancesOf(state, set.from), to: instancesOf(state, set.to), lines: rules.flatMap((rule) => rule.lines),
+        what: `${kind} NAT rule set ${set.name}`, scope: 'nat', place: [kind, set.name, ...set.texts, ...rules.flatMap((rule) => rule.texts)].join('\n'),
+      });
+    }
+  }
+  for (const [instance, lines] of state.elsewhere) {
+    state.firewall.notCompared.push({ what: `routing instance ${instance}, compare it on its own`, lines: [...lines].sort((a, b) => a - b) });
+  }
+}
 
 /** Two FNV-1a lanes: a short stand-in for a long text, and it works in a browser too. */
 function hash(text) {
@@ -1468,7 +1535,7 @@ export function readSrx(text, { context } = {}) {
   const unread = unreadMaker(statements);
   const digest = (start) => hash(statements.filter((each) => each.tokens.join(' ').startsWith(start)).map((each) => each.tokens.join(' ')).sort().join('\n'));
   const state = {
-    model, firewall, unread, instance, links: [], everything: statements.map((each) => each.tokens.join(' ')).join('\n'),
+    model, firewall, unread, instance, links: [], elsewhere: new Map(), everything: statements.map((each) => each.tokens.join(' ')).join('\n'),
     feedDefinitions: digest('security dynamic-address'),
     categoryDefinitions: `${digest('security utm')}:${digest('security content-security')}`,
     profileDefinitions: digest('services user-identification'),
@@ -1483,6 +1550,7 @@ export function readSrx(text, { context } = {}) {
   buildLinks(state);
   buildRoutes(state);
   buildSelectorRoutes(state);
+  checkInstances(state);
   state.forwardsV6 = model.inet6 !== 'drop' && firewall.links.some((link) => link.addresses.some((each) => each.family === 6));
   buildNat(state);
   // The model cannot say "translates to something unknown", so an unread NAT rule also blocks "same" from outside.
