@@ -305,7 +305,7 @@ const newModel = () => ({
   pairs: new Map(), global: new Map(), defaultAction: 'drop',
   applications: new Map(), applicationSets: new Map(), schedulers: new Map(), feeds: new Set(),
   nat: { source: newNat(), destination: newNat(), static: newNat() }, proxyArp: new Set(),
-  routes: [], vpns: new Map(), scheduleLines: [], timeZoneLines: [], instanceOf: new Map(), dynamic: [], steering: [], notCompared: new Map(),
+  routes: [], vpns: new Map(), scheduleLines: [], timeZoneLines: [], instanceOf: new Map(), dynamic: [], dynamicLines: [], steering: [], notCompared: new Map(),
   inet6: null, inet6Lines: [],
 });
 
@@ -313,6 +313,11 @@ const newModel = () => ({
 const lost = (context, scope) => context.model.outside.push({
   line: context.line, text: context.unexpanded ? `${context.text} ${ADVICE}` : context.text, place: context.tokens.join(' '), scope,
 });
+/** Something in this statement makes the firewall learn routes. */
+const learns = (context, why) => {
+  context.model.dynamic.push(why);
+  context.model.dynamicLines.push(context.line);
+};
 const spoil = (context, object) => object.broken.push({ line: context.line, text: context.text });
 const note = (context, what) => entry(context.model.notCompared, what, () => new Set()).add(context.line);
 
@@ -333,7 +338,7 @@ function addInterface(context, tokens) {
   const port = entry(model.interfaces, name, () => ({ addresses: [], families: new Set(), filters: [], dynamic: false, bridged: false, lines: [] }));
   port.lines.push(line);
   if (key === undefined) return;
-  if (key === 'pppoe-options') { port.dynamic = true; model.dynamic.push('PPPoE'); return; }
+  if (key === 'pppoe-options') { port.dynamic = true; learns(context, 'PPPoE'); return; }
   if (key !== 'family') {
     if (!UNIT_IGNORED.has(key)) lost(context, 'links');
     return;
@@ -347,7 +352,7 @@ function addInterface(context, tokens) {
   port.families.add(family);
   if (option === undefined || FAMILY_IGNORED.has(option)) return;
   if (option === 'targeted-broadcast') return lost(context, 'links');
-  if (NEGOTIATED.has(option)) { port.dynamic = true; model.dynamic.push('DHCP or a negotiated address'); return; }
+  if (NEGOTIATED.has(option)) { port.dynamic = true; learns(context, 'DHCP or a negotiated address'); return; }
   if (option === 'policer') return note(context, 'QoS (policers)');
   if (option === 'rpf-check') return note(context, 'reverse-path (anti-spoofing) checks');
   if (option === 'filter') {
@@ -594,12 +599,19 @@ function addNatThen(context, kind, rule, tokens) {
   if (action !== `${kind}-nat`) return spoil(context, rule);
   if (what === undefined) return;
   if (kind !== 'static') {
-    if (what === 'off') return set('off');
+    if (what === 'off') {
+      if (value !== undefined) spoil(context, rule);
+      return set('off');
+    }
     if (tokens.includes('any-remote-host')) note(context, 'sessions that persistent NAT lets in from outside');
     // persistent-nat only adds state for later sessions; the policy still decides them.
     const extra = value === 'persistent-nat' ? value : more[0];
-    if (kind === 'source' && what === 'interface' && (value === undefined || value === 'persistent-nat')) return set('interface');
-    if (what !== 'pool' || value === undefined || (extra !== undefined && extra !== 'persistent-nat') || (then.pool && then.pool !== value)) return spoil(context, rule);
+    if (kind === 'source' && what === 'interface') {
+      if (value !== undefined && value !== 'persistent-nat') spoil(context, rule);
+      return set('interface');
+    }
+    if (what !== 'pool' || value === undefined || (then.pool && then.pool !== value)) return spoil(context, rule);
+    if (extra !== undefined && extra !== 'persistent-nat') spoil(context, rule);
     then.pool = value;
     return set('pool');
   }
@@ -616,7 +628,7 @@ function addNatThen(context, kind, rule, tokens) {
       at = range[1];
     } else if (what === 'prefix-name' && !then.name) then.name = word;
     else if (what === 'prefix' && !then.prefix && parsePrefix(word)) then.prefix = parsePrefix(word);
-    else return spoil(context, rule);
+    else spoil(context, rule);
   }
 }
 
@@ -668,7 +680,8 @@ function addNat(context, tokens) {
   if (key === 'description' || key === undefined) return;
   if (key === 'from' || key === 'to') {
     const [type, value, extra] = args;
-    if (extra !== undefined || !['interface', 'zone', 'routing-instance'].includes(type) || value === undefined || (key === 'to' && kind !== 'source')) return lost(context, 'nat');
+    if (!['interface', 'zone', 'routing-instance'].includes(type) || value === undefined || (key === 'to' && kind !== 'source')) return lost(context, 'nat');
+    if (extra !== undefined) lost(context, 'nat');
     ruleSet[key].push({ type, name: type === 'interface' ? unitName(value) : value, line });
     ruleSet.texts.push(context.tokens.join(' '));
     return;
@@ -743,6 +756,8 @@ function addRoute(context, instance, family, tokens) {
   target.said.push(context.tokens.join(' '));
   const hop = (name) => entry(target.hops, name, () => ({ preference: null, via: null }));
   let at = 0;
+  // An option that is not known is reported; what else the statement says is still read.
+  let known = true;
   while (at < rest.length) {
     const key = rest[at++];
     if (ROUTE_FLAGS.has(key)) continue;
@@ -756,10 +771,11 @@ function addRoute(context, instance, family, tokens) {
         const [option, value] = [rest[at++], rest[at++]];
         if (option === 'preference' && /^\d+$/.test(value)) qualified.preference = Number(value);
         else if (option === 'interface' && value !== undefined) qualified.via = unitName(value);
-        else if (option !== 'metric') return lost(context, 'routes');
+        else if (option !== 'metric') known = false;
       }
-    } else return lost(context, 'routes');
+    } else known = false;
   }
+  if (!known) lost(context, 'routes');
 }
 
 function addRouting(context, instance, tokens) {
@@ -775,7 +791,7 @@ function addRouting(context, instance, tokens) {
     if (named && section === 'static' && route === 'route') return addRoute(context, named[1] ?? instance, named[2], body);
   }
   if (first === 'interface-routes' || first === 'rib-groups' || first === 'instance-import') {
-    context.model.dynamic.push('routes shared between routing tables');
+    learns(context, 'routes shared between routing tables');
     return;
   }
   lost(context, 'routes');
@@ -783,7 +799,7 @@ function addRouting(context, instance, tokens) {
 
 function addProtocols(context, tokens) {
   if (!DYNAMIC_PROTOCOLS.has(tokens[0])) return;
-  context.model.dynamic.push(tokens[0].toUpperCase());
+  learns(context, tokens[0].toUpperCase());
   note(context, 'routes learned by a protocol');
 }
 
@@ -795,7 +811,7 @@ function addInstance(context, tokens) {
   if (key === 'routing-options') return addRouting(context, name, rest);
   if (key === 'forwarding-options') return addForwardingOptions(context, rest);
   if (key === 'protocols') return addProtocols(context, rest);
-  if (key === 'vrf-target' || key === 'vrf-import') { model.dynamic.push('VRF route import'); return; }
+  if (key === 'vrf-target' || key === 'vrf-import') { learns(context, 'VRF route import'); return; }
   if (key === 'instance-type') {
     if (!['virtual-router', 'vrf', 'forwarding', 'no-forwarding'].includes(rest[0])) lost(context, 'routes');
     return;
@@ -2020,7 +2036,8 @@ export function readSrx(text, { context } = {}) {
 
   const dynamic = [...new Set(model.dynamic)];
   const learnedKey = dynamic.length ? `srx:${hash(canonical(learningStatements(statements)))}` : '';
-  firewall.learnsRoutes = { yes: dynamic.length > 0, why: dynamic.join(', '), key: learnedKey };
+  const learnedLines = [...new Set(model.dynamicLines)].sort((a, b) => a - b);
+  firewall.learnsRoutes = { yes: dynamic.length > 0, why: dynamic.join(', '), key: learnedKey, lines: learnedLines };
   if (model.steering.length) {
     firewall.steersTraffic = {
       yes: true, why: 'filter-based or application-based forwarding', lines: model.steering.map((each) => each.line),
