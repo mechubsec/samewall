@@ -155,6 +155,7 @@ function compareFamily(context, family, maxNodes, onProgress) {
   const drops = { left: where('left', isDrop), right: where('right', isDrop) };
 
   if (and(or(forwards.left, forwards.right), domain) !== EMPTY) context.passes = true;
+  if (and(or(and(a.shared, forwards.left), and(b.shared, forwards.right)), domain) !== EMPTY) context.shared = true;
 
   // Whose egress is unknown, and whether both sides leave it unknown for the same reason.
   const unknown = { left: new Map(a.egressUnknown.map((each) => [each.key, each.set])), right: new Map(b.egressUnknown.map((each) => [each.key, each.set])) };
@@ -1055,17 +1056,7 @@ function blockersOf(context, left, right, map) {
   }
 
   // Equal routes to one link leave the egress known, so no reason carries how they share the traffic.
-  const hopsShared = (firewall) => {
-    const hops = new Map();
-    for (const { prefix, preference, out, nextHop } of firewall.routes) {
-      const key = `${prefix.family} ${prefix.value}/${prefix.length} ${preference} ${out}`;
-      hops.set(key, (hops.get(key) ?? new Set()).add(nextHop));
-    }
-    return [...hops.values()].some((each) => each.size > 1);
-  };
-  if ((left.tieKey ?? '') !== (right.tieKey ?? '') && (hopsShared(left) || hopsShared(right))) {
-    blockers.push('the two sides share traffic over equal routes to one link differently');
-  }
+  if (context.shared && (left.tieKey ?? '') !== (right.tieKey ?? '')) blockers.push('the two sides share traffic over equal routes to one link differently');
 
   // A statement outside any rule, or an unread NAT rule, needs an equal and shared partner on the other side.
   const matched = []; // the old side's entries that have one

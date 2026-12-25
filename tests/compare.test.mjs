@@ -1024,3 +1024,26 @@ test('across vendors the report always says that ports and VLANs were not compar
   assert.deepEqual(entries({}, { ...hung('vlan 20', 20, 4), vendor: 'asa' }), [['right', [4]]]);
   assert.deepEqual(entries({}, {}), []);
 });
+
+const tiedOnOneLink = 'the two sides share traffic over equal routes to one link differently';
+const retied = (routes, extra = {}) => compare({ routes, tieKey: 'srx weights 1 1', ...extra }, { routes, tieKey: 'srx weights 1 9', ...extra });
+
+test('false same: two spellings of one prefix share traffic', () => {
+  const report = retied([route('0.0.0.0/0', 'wan', '203.0.113.1'), route('0.0.0.1/0', 'wan', '203.0.113.4')]);
+  assert.deepEqual([report.verdict, report.blockers], ['cannot-tell', [tiedOnOneLink]]);
+});
+
+test('false same: a static route that ties with a connected one shares traffic', () => {
+  const report = retied([route('0.0.0.0/0', 'wan', '203.0.113.1'), route('203.0.113.0/29', 'wan', '203.0.113.4', 0)]);
+  assert.deepEqual([report.verdict, report.blockers], ['cannot-tell', [tiedOnOneLink]]);
+});
+
+test('equal routes that carry nothing do not count, however they share', () => {
+  const first = route('0.0.0.0/0', 'wan', '203.0.113.1');
+  assert.equal(retied([first, route('0.0.0.0/0', 'wan', '203.0.113.3', 5), route('0.0.0.0/0', 'wan', '203.0.113.4', 5)]).verdict, 'same');
+  const links = [...LINKS(), link('spare', '10.1.30.1/24', { enabled: false })];
+  assert.equal(retied([first, route('198.51.100.0/24', 'spare', '10.1.30.2'), route('198.51.100.0/24', 'spare', '10.1.30.3')], { links }).verdict, 'same');
+  // Shared, but only towards a prefix that no rule lets anything through to.
+  const rules = [web({ destination: addresses('198.51.100.0/24') })];
+  assert.equal(retied([first, route('192.0.2.0/24', 'wan', '203.0.113.3'), route('192.0.2.0/24', 'wan', '203.0.113.4')], { rules }).verdict, 'same');
+});
