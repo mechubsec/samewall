@@ -55,6 +55,21 @@ function statements(text) {
 
 const newNode = (line) => ({ line, end: line, props: new Map(), children: new Map(), entries: new Map(), extra: [], body: [] });
 
+/** Apply "delete", "purge" or "move" to a table, as the CLI would. */
+function editTable(table, verb, [id, where, other], statement) {
+  const refuse = () => new ReaderError(`Line ${statement.line}: "${statement.text}" names an entry that is not in the config before it.`);
+  if (verb === 'purge') table.entries.clear();
+  else if (verb === 'delete') {
+    if (!table.entries.delete(id)) throw refuse();
+  } else {
+    if (!table.entries.has(id) || !table.entries.has(other) || id === other || !['before', 'after'].includes(where)) throw refuse();
+    const moved = table.entries.get(id);
+    const order = [...table.entries].filter(([key]) => key !== id);
+    order.splice(order.findIndex(([key]) => key === other) + (where === 'after' ? 1 : 0), 0, [id, moved]);
+    table.entries = new Map(order);
+  }
+}
+
 function parseTree(text) {
   const root = newNode(1);
   const stack = [{ node: root, type: 'root' }];
@@ -83,6 +98,8 @@ function parseTree(text) {
     else if (verb === 'end') {
       if (top.type === 'edit') close();
       close();
+    } else if (top.type === 'config' && ['delete', 'purge', 'move'].includes(verb)) {
+      editTable(top.node, verb, rest, statement);
     } else {
       if ((verb === 'set' || verb === 'unset') && rest.length) {
         const [key, ...values] = rest;
@@ -108,7 +125,8 @@ function strangers(node, known, knownChildren = []) {
   const found = [...node.props.values()].filter((prop) => !known.has(prop.key));
   found.push(...node.extra);
   for (const [name, child] of node.children) {
-    if (!knownChildren.includes(name)) found.push({ line: child.line, text: `config ${name}` });
+    const empty = !child.entries.size && !child.props.size && !child.extra.length && !child.children.size;
+    if (!empty && !knownChildren.includes(name)) found.push({ line: child.line, text: `config ${name}` });
   }
   return found;
 }
@@ -229,6 +247,227 @@ const ADDRESS_FIELDS = new Map([
 
 const PORT_FORWARD_PROTOCOLS = new Map([['tcp', 6], ['udp', 17], ['sctp', 132], ['icmp', 1]]);
 
+// ---- documented defaults ----
+
+const defaults = (empty, pairs) => new Map([
+  ...[...words(empty)].map((key) => [key, '']),
+  ...pairs.split('|').map((pair) => pair.trim()).filter(Boolean).map((pair) => [pair.slice(0, pair.indexOf('=')), pair.slice(pair.indexOf('=') + 1)]),
+]);
+
+// From the FortiOS 7.4.4 CLI reference. A statement at its default is what a backup leaves out.
+// match-vip is not listed: its default changes between releases.
+const DEFAULTS = new Map([
+  ['firewall policy', defaults(`
+    application-list auth-cert auth-redirect-addr av-profile casb-profile cifs-profile comments custom-log-fields
+    decrypted-traffic-mirror diameter-filter-profile diffservcode-forward diffservcode-rev dlp-profile
+    dnsfilter-profile dstaddr dstaddr6 dstintf emailfilter-profile file-filter-profile fsso-agent-for-ntlm fsso-groups
+    groups icap-profile identity-based-route internet-service-custom internet-service-custom-group
+    internet-service-group internet-service-name internet-service-src-custom internet-service-src-custom-group
+    internet-service-src-group internet-service-src-name internet-service6-custom internet-service6-custom-group
+    internet-service6-group internet-service6-name internet-service6-src-custom internet-service6-src-custom-group
+    internet-service6-src-group internet-service6-src-name ips-sensor ips-voip-filter network-service-dynamic
+    network-service-src-dynamic ntlm-enabled-browsers pcp-poolname per-ip-shaper policy-expiry-date-utc poolname
+    poolname6 profile-group redirect-url replacemsg-override-group rtp-addr schedule sctp-filter-profile service
+    session-ttl sgt src-vendor-mac srcaddr srcaddr6 srcintf ssh-filter-profile tos tos-mask traffic-shaper
+    traffic-shaper-reverse users videofilter-profile virtual-patch-profile vlan-filter voip-profile vpntunnel
+    waf-profile wanopt-peer wanopt-profile webfilter-profile webproxy-forward-server webproxy-profile ztna-ems-tag
+    ztna-ems-tag-secondary ztna-geo-tag`,
+  `
+    action=deny | anti-replay=enable | auth-path=disable | auto-asic-offload=enable | block-notification=disable |
+    captive-portal-exempt=disable | capture-packet=disable | delay-tcp-npu-session=disable | diffserv-copy=disable |
+    diffserv-forward=disable | diffserv-reverse=disable | disclaimer=disable | dsri=disable | dstaddr-negate=disable |
+     dynamic-shaping=disable | email-collect=disable | fec=disable |
+    firewall-session-dirty=check-all | fixedport=disable | geoip-anycast=disable | geoip-match=physical-location |
+    http-policy-redirect=disable | inbound=disable | inspection-mode=flow | internet-service=disable |
+    internet-service-negate=disable | internet-service-src=disable | internet-service-src-negate=disable |
+    internet-service6=disable | internet-service6-negate=disable | internet-service6-src=disable |
+    internet-service6-src-negate=disable | ippool=disable | logtraffic=utm | logtraffic-start=disable |
+    match-vip-only=disable | nat=disable | nat46=disable | nat64=disable | natinbound=disable | natip=0.0.0.0 0.0.0.0 |
+    natoutbound=disable | np-acceleration=enable | ntlm=disable | ntlm-guest=disable | outbound=enable |
+    passive-wan-health-measurement=disable | pcp-inbound=disable | pcp-outbound=disable | permit-any-host=disable |
+    permit-stun-host=disable | policy-expiry=disable | policy-expiry-date=0000-00-00 00:00:00 | port-preserve=enable |
+    profile-protocol-options=default | profile-type=single | radius-mac-auth-bypass=disable |
+    reputation-direction=destination | reputation-direction6=destination | reputation-minimum=0 | reputation-minimum6=0 |
+    rtp-nat=disable | schedule-timeout=disable | send-deny-packet=disable | service-negate=disable | sgt-check=disable |
+    srcaddr-negate=disable |  ssh-policy-redirect=disable | ssl-ssh-profile=no-inspection |
+    status=enable | tcp-mss-receiver=0 | tcp-mss-sender=0 | tcp-session-without-syn=disable | timeout-send-rst=disable |
+    tos-negate=disable | utm-status=disable | uuid=00000000-0000-0000-0000-000000000000 | vlan-cos-fwd=255 |
+    vlan-cos-rev=255 | wanopt=disable | wanopt-detection=active | wanopt-passive-opt=default | wccp=disable |
+    webcache=disable | webcache-https=disable | ztna-device-ownership=disable | ztna-policy-redirect=disable |
+    ztna-status=disable | ztna-tags-match-logic=or |`)],
+  ['firewall address', defaults(`
+    associated-interface comment country epg-name filter fqdn fsso-group hw-model hw-vendor interface macaddr name
+    obj-id obj-tag organization os policy-group sdn sdn-tag subnet-name sw-version tag-detection-level tag-type tenant
+    wildcard-fqdn ip category`,
+  `
+    allow-routing=disable | cache-ttl=0 | clearpass-spt=unknown | color=0 | end-ip=0.0.0.0 | fabric-object=disable |
+    node-ip-only=disable | obj-type=ip | route-tag=0 | sdn-addr-type=private | start-ip=0.0.0.0 | sub-type=sdn |
+    subnet=0.0.0.0 0.0.0.0 | type=ipmask | uuid=00000000-0000-0000-0000-000000000000 | wildcard=0.0.0.0 0.0.0.0 |`)],
+  ['firewall service custom', defaults(`
+    app-category application category comment fqdn icmpcode icmptype iprange sctp-portrange session-ttl tcp-portrange
+    udp-portrange`,
+  `
+    app-service-type=disable | check-reset-range=default | color=0 | fabric-object=disable | helper=auto |
+    protocol=TCP/UDP/SCTP | protocol-number=0 | proxy=disable | tcp-halfclose-timer=0 | tcp-halfopen-timer=0 |
+    tcp-rst-timer=0 | tcp-timewait-timer=0 | udp-idle-timer=0 | uuid=00000000-0000-0000-0000-000000000000 |`)],
+  ['firewall vip', defaults(`
+    comment extaddr extintf extip extport gslb-domain-name gslb-hostname http-cookie-domain http-cookie-path
+    http-ip-header-name ipv6-mappedip ipv6-mappedport mapped-addr mappedip mappedport monitor server-type service
+    src-filter srcintf-filter ssl-certificate ssl-hpkp-backup ssl-hpkp-primary ssl-hpkp-report-uri`,
+  `
+    add-nat46-route=enable | arp-reply=enable | color=0 | dns-mapping-ttl=0 | gratuitous-arp-interval=0 |
+    h2-support=enable | h3-support=disable | http-cookie-age=60 | http-cookie-domain-from-host=disable |
+    http-cookie-generation=0 | http-cookie-share=same-ip | http-ip-header=disable | http-multiplex=disable |
+    http-multiplex-max-concurrent-request=0 | http-multiplex-max-request=0 | http-multiplex-ttl=15 |
+    http-redirect=disable | https-cookie-secure=disable | id=0 | ldb-method=static | max-embryonic-connections=1000 |
+    nat-source-vip=disable | nat44=enable | nat46=disable | one-click-gslb-server=disable | outlook-web-access=disable |
+    persistence=none | portforward=disable | portmapping-type=1-to-1 | protocol=tcp | src-vip-filter=disable |
+    ssl-accept-ffdhe-groups=enable | ssl-algorithm=high | ssl-client-fallback=enable | ssl-client-rekey-count=0 |
+    ssl-client-renegotiation=secure | ssl-client-session-state-max=1000 | ssl-client-session-state-timeout=30 |
+    ssl-client-session-state-type=both | ssl-dh-bits=2048 | ssl-hpkp=disable | ssl-hpkp-age=5184000 |
+    ssl-hpkp-include-subdomains=disable | ssl-hsts=disable | ssl-hsts-age=5184000 | ssl-hsts-include-subdomains=disable |
+    ssl-http-location-conversion=disable | ssl-http-match-host=enable | ssl-max-version=tls-1.3 |
+    ssl-min-version=tls-1.1 | ssl-mode=half | ssl-pfs=require | ssl-send-empty-frags=enable |
+    ssl-server-algorithm=client | ssl-server-max-version=client | ssl-server-min-version=client |
+    ssl-server-renegotiation=enable | ssl-server-session-state-max=100 | ssl-server-session-state-timeout=60 |
+    ssl-server-session-state-type=both | status=enable | type=static-nat | uuid=00000000-0000-0000-0000-000000000000 |
+    weblogic-server=disable | websphere-server=disable |`)],
+  ['firewall ippool', defaults('', 'permit-any-host=disable | nat64=disable')],
+  ['router static', defaults('comment device dstaddr internet-service-custom sdwan-zone', `blackhole=disable | bfd=disable |
+    distance=10 | dst=0.0.0.0 0.0.0.0 | dynamic-gateway=disable | gateway=0.0.0.0 | internet-service=0 | link-monitor-exempt=disable |
+    preferred-source=0.0.0.0 | priority=1 | src=0.0.0.0 0.0.0.0 | status=enable | tag=0 | vrf=unspecified | weight=0 | seq-num=0`)],
+  ['router static6', defaults('comment device dstaddr sdwan-zone', `blackhole=disable | bfd=disable | devindex=0 | distance=10 |
+    dst=::/0 | dynamic-gateway=disable | gateway=:: | link-monitor-exempt=disable | priority=1024 | status=enable | vrf=unspecified |
+    weight=0 | seq-num=0`)],
+  ['firewall address6', defaults(`
+    comment country epg-name fqdn macaddr obj-id sdn sdn-tag template tenant ip value category tags`,
+  `
+    cache-ttl=0 | color=0 | end-ip=:: | fabric-object=disable | host=:: | host-type=any | ip6=::/0 | route-tag=0 |
+    start-ip=:: | type=ipprefix | uuid=00000000-0000-0000-0000-000000000000 |`)],
+  ['system interface', defaults(`
+    ac-name aggregate alias allowaccess auth-cert auth-portal-addr description detectserver dhcp-client-identifier
+    dhcp-relay-circuit-id dhcp-relay-interface dhcp-relay-ip eap-ca-cert eap-identity eap-method eap-password
+    eap-user-cert egress-shaping-profile fail-alert-interfaces ike-saml-server ingress-shaping-profile interface
+    lldp-network-policy member mirroring-direction mirroring-port password pptp-password pptp-user redundant-interface
+    replacemsg-override-group security-8021x-master security-exempt-list security-external-logout security-external-web
+    security-groups security-redirect-url service-name switch switch-controller-dynamic switch-controller-nac
+    switch-controller-traffic-policy username vdom wifi-key wifi-passphrase wifi-radius-server wifi-usergroup`,
+  `
+    aggregate-type=physical | algorithm=L4 | ap-discover=enable | arpforward=enable | atm-protocol=none |
+    auth-type=auto | auto-auth-extension-device=disable | bandwidth-measure-time=0 | bfd=global |
+    bfd-desired-min-tx=250 | bfd-detect-mult=3 | bfd-required-min-rx=250 | broadcast-forward=disable |
+    cli-conn-status=0 | color=0 | dedicated-to=none | default-purdue-level=3 | defaultgw=enable | detected-peer-mtu=0 |
+    detectprotocol=ping | device-identification=disable | device-user-identification=enable | devindex=0 |
+    dhcp-broadcast-flag=enable | dhcp-relay-agent-option=enable | dhcp-relay-allow-no-end-option=disable |
+    dhcp-relay-interface-select-method=auto | dhcp-relay-link-selection=0.0.0.0 | dhcp-relay-request-all-server=disable |
+    dhcp-relay-service=disable | dhcp-relay-source-ip=0.0.0.0 | dhcp-relay-type=regular | dhcp-renew-time=0 |
+    dhcp-smart-relay=disable | disc-retry-timeout=1 | distance=5 | dns-server-override=enable |
+    dns-server-protocol=cleartext | drop-fragment=disable | drop-overlapped-fragment=disable | eap-supplicant=disable |
+    egress-cos=disable | estimated-downstream-bandwidth=0 | estimated-upstream-bandwidth=0 | explicit-ftp-proxy=disable |
+    explicit-web-proxy=disable | external=disable | fail-action-on-extender=soft-restart | fail-alert-method=link-down |
+    fail-detect=disable | fail-detect-option=link-down | fortilink=disable | fortilink-backup-link=0 |
+    fortilink-neighbor-detect=fortilink | fortilink-split-interface=enable | forward-domain=0 |
+    forward-error-correction=none | gateway-address=0.0.0.0 | gwaddr=0.0.0.0 | gwdetect=disable | ha-priority=1 |
+    icmp-accept-redirect=enable | icmp-send-redirect=enable | ident-accept=disable | idle-timeout=0 | inbandwidth=0 |
+    ingress-cos=disable | ingress-spillover-threshold=0 | interconnect-profile=default | internal=0 |
+    ip=0.0.0.0 0.0.0.0 | ip-managed-by-fortiipam=inherit-global | ipmac=disable | ips-sniffer-mode=disable |
+    ipunnumbered=0.0.0.0 | l2forward=disable | l2tp-client=disable | lacp-ha-secondary=enable | lacp-mode=active |
+    lacp-speed=slow | lcp-echo-interval=5 | lcp-max-echo-fails=3 | link-up-delay=50 | lldp-reception=vdom |
+    lldp-transmission=vdom | macaddr=00:00:00:00:00:00 | managed-subnetwork-size=256 | management-ip=0.0.0.0 0.0.0.0 |
+    measured-downstream-bandwidth=0 | measured-upstream-bandwidth=0 | min-links=1 | min-links-down=operational |
+    mode=static | monitor-bandwidth=disable | mtu=1500 | mtu-override=disable | mux-type=llc-encaps |
+    ndiscforward=enable | netbios-forward=disable | netflow-sampler=disable | np-qos-profile=0 | outbandwidth=0 |
+    padt-retry-timeout=1 | phy-mode=vdsl | ping-serv-status=0 | poe=enable | polling-interval=20 |
+    port-mirroring=disable | pppoe-unnumbered-negotiate=enable | pptp-auth-type=auto | pptp-client=disable |
+    pptp-server-ip=0.0.0.0 | pptp-timeout=0 | preserve-session-route=disable | priority=1 | priority-override=enable |
+    proxy-captive-portal=disable | pvc-atm-qos=ubr | pvc-chan=0 | pvc-crc=2 | pvc-pcr=0 | pvc-scr=0 | pvc-vlan-id=7 |
+    pvc-vlan-rx-id=7 | pvc-vlan-rx-op=pass-through | pvc-vlan-tx-id=7 | pvc-vlan-tx-op=remove | reachable-time=30000 |
+    remote-ip=0.0.0.0 0.0.0.0 | retransmission=enable | ring-rx=0 | ring-tx=0 | role=undefined | sample-direction=both |
+    sample-rate=2000 | secondary-IP=disable | security-8021x-dynamic-vlan-id=0 | security-8021x-member-mode=switch |
+    security-8021x-mode=default | security-mac-auth-bypass=disable | security-mode=none | sflow-sampler=disable |
+    sfp-dsl=disable | sfp-dsl-adsl-fallback=disable | sfp-dsl-autodetect=enable | sfp-dsl-mac=00:00:00:00:00:00 |
+    snmp-index=0 | speed=auto | spillover-threshold=0 | src-check=enable | status=up | stp=disable | stp-edge=disable |
+    stp-ha-secondary=priority-adjust | stpforward=disable | stpforward-mode=rpl-all-ext-id | subst=disable |
+    substitute-dst-mac=00:00:00:00:00:00 | sw-algorithm=default | swc-first-create=0 | swc-vlan=0 |
+    switch-controller-access-vlan=disable | switch-controller-arp-inspection=disable |
+    switch-controller-dhcp-snooping=disable | switch-controller-dhcp-snooping-option82=disable |
+    switch-controller-dhcp-snooping-verify-mac=disable | switch-controller-feature=none |
+    switch-controller-igmp-snooping=disable | switch-controller-igmp-snooping-fast-leave=disable |
+    switch-controller-igmp-snooping-proxy=disable | switch-controller-iot-scanning=disable |
+    switch-controller-learning-limit=0 | switch-controller-mgmt-vlan=4094 | switch-controller-netflow-collect=disable |
+    switch-controller-offload=disable | switch-controller-offload-gw=disable | switch-controller-offload-ip=0.0.0.0 |
+    switch-controller-rspan-mode=disable | switch-controller-source-ip=outbound | system-id=00:00:00:00:00:00 |
+    system-id-type=auto | tc-mode=ptm | tcp-mss=0 | trunk=disable | trust-ip-1=0.0.0.0 0.0.0.0 |
+    trust-ip-2=0.0.0.0 0.0.0.0 | trust-ip-3=0.0.0.0 0.0.0.0 | trust-ip6-1=::/0 | trust-ip6-2=::/0 | trust-ip6-3=::/0 |
+    type=vlan | vci=35 | vectoring=enable | vindex=0 | vlan-protocol=8021q | vlanforward=disable | vlanid=0 | vpi=0 |
+    vrf=0 | vrrp-virtual-mac=disable | wccp=disable | weight=0 | wifi-5g-threshold=-78 | wifi-acl=deny |
+    wifi-ap-band=any | wifi-auth=PSK | wifi-auto-connect=enable | wifi-auto-save=disable | wifi-broadcast-ssid=enable |
+    wifi-dns-server1=0.0.0.0 | wifi-dns-server2=0.0.0.0 | wifi-encrypt=AES | wifi-fragment-threshold=2346 |
+    wifi-gateway=0.0.0.0 | wifi-keyindex=1 | wifi-mac-filter=disable | wifi-rts-threshold=2346 |
+    wifi-security=wpa-personal | wifi-ssid=fortinet | wins-ip=0.0.0.0 |`)],
+  ['system interface ipv6', defaults(`
+    nd-cert nd-cga-modifier ip6-allowaccess ip6-upstream-interface dhcp6-relay-ip dhcp6-relay-interface-id
+    dhcp6-client-options`,
+  `
+    ip6-mode=static | nd-mode=basic | nd-security-level=0 | nd-timestamp-delta=300 | nd-timestamp-fuzz=1 |
+    ip6-dns-server-override=enable | ip6-address=::/0 | ip6-send-adv=disable | icmp6-send-redirect=enable |
+    ip6-manage-flag=disable | ip6-other-flag=disable | ip6-max-interval=600 | ip6-min-interval=198 | ip6-link-mtu=0 |
+    ra-send-mtu=enable | ip6-reachable-time=0 | ip6-retrans-time=0 | ip6-default-life=1800 | ip6-hop-limit=0 |
+    autoconf=disable | unique-autoconf-addr=disable | interface-identifier=:: | ip6-prefix-mode=dhcp6 |
+    ip6-delegated-prefix-iaid=0 | ip6-subnet=::/0 | dhcp6-relay-service=disable | dhcp6-relay-type=regular |
+    dhcp6-relay-source-interface=disable | dhcp6-relay-source-ip=:: | dhcp6-prefix-delegation=disable |
+    dhcp6-information-request=disable | cli-conn6-status=0 | vrrp-virtual-mac6=disable | vrip6_link_local=:: |`)],
+  ['system settings', defaults(`
+    comments device dhcp-proxy-interface dhcp-server-ip dhcp6-server-ip lan-extension-controller-addr manageip`,
+  `
+    allow-linkdown-path=disable | allow-subnet-overlap=disable | application-bandwidth-tracking=disable |
+    asymroute=disable | asymroute-icmp=disable | asymroute6=disable | asymroute6-icmp=disable |
+    auxiliary-session=disable | bfd=disable | bfd-desired-min-tx=250 | bfd-detect-mult=3 |
+    bfd-dont-enforce-src-port=disable | bfd-required-min-rx=250 | block-land-attack=disable | central-nat=disable |
+    default-app-port-as-service=enable | default-policy-expiry-days=30 | default-voip-alg-mode=proxy-based |
+    deny-tcp-with-icmp=disable | detect-unknown-esp=enable | dhcp-proxy=disable |
+    dhcp-proxy-interface-select-method=auto | discovered-device-timeout=28 | dyn-addr-session-check=disable |
+    ecmp-max-paths=255 | email-portal-check-dns=enable | ext-resource-session-check=disable |
+    firewall-session-dirty=check-all | fqdn-session-check=disable | fw-session-hairpin=disable | gateway=0.0.0.0 |
+    gateway6=:: | h323-direct-model=disable | http-external-dest=fortiweb | ike-dn-format=with-space |
+    ike-policy-route=disable | ike-port=500 | ike-quick-crash-detect=disable | ike-session-resume=disable |
+    ike-tcp-port=4500 | internet-service-app-ctrl-size=32768 | internet-service-database-cache=disable |
+    ip=0.0.0.0 0.0.0.0 | ip6=::/0 | link-down-access=enable | lldp-reception=global | lldp-transmission=global |
+    location-id=0.0.0.0 | mac-ttl=300 | manageip6=::/0 | multicast-forward=enable | multicast-skip-policy=disable |
+    multicast-ttl-notchange=disable | nat46-force-ipv4-packet-forwarding=disable |
+    nat46-generate-ipv6-fragment-header=disable | nat64-force-ipv6-packet-forwarding=enable | ngfw-mode=profile-based |
+    opmode=nat | policy-offload-level=disable | prp-trailer-action=disable | sccp-port=2000 |
+    sctp-session-without-init=disable | ses-denied-traffic=disable | sip-expectation=disable | sip-nat-trace=enable |
+    sip-ssl-port=5061 | sip-tcp-port=5060 | sip-udp-port=5060 | snat-hairpin-traffic=enable | status=enable |
+    strict-src-check=disable | tcp-session-without-syn=disable | utf8-spam-tagging=enable |
+    v4-ecmp-mode=source-ip-based | vdom-type=traffic | vpn-stats-log=ipsec pptp l2tp ssl | vpn-stats-period=600 |
+    wccp-cache-engine=disable |`)],
+]);
+// FortiOS writes an unset address as 0.0.0.0; the reference gives this one as empty.
+DEFAULTS.get('firewall service custom').set('iprange', '0.0.0.0');
+
+/** Forget statements that only say what their absence says. The text stays in the block for its key. */
+function dropDefaults(path, section) {
+  const drop = (name, node) => {
+    const table = DEFAULTS.get(name);
+    for (const [key, prop] of table ? node.props : []) {
+      const written = prop.values.join(' ');
+      if (table.get(key) !== written && !(written === '' && table.has(key))) continue;
+      // An address range needs both ends written.
+      if ((key === 'start-ip' || key === 'end-ip') && value(node, 'type') === 'iprange') continue;
+      node.props.delete(key);
+    }
+  };
+  if (path === 'system settings') return drop(path, section);
+  for (const node of section.entries.values()) {
+    drop(path, node);
+    if (path === 'system interface' && node.children.has('ipv6')) drop('system interface ipv6', node.children.get('ipv6'));
+  }
+}
+
+// Secrets decide nothing about a packet, and a uuid differs on every device.
+const UNKEYED = /^set (password|passwd|psksecret|private-key|secret|uuid)\b/;
+
 // ---- statements in a policy ----
 
 const POLICY_USED = words(`name uuid status srcintf dstintf srcaddr dstaddr srcaddr6 dstaddr6 action schedule service
@@ -244,14 +483,13 @@ const POLICY_NO_EFFECT = words(`comments global-label logtraffic logtraffic-star
   virtual-patch-profile diffserv-forward diffserv-reverse diffservcode-forward diffservcode-rev tcp-mss-sender tcp-mss-receiver
   traffic-shaper traffic-shaper-reverse per-ip-shaper session-ttl vlan-cos-fwd vlan-cos-rev capture-packet auto-asic-offload
   np-acceleration delay-tcp-npu-session timeout-send-rst anti-replay block-notification replacemsg-override-group wanopt
-  webcache webcache-https permit-any-host permit-stun-host passive-wan-health-measurement`);
+  webcache webcache-https passive-wan-health-measurement`);
 
 const PROFILES = ['av-profile', 'webfilter-profile', 'ips-sensor', 'application-list', 'dnsfilter-profile', 'emailfilter-profile',
   'dlp-sensor', 'dlp-profile', 'file-filter-profile', 'waf-profile', 'videofilter-profile', 'profile-group'];
 
-// Switches that change nothing while off, which is their default.
-const POLICY_OFF = words(`nat46 nat64 ztna-status internet-service internet-service-src internet-service6 internet-service6-src
-  internet-service-negate internet-service-src-negate disclaimer email-collect natip-status rtp-nat learning-mode reputation-negate`);
+// Sections that are lists of entries and change what happens to a packet.
+const TABLES = /^(router (static6?|policy6?)|system (interface|zone)|vpn ipsec phase1-interface|firewall (address6?|addrgrp6?|vip6?|vipgrp6?|ippool6?|policy|central-snat-map|service (custom|group)|schedule (recurring|onetime|group)))$/;
 
 // ---- reader ----
 
@@ -277,6 +515,7 @@ export function readFortigate(text, { context } = {}) {
   if (!sections.has('system interface') || !sections.has('firewall policy')) {
     throw new ReaderError('This FortiGate config is not complete: it needs "config system interface" and "config firewall policy".');
   }
+  for (const [path, node] of sections) dropDefaults(path, node);
   const entries = (name) => sections.get(name)?.entries ?? new Map();
   const section = (name) => sections.get(name) ?? newNode(1);
 
@@ -289,7 +528,11 @@ export function readFortigate(text, { context } = {}) {
 
   const firewall = newFirewall('fortigate');
   firewall.name = value(section('system global'), 'hostname');
-  const notUnderstood = (statement, scope, path) => firewall.notUnderstood.push({ ...unreadEntry(statement, `fortigate:${path}:${expand([statement.text])}`), scope });
+  /** A shared key: the statement, the whole block it sits in, and everything they name. */
+  const keyOf = (path, lines) => `fortigate:${path}:${expand(lines)}`;
+  const notUnderstood = (statement, scope, path, block) => {
+    firewall.notUnderstood.push({ ...unreadEntry(statement, keyOf(path, [statement.text, ...(block?.body ?? [])])), scope });
+  };
   const notCompared = (what, lines) => firewall.notCompared.push({ what, lines });
 
   // Text of every named object, so a key changes when anything it names changes. Secrets stay out.
@@ -298,10 +541,10 @@ export function readFortigate(text, { context } = {}) {
     if (path === 'firewall policy') continue;
     for (const [id, entry] of node.entries) {
       if (!definitions.has(id)) definitions.set(id, []);
-      definitions.get(id).push({ path, body: entry.body.filter((line) => !/^set (password|passwd|psksecret|private-key|secret)\b/.test(line)) });
+      definitions.get(id).push({ path, body: entry.body.filter((line) => !UNKEYED.test(line)) });
     }
   }
-  const namesIn = (lines) => lines.flatMap((line) => [...line.matchAll(/"((?:[^"\\]|\\.)*)"|([^\s"]+)/g)].map((match) => match[1] ?? match[2]));
+  const namesIn = (lines) => lines.flatMap((line) => [...line.matchAll(/"((?:[^"\\]|\\.)*)"|([^\s"]+)/g)].map((match) => match[1]?.replace(/\\(.)/g, '$1') ?? match[2]));
   /** The lines, followed by the definition of everything they name, all the way down. */
   const expand = (lines) => {
     const seen = new Set();
@@ -316,7 +559,7 @@ export function readFortigate(text, { context } = {}) {
         queue.push(...namesIn(body));
       }
     }
-    return `${lines.join('; ')} | ${found.sort().join(' | ')}`;
+    return `${lines.filter((line) => !UNKEYED.test(line)).join('; ')} | ${found.sort().join(' | ')}`;
   };
 
   // ---- links ----
@@ -347,7 +590,7 @@ export function readFortigate(text, { context } = {}) {
     link.enabled = value(node, 'status', 'up') !== 'down' && !(node.props.has('vlanid') && parent && value(parent, 'status', 'up') === 'down');
     const address = (parts, statement) => {
       const prefix = prefixOf(parts);
-      if (!prefix) notUnderstood(statement, 'links', `interface ${name}`);
+      if (!prefix) notUnderstood(statement, 'links', `interface ${name}`, node);
       else if (prefix.value !== 0n) link.addresses.push(prefix);
     };
     const mode = value(node, 'mode', 'static');
@@ -365,12 +608,12 @@ export function readFortigate(text, { context } = {}) {
       for (const prefix of ipv6.children.get('ip6-extra-addr')?.entries.keys() ?? []) address([prefix], { line: ipv6.line, text: prefix });
       dynamic6 = value(ipv6, 'ip6-mode', 'static') !== 'static' || value(ipv6, 'autoconf', 'disable') === 'enable';
       if (dynamic6) link.dynamicAddress = true;
-      for (const each of strangers(ipv6, IPV6_KEYS, ['ip6-extra-addr', 'ip6-prefix-list', 'vrrp6', 'ip6-delegated-prefix-list'])) notUnderstood(each, 'links', `interface ${name}`);
+      for (const each of strangers(ipv6, IPV6_KEYS, ['ip6-extra-addr', 'ip6-prefix-list', 'ip6-delegated-prefix-list'])) notUnderstood(each, 'links', `interface ${name}`, node);
     }
     if (link.enabled && (dynamic6 || (mode !== 'static' && value(node, 'defaultgw', 'enable') === 'enable'))) dynamicWhy.push(`${name} gets its default route by DHCP or PPPoE`);
-    for (const each of strangers(node, INTERFACE_KEYS, ['ipv6', 'secondaryip', 'vrrp', 'client-options', 'tagging'])) notUnderstood(each, 'links', `interface ${name}`);
-    if (value(node, 'vrf', '0') !== '0') notUnderstood(node.props.get('vrf'), 'routes', `interface ${name}`);
-    if (value(node, 'security-mode', 'none') !== 'none') notUnderstood(node.props.get('security-mode'), 'policy', `interface ${name}`);
+    for (const each of strangers(node, INTERFACE_KEYS, ['ipv6', 'secondaryip', 'client-options', 'tagging'])) notUnderstood(each, 'links', `interface ${name}`, node);
+    if (value(node, 'vrf', '0') !== '0') notUnderstood(node.props.get('vrf'), 'routes', `interface ${name}`, node);
+    if (value(node, 'security-mode', 'none') !== 'none') notUnderstood(node.props.get('security-mode'), 'policy', `interface ${name}`, node);
     if (node.props.has('remote-ip') && link.enabled) {
       const prefix = prefixOf(values(node, 'remote-ip'));
       if (prefix && prefix.value !== 0n) firewall.routes.push({ family: prefix.family, prefix, out: name, nextHop: null, preference: 0, lines: [node.props.get('remote-ip').line] });
@@ -383,10 +626,12 @@ export function readFortigate(text, { context } = {}) {
     if (value(node, 'mode-cfg', 'disable') === 'enable') dynamicWhy.push(`tunnel ${name} takes its settings from the peer`);
   }
   for (const path of ['system virtual-wire-pair']) {
-    for (const [name, node] of entries(path)) notUnderstood({ line: node.line, text: `${path} ${name}: ${node.body.join('; ')}` }, 'links', path);
+    for (const [name, node] of entries(path)) notUnderstood({ line: node.line, text: `${path} ${name}` }, 'links', path, node);
   }
 
   firewall.links = [...links.values()];
+  const tagged = [...links.keys()].map((name) => entries('system interface').get(name)).filter((node) => node?.props.has('vlanid') || node?.props.has('member'));
+  if (tagged.length) notCompared('VLAN tags and which ports carry each interface', tagged.flatMap(span));
 
   // ---- zones and SD-WAN ----
 
@@ -396,15 +641,17 @@ export function readFortigate(text, { context } = {}) {
     const members = values(node, 'interface');
     const bad = strangers(node, words('interface intrazone description'), ['tagging']);
     for (const member of members) if (!links.has(member)) bad.push(node.props.get('interface'));
+    // Listed even when no policy names the zone: its intrazone setting acts on its own.
+    for (const each of bad) notUnderstood(each, 'policy', `zone ${name}`, node);
     const known = members.filter((member) => links.has(member));
     for (const member of known) links.get(member).zone = name;
     zones.set(name, { members: known, bad });
     if (value(node, 'intrazone', 'deny') === 'allow' && known.length) intrazone.push({ in: known, out: known, action: 'permit' });
-    else if (!['deny', 'allow'].includes(value(node, 'intrazone', 'deny'))) notUnderstood(node.props.get('intrazone'), 'policy', `zone ${name}`);
+    else if (!['deny', 'allow'].includes(value(node, 'intrazone', 'deny'))) notUnderstood(node.props.get('intrazone'), 'policy', `zone ${name}`, node);
   }
 
   const steering = [];
-  const steer = (why, node, path) => steering.push({ why, text: `${path}: ${expand(node.body)}`, lines: span(node) });
+  const steer = (why, node, path, more = []) => steering.push({ why, text: keyOf(path, [...node.body, ...more]), lines: span(node) });
   for (const path of ['system sdwan', 'system virtual-wan-link']) {
     const node = section(path);
     if (value(node, 'status', 'disable') !== 'enable') continue;
@@ -420,15 +667,6 @@ export function readFortigate(text, { context } = {}) {
   for (const path of ['router policy', 'router policy6', 'firewall identity-based-route']) {
     for (const node of entries(path).values()) if (value(node, 'status', 'enable') === 'enable') steer('policy routing overrides the route table', node, path);
   }
-  if (steering.length) {
-    firewall.steersTraffic = {
-      yes: true,
-      why: [...new Set(steering.map((each) => each.why))].join('; '),
-      key: steering.map((each) => each.text).join('\n'),
-      lines: steering.flatMap((each) => each.lines),
-    };
-  }
-
   const bgp = section('router bgp');
   if (value(bgp, 'as', '0') !== '0') dynamicWhy.push('BGP is configured');
   for (const [path, children] of [['router ospf', ['area', 'network', 'ospf-interface']], ['router ospf6', ['area', 'ospf6-interface']],
@@ -445,20 +683,23 @@ export function readFortigate(text, { context } = {}) {
     for (const [id, node] of entries(path)) {
       if (value(node, 'status', 'enable') !== 'enable') continue;
       const bad = strangers(node, ROUTE_KEYS);
-      for (const each of bad) notUnderstood(each, 'routes', `${path} ${id}`);
-      const whole = { line: node.line, text: `${path} ${id}: ${node.body.join('; ')}` };
-      // These are SD-WAN routes: the steering statement already makes every egress unknown.
+      for (const each of bad) notUnderstood(each, 'routes', `${path} ${id}`, node);
+      const whole = { line: node.line, text: `${path} ${id}` };
+      // SD-WAN decides which member carries these, so they are part of the steering and not of the table.
       if (node.props.has('sdwan-zone') || value(node, 'virtual-wan-link') === 'enable' || value(node, 'sdwan') === 'enable') {
-        if (!firewall.steersTraffic.yes) notUnderstood(whole, 'routes', path);
+        steer('SD-WAN chooses the outgoing link', node, path, section('system sdwan').body);
         continue;
       }
-      if (value(node, 'vrf', '0') !== '0') {
-        notUnderstood(whole, 'routes', path);
+      // A destination given as an object or an internet service is not one this route table can hold.
+      if (value(node, 'vrf', '0') !== '0' || ['dstaddr', 'internet-service', 'internet-service-custom'].some((key) => node.props.has(key))) {
+        notUnderstood(whole, 'routes', path, node);
         continue;
       }
+      // The gateway comes from DHCP or PPP, not from the config.
+      if (value(node, 'dynamic-gateway', 'disable') !== 'disable') notUnderstood(whole, 'routes', path, node);
       const prefix = node.props.has('dst') ? prefixOf(values(node, 'dst')) : { family, value: 0n, length: 0 };
       const distance = Number(value(node, 'distance', '10'));
-      const priority = Number(value(node, 'priority', '1'));
+      const priority = Number(value(node, 'priority', family === 4 ? '1' : '1024'));
       const gateway = parseIp(value(node, 'gateway'));
       const nextHop = gateway && gateway.value !== 0n ? gateway : null;
       const blackhole = value(node, 'blackhole', 'disable') === 'enable';
@@ -468,13 +709,22 @@ export function readFortigate(text, { context } = {}) {
           && rangeOf(each).low <= nextHop.value && nextHop.value <= rangeOf(each).high))?.name ?? '';
       }
       if (!prefix || prefix.family !== family || !Number.isFinite(distance) || !Number.isFinite(priority) || (out !== 'drop' && !links.has(out))) {
-        notUnderstood(whole, 'routes', path);
+        notUnderstood(whole, 'routes', path, node);
         continue;
       }
       if (out !== 'drop' && !links.get(out).enabled) continue;
       const hop = out === 'drop' || links.get(out).kind === 'tunnel' || !nextHop ? null : formatIp(nextHop);
       firewall.routes.push({ family, prefix, out, nextHop: hop, preference: distance * 65536 + priority, lines: span(node) });
     }
+  }
+
+  if (steering.length) {
+    firewall.steersTraffic = {
+      yes: true,
+      why: [...new Set(steering.map((each) => each.why))].join('; '),
+      key: steering.map((each) => each.text).join('\n'),
+      lines: steering.flatMap((each) => each.lines),
+    };
   }
 
   // ---- addresses ----
@@ -494,7 +744,7 @@ export function readFortigate(text, { context } = {}) {
     result.bad = strangers(node, known, ['tagging']);
     const opaque = () => {
       const content = fields.map((field) => values(node, field).join(' ')).join(' ');
-      result.conditions.push(condition(`fortigate:${type}:${name}:${content}`, `${type} address ${name}`, node));
+      result.conditions.push(condition(`fortigate:${type}:${name}:${content}:${expand(node.body)}`, `${type} address ${name}`, node));
       return result;
     };
     if (type === 'ipmask' || type === 'ipprefix') {
@@ -521,7 +771,10 @@ export function readFortigate(text, { context } = {}) {
       return result;
     }
     if (type === 'geography') {
-      result.conditions.push(condition(`fortigate:geography:${value(node, 'country')}`, `geography ${value(node, 'country')}`, node));
+      // "system geoip-override" redefines what a country holds.
+      const overrides = section('system geoip-override').body;
+      const key = `fortigate:geography:${value(node, 'country')}${overrides.length ? `:${expand(overrides)}` : ''}`;
+      result.conditions.push(condition(key, `geography ${value(node, 'country')}`, node));
       return result;
     }
     return opaque();
@@ -589,7 +842,7 @@ export function readFortigate(text, { context } = {}) {
     const broken = { always: false, conditions: [], bad: [statement] };
     const group = entries('firewall schedule group').get(name);
     if (group) {
-      if (seen.has(name)) return broken;
+      if (seen.has(name) || strangers(group, words('member color uuid fabric-object global-object')).length) return broken;
       const each = values(group, 'member').map((member) => schedule(member, statement, new Set(seen).add(name)));
       return { always: each.some((one) => one.always), conditions: each.flatMap((one) => one.conditions), bad: each.flatMap((one) => one.bad) };
     }
@@ -646,7 +899,8 @@ export function readFortigate(text, { context } = {}) {
       const protocol = PORT_FORWARD_PROTOCOLS.get(value(node, 'protocol', 'tcp'));
       if (protocol === 1) rule.match.services = { terms: [anyProtocol(1)], conditions: [], negated: false };
       else {
-        const from = protocol && portTerms(protocol, value(node, 'extport'))?.destinationPorts;
+        const single = values(node, 'extport').length <= 1 && values(node, 'mappedport').length <= 1;
+        const from = protocol && single && portTerms(protocol, value(node, 'extport'))?.destinationPorts;
         const to = protocol && portTerms(protocol, value(node, 'mappedport', value(node, 'extport')))?.destinationPorts;
         if (from && to && from[1] - from[0] === to[1] - to[0]) {
           rule.match.services = { terms: [{ protocol, sourcePorts: null, destinationPorts: from, icmp: null }], conditions: [], negated: false };
@@ -682,12 +936,24 @@ export function readFortigate(text, { context } = {}) {
     return values(group, 'member').flatMap((member) => expandVip(member, new Set(seen).add(name)));
   };
   const isVip = (name) => entries('firewall vip').has(name) || entries('firewall vipgrp').has(name);
+  /** What a virtual IP group says that cannot be used: unknown statements and members that do not exist. */
+  const vipProblems = (name, statement, seen = new Set()) => {
+    if (entries('firewall vip').has(name)) return [];
+    const group = entries('firewall vipgrp').get(name);
+    if (!group || seen.has(name)) return [statement];
+    return [...strangers(group, words('uuid interface member comment comments color')),
+      ...values(group, 'member').flatMap((member) => vipProblems(member, statement, new Set(seen).add(name)))];
+  };
 
   const policies = [...entries('firewall policy')].filter(([, node]) => value(node, 'status', 'enable') !== 'disable');
   // Without central NAT, a virtual IP translates only when an enabled policy uses it.
   const used = new Set(central ? vips.keys() : policies.flatMap(([, node]) => values(node, 'dstaddr').flatMap((name) => expandVip(name))));
   const active = [...vips.keys()].filter((name) => used.has(name));
   firewall.dnat = active.map((name) => vips.get(name).rule);
+  for (const name of active) {
+    const node = entries('firewall vip').get(name);
+    if (value(node, 'arp-reply', 'enable') !== 'enable') notCompared(`proxy ARP, which is off for virtual IP ${name}`, span(node));
+  }
 
   // Which of two overlapping virtual IPs wins is not settled here.
   const overlaps = (a, b) => a.low <= b.high && b.low <= a.high;
@@ -710,7 +976,7 @@ export function readFortigate(text, { context } = {}) {
   // ---- address pools ----
 
   const POOL_KEYS = words(`type startip endip arp-reply arp-intf associated-interface comments block-size num-blocks-per-user pba-timeout
-    port-per-user startport endport permit-any-host subnet-broadcast-in-ippool nat64 add-nat64-route privileged-port-use-pba
+    port-per-user startport endport subnet-broadcast-in-ippool nat64 add-nat64-route privileged-port-use-pba
     source-startip source-endip`);
   /** Ranges of the named pools. */
   function pool(names, family, statement) {
@@ -727,6 +993,7 @@ export function readFortigate(text, { context } = {}) {
       // A fixed-port-range pool serves only the listed sources.
       if (node.props.has('source-startip') || value(node, 'nat64', 'disable') === 'enable') bad.push({ line: node.line, text: `ippool ${name}: ${node.body.join('; ')}` });
       ranges.push(range);
+      if (value(node, 'arp-reply', 'enable') !== 'enable') notCompared(`proxy ARP, which is off for address pool ${name}`, span(node));
     }
     return { ranges, bad };
   }
@@ -752,7 +1019,7 @@ export function readFortigate(text, { context } = {}) {
     return names.length ? [...new Set(found)] : 'any';
   }
 
-  // ---- match-vip ----
+  // ---- what depends on the release ----
 
   const version = /^#config-version=[^-\n]+-(\d+)\.(\d+)\.(\d+)/m.exec(String(text).replace(/^\uFEFF/, ''));
   /** Whether a deny policy that does not say has match-vip on; null when this release is not in the table. */
@@ -765,6 +1032,25 @@ export function readFortigate(text, { context } = {}) {
     if (minor === 2) return patch >= 4;
     return minor === 4 || minor === 6;
   };
+
+  const release = version ? version.slice(1).join('.') : '';
+  /**
+   * Whether srcaddr-negate and dstaddr-negate also negate the IPv6 lists. Up to 7.2.0 the reference has one
+   * flag for both; from 7.2.3 IPv6 has its own. null: a release neither reference page covers.
+   */
+  const oneNegateFlag = () => {
+    const [major, minor, patch] = version ? version.slice(1).map(Number) : [];
+    if (major !== 7) return null;
+    if (minor === 0 || (minor === 2 && patch === 0)) return true;
+    return (minor === 2 && patch >= 3) || minor === 4 || minor === 6 ? false : null;
+  };
+  /** A question about this release. Without a version in the header, two equal configs may still differ. */
+  const releaseCondition = (name, label, node) => condition(`fortigate:${name}:${release}`, `${label} in FortiOS ${release || '(version not in the config)'}`, node, { shared: release !== '' });
+
+  // Lists added to or changed from Fortinet's internet service database, and the names it uses.
+  const databaseLines = [...sections].filter(([path]) => /^firewall (internet-service|vendor-mac|region|city|country)/.test(path)).flatMap(([path, node]) => [`config ${path}`, ...node.body]);
+  const databaseText = databaseLines.length ? `:${expand(databaseLines)}` : '';
+  const scheduleLines = new Set();
 
   // ---- policies ----
 
@@ -780,8 +1066,7 @@ export function readFortigate(text, { context } = {}) {
     const on = (key) => value(node, key, 'disable') === 'enable';
 
     for (const each of strangers(node, new Set([...POLICY_USED, ...POLICY_NO_EFFECT]))) {
-      const isOff = each.values?.join(' ') === 'disable' && POLICY_OFF.has(each.key);
-      if (!isOff) bad.push(each);
+      bad.push(each);
     }
     for (const key of ['internet-service', 'internet-service-src']) {
       if (value(node, key, 'disable') !== 'disable' && !on(key)) bad.push(statement(key));
@@ -813,13 +1098,16 @@ export function readFortigate(text, { context } = {}) {
 
     const when = node.props.has('schedule') ? schedule(value(node, 'schedule'), statement('schedule')) : { always: false, conditions: [], bad: [statement('schedule')] };
     bad.push(...when.bad);
-    if (!when.always && when.conditions.length) extra.push(when.conditions);
+    if (!when.always && when.conditions.length) {
+      extra.push(when.conditions);
+      for (const line of when.conditions.flatMap((each) => each.lines)) scheduleLines.add(line);
+    }
 
     // An internet service entry stands for addresses and ports from Fortinet's database.
     const database = (prefix) => {
       const items = [`name`, `id`].flatMap((kind) => values(node, `${prefix}-${kind}`).map((item) => [`${prefix}-${kind}`, item]));
       if (!items.length) bad.push(statement(prefix));
-      return items.map(([kind, item]) => condition(`fortigate:${kind}:${item}`, `${prefix} ${item}`, node));
+      return items.map(([kind, item]) => condition(`fortigate:${kind}:${item}${databaseText}`, `${prefix} ${item}`, node));
     };
     const toDatabase = on('internet-service');
     const fromDatabase = on('internet-service-src');
@@ -845,6 +1133,7 @@ export function readFortigate(text, { context } = {}) {
     const destinationNames = values(node, 'dstaddr');
     const vipNames = destinationNames.filter(isVip);
     const viaVip = vipNames.flatMap((each) => expandVip(each)).filter((each) => active.includes(each));
+    for (const each of vipNames) bad.push(...vipProblems(each, statement('dstaddr')));
     if (vipNames.length && (central || on('dstaddr-negate') || viaVip.length === 0)) bad.push(statement('dstaddr'));
     for (const each of values(node, 'dstaddr6')) if (entries('firewall vip6').has(each) || entries('firewall vipgrp6').has(each)) bad.push(statement('dstaddr6'));
 
@@ -888,20 +1177,29 @@ export function readFortigate(text, { context } = {}) {
 
     // What destination translation a policy without the virtual IP sees.
     let plain = central ? 'either' : 'none';
-    let vipTraffic = null;
+    const matchVip = node.props.has('match-vip') ? on('match-vip') : matchVipDefault();
+    let vipTraffic = null; // [virtual IPs, condition]: translated traffic this deny may also match
     if (!central && action === 'drop' && on('match-vip-only')) plain = active;
-    else if (!central && action === 'drop' && !vipNames.length && active.length) {
-      const setting = node.props.has('match-vip') ? on('match-vip') : matchVipDefault();
-      if (setting === true) plain = 'either';
-      else if (setting === null) {
-        const release = version ? version.slice(1).join('.') : '';
-        vipTraffic = condition(`fortigate:match-vip-default:${release}`, `match-vip is on by default in FortiOS ${release || '(version not in the config)'}`, node, { shared: release !== '' });
-      }
+    else if (!central && action === 'drop' && active.length && !vipNames.length) {
+      if (matchVip === true) plain = 'either';
+      else if (matchVip === null) vipTraffic = [active, releaseCondition('match-vip-default', 'match-vip is on by default', node)];
+    } else if (!central && action === 'drop' && matchVip !== false && destinationNames.length > vipNames.length) {
+      // Whether match-vip still reaches other virtual IPs when the policy also names one is not settled.
+      const others = active.filter((each) => !viaVip.includes(each));
+      if (others.length) vipTraffic = [others, releaseCondition('match-vip-with-vip', 'match-vip also applies beside a named virtual IP', node)];
     }
+
+    // Releases with one negate flag apply it to the IPv6 lists too.
+    const flags = ['srcaddr', 'dstaddr'].filter((key) => on(`${key}-negate`) && sources.get(6) && destinations.get(6) && !node.props.has(`${key}6-negate`));
+    const single = flags.length ? oneNegateFlag() : false;
+    const negate6 = () => {
+      for (const key of flags) (key === 'srcaddr' ? sources : destinations).get(6).negated = true;
+    };
+    if (single === true) negate6();
 
     // One model rule per IP version when their address lists cannot be merged.
     const present = [4, 6].filter((family) => sources.get(family) && destinations.get(family));
-    const separate = present.some((family) => [sources.get(family), destinations.get(family)].some((each) => each.negated || each.conditions.length))
+    const separate = flags.length || present.some((family) => [sources.get(family), destinations.get(family)].some((each) => each.negated || each.conditions.length))
       || (icmp4 && present.includes(6)) || toDatabase || fromDatabase;
     const groups = separate ? present.map((family) => [family]) : present.length ? [present] : [];
     const merged = (side_, families) => ({
@@ -915,8 +1213,20 @@ export function readFortigate(text, { context } = {}) {
       unsure: icmp4 && families.includes(6) ? [statement('service')] : [],
       label: families.length === 1 && families[0] === 6 && present.includes(4) ? ' (IPv6)' : '',
     }));
+    if (flags.length && single === null) {
+      // Both readings, each behind its own question, so neither is ever taken as certain.
+      const at = variants.findIndex((each) => each.families.includes(6));
+      const own = variants[at];
+      const negated = (list, key) => ({ ...list, negated: list.negated || flags.includes(key) });
+      variants.splice(at, 1,
+        { ...own, source: negated(own.source, 'srcaddr'), destination: negated(own.destination, 'dstaddr'),
+          conditions: [...extra, [releaseCondition('negate-covers-ipv6', 'the negate flag covers IPv6', node)]] },
+        { ...own, label: `${own.label} (not negated)`, conditions: [...extra, [releaseCondition('negate-leaves-ipv6', 'the negate flag leaves IPv6 alone', node)]] });
+    }
     if (vipTraffic && sources.get(4) && destinations.get(4)) {
-      variants.push({ families: [4], dnat: active, source: sources.get(4), destination: destinations.get(4), conditions: [...extra, [vipTraffic]], unsure: [], label: ' (VIP traffic)' });
+      const [dnat, question] = vipTraffic;
+      const label = vipNames.length ? ' (other VIP traffic)' : ' (VIP traffic)';
+      variants.push({ families: [4], dnat, source: sources.get(4), destination: destinations.get(4), conditions: [...extra, [question]], unsure: [], label });
     }
     if (viaVip.length && sources.get(4)) {
       variants.push({ families: [4], dnat: viaVip, source: sources.get(4), destination: everything(4), conditions: extra, unsure: [], label: variants.length ? ' (VIP)' : '' });
@@ -946,7 +1256,7 @@ export function readFortigate(text, { context } = {}) {
       for (const vipName of active) {
         const vip = vips.get(vipName);
         if (!vip.inside || (vip.forward && !vip.natSourceVip) || (poolOn && !vip.natSourceVip)) continue;
-        if (vip.extintf !== 'any' && outLinks !== 'any' && !outLinks.includes(vip.extintf)) continue;
+        if (links.has(vip.extintf) && outLinks !== 'any' && !outLinks.includes(vip.extintf)) continue;
         for (const variant of variants.filter((each) => each.families.includes(4))) {
           const source = variant.source;
           let ranges = null;
@@ -962,7 +1272,7 @@ export function readFortigate(text, { context } = {}) {
           if (vip.forward || vip.filtered || vip.rule.unread.length) unsure.push(vip.whole);
           if (sourceVips.some((other) => other.variant === variant && other.ranges.some((a) => ranges.some((b) => overlaps(a, b))))) unsure.push(vip.whole);
           const offset = ranges.map((range) => ({ low: range.low, high: range.high, toLow: vip.rule.map[0] ? vip.rule.map[0].low + (range.low - vip.inside.low) : range.low }));
-          sourceVips.push({ variant, ranges, unsure, vipName, map: offset, out: vip.extintf === 'any' ? outLinks : [vip.extintf] });
+          sourceVips.push({ variant, ranges, unsure, vipName, map: offset, out: links.has(vip.extintf) ? [vip.extintf] : outLinks });
         }
       }
     }
@@ -979,6 +1289,10 @@ export function readFortigate(text, { context } = {}) {
 
     const profiles = PROFILES.filter((key) => node.props.has(key));
     if (profiles.length && on('utm-status')) notCompared(`inspection profiles on policy ${name}: ${profiles.join(', ')}`, span(node));
+  }
+  if (scheduleLines.size) {
+    const zone = section('system global').props.get('timezone');
+    notCompared('the clock and time zone, which decide when schedules apply', zone ? [zone.line] : [...scheduleLines]);
   }
   firewall.stages = [{ rules, otherwise: [...intrazone, { in: 'any', out: 'any', action: 'drop' }] }];
 
@@ -1013,6 +1327,7 @@ export function readFortigate(text, { context } = {}) {
       };
       const match = { ...anyMatch(), families: [family], source: side(`orig-addr${suffix}`), destination: side(`dst-addr${suffix}`), destinationView: 'translated' };
       const protocol = Number(value(node, 'protocol', '0'));
+      for (const key of ['orig-port', 'dst-port']) if (values(node, key).length > 1) bad.push(statement(key));
       const originalPort = value(node, 'orig-port', '0');
       const destinationPort = value(node, 'dst-port', '0');
       if (protocol !== 0) {
@@ -1045,6 +1360,14 @@ export function readFortigate(text, { context } = {}) {
 
   // ---- sections outside the policy ----
 
+  // A table holds only entries; a "set", "append" or the like left beside them was not applied.
+  for (const [path, node] of sections) {
+    if (!TABLES.test(path)) continue;
+    const scope = path.startsWith('router static') ? 'routes' : /^firewall (vip|ippool|central-snat)/.test(path) ? 'nat'
+      : /^(system|vpn) /.test(path) ? 'links' : 'policy';
+    for (const each of [...node.props.values(), ...node.extra]) notUnderstood(each, scope, path, node);
+  }
+
   for (const [path, what] of [['firewall local-in-policy', 'local-in policies (traffic to the firewall)'],
     ['firewall local-in-policy6', 'local-in policies (traffic to the firewall)'], ['firewall DoS-policy', 'DoS policies'],
     ['firewall DoS-policy6', 'DoS policies'], ['firewall interface-policy', 'interface inspection policies'],
@@ -1059,18 +1382,18 @@ export function readFortigate(text, { context } = {}) {
   for (const [path, node] of sections) {
     if (!/^(firewall|router) /.test(path) || HANDLED.test(path)) continue;
     const scope = path.startsWith('router') ? 'routes' : 'policy';
-    const found = node.entries.size ? [...node.entries].map(([id, each]) => ({ line: each.line, text: `${path} ${id}: ${each.body.join('; ')}` }))
-      : node.body.length ? [{ line: node.line, text: `${path}: ${node.body.join('; ')}` }] : [];
-    for (const each of found) notUnderstood(each, scope, path);
+    const found = node.entries.size ? [...node.entries].map(([id, each]) => [`${path} ${id}`, each])
+      : node.body.length > 1 ? [[path, node]] : [];
+    for (const [text, block] of found) notUnderstood({ line: block.line, text }, scope, path, block);
   }
   const SETTING_KEYS = words(`opmode ngfw-mode central-nat inspection-mode comments status allow-subnet-overlap v4-ecmp-mode ecmp-max-paths
-    default-voip-alg-mode sip-expectation sip-nat-trace sip-tcp-port sip-udp-port sip-ssl-port asymroute asymroute6 asymroute-icmp
-    bfd bfd-desired-min-tx bfd-required-min-rx bfd-detect-mult bfd-dont-enforce-src-port tcp-session-without-syn multicast-forward
-    multicast-ttl-notchange multicast-skip-policy lldp-reception lldp-transmission firewall-session-dirty deny-tcp-with-icmp
+    default-voip-alg-mode sip-expectation sip-nat-trace sip-tcp-port sip-udp-port sip-ssl-port
+    bfd bfd-desired-min-tx bfd-required-min-rx bfd-detect-mult bfd-dont-enforce-src-port tcp-session-without-syn
+    multicast-ttl-notchange lldp-reception lldp-transmission firewall-session-dirty deny-tcp-with-icmp
     ike-session-resume ike-quick-crash-detect ike-dn-format ike-port ike-natt-port ike-policy-route location-id device
     email-portal-check-dns link-down-access prp-trailer-action`);
   for (const each of strangers(settings, SETTING_KEYS)) {
-    if (!each.key?.startsWith('gui-')) notUnderstood(each, 'policy', 'system settings');
+    if (!each.key?.startsWith('gui-')) notUnderstood(each, 'policy', 'system settings', settings);
   }
 
   return firewall;

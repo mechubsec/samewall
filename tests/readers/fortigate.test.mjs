@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { ReaderError, checkModel } from '../../src/model.js';
-import { formatRange } from '../../src/ip.js';
+import { formatRange, parseIp } from '../../src/ip.js';
+import { pairLinks } from '../../src/links.js';
+import { outcomeOf } from '../../src/oracle.js';
 import { readFortigate } from '../../src/readers/fortigate.js';
 
 const read = (text, options) => checkModel(readFortigate(text, options));
@@ -100,7 +102,7 @@ test('office rules in order, with ranges, services and actions', () => {
     ['users-hq', 'permit', 'internal1', 'hq-vpn', '10.1.10.0/24', '10.9.0.0/16', 'any', 'none', 'none'],
     ['users-v6-web', 'permit', 'internal1', 'wan1', '2001:db8:1:10::/64', '::/0', web, 'none', 'none'],
     ['servers-updates (source VIP vip-files)', 'permit', 'internal2', 'wan1', '10.1.20.20', '198.51.100.0/24', web, 'none', 'mapped'],
-    ['servers-updates', 'permit', 'internal2', 'wan1', '10.1.20.0/24', '198.51.100.0/24', web, 'none', 'egress-address'],
+    ['servers-updates', 'permit', 'internal2', 'wan1', '10.1.20.16/28', '198.51.100.0/24', web, 'none', 'egress-address'],
     ['guest-web', 'permit', 'internal3', 'wan1', '10.1.30.0/24', all4, '6/80,6/443,6/53,17/53', 'none', 'egress-address'],
     ['web-in', 'permit', 'wan1', 'internal2', all4, all4, web, 'vip-web', 'none'],
     ['admin-in', 'permit', 'wan1', 'internal2', '198.51.100.128/26', all4, '6/22', 'vip-admin', 'none'],
@@ -426,7 +428,8 @@ test('names like __proto__, constructor and markup are plain text', () => {
 
 test('an unknown or widening statement in a policy makes the rule unread', () => {
   for (const line of ['set frobnicate enable', 'set tos 0x10', 'set ztna-status enable', 'set internet-service6 enable',
-    'set nat46 enable', 'set reputation-minimum 3', 'config foo\nend']) {
+    'set nat46 enable', 'set reputation-minimum 3', 'config foo\nedit 1\nnext\nend',
+    'set permit-any-host enable', 'set permit-stun-host enable']) {
     const rule = small(line).stages[0].rules[0];
     assert.equal(rule.unread.length, 1, line);
     assert.equal(rule.unread[0].shared, true);
@@ -476,3 +479,928 @@ test('unknown statements outside rules are not understood, with their scope', ()
   assert.deepEqual(scopes(config({ more: object('router frobnicate', '1', 'set a b') })), ['routes']);
 });
 
+
+// ---- review round 1 ----
+
+// Every parameter of the 7.4.4 CLI reference at its stated default, as "show full-configuration" writes them.
+const FULL = {
+  policy: `set anti-replay enable
+set application-list ''
+set auth-cert ''
+set auth-path disable
+set auth-redirect-addr ''
+set auto-asic-offload enable
+set av-profile ''
+set block-notification disable
+set captive-portal-exempt disable
+set capture-packet disable
+set casb-profile ''
+set cifs-profile ''
+set comments ''
+set decrypted-traffic-mirror ''
+set delay-tcp-npu-session disable
+set diameter-filter-profile ''
+set diffserv-copy disable
+set diffserv-forward disable
+set diffserv-reverse disable
+set diffservcode-forward ''
+set diffservcode-rev ''
+set disclaimer disable
+set dlp-profile ''
+set dnsfilter-profile ''
+set dsri disable
+set dstaddr-negate disable
+set dstaddr6 ''
+set dstaddr6-negate disable
+set dynamic-shaping disable
+set email-collect disable
+set emailfilter-profile ''
+set fec disable
+set file-filter-profile ''
+set firewall-session-dirty check-all
+set fixedport disable
+set fsso-agent-for-ntlm ''
+set fsso-groups ''
+set geoip-anycast disable
+set geoip-match physical-location
+set groups ''
+set http-policy-redirect disable
+set icap-profile ''
+set identity-based-route ''
+set inbound disable
+set inspection-mode flow
+set internet-service disable
+set internet-service-custom ''
+set internet-service-custom-group ''
+set internet-service-group ''
+set internet-service-name ''
+set internet-service-negate disable
+set internet-service-src disable
+set internet-service-src-custom ''
+set internet-service-src-custom-group ''
+set internet-service-src-group ''
+set internet-service-src-name ''
+set internet-service-src-negate disable
+set internet-service6 disable
+set internet-service6-custom ''
+set internet-service6-custom-group ''
+set internet-service6-group ''
+set internet-service6-name ''
+set internet-service6-negate disable
+set internet-service6-src disable
+set internet-service6-src-custom ''
+set internet-service6-src-custom-group ''
+set internet-service6-src-group ''
+set internet-service6-src-name ''
+set internet-service6-src-negate disable
+set ippool disable
+set ips-sensor ''
+set ips-voip-filter ''
+set logtraffic utm
+set logtraffic-start disable
+set match-vip-only disable
+set nat46 disable
+set nat64 disable
+set natinbound disable
+set natip 0.0.0.0 0.0.0.0
+set natoutbound disable
+set network-service-dynamic ''
+set network-service-src-dynamic ''
+set np-acceleration enable
+set ntlm disable
+set ntlm-enabled-browsers ''
+set ntlm-guest disable
+set outbound enable
+set passive-wan-health-measurement disable
+set pcp-inbound disable
+set pcp-outbound disable
+set pcp-poolname ''
+set per-ip-shaper ''
+set permit-any-host disable
+set permit-stun-host disable
+set policy-expiry disable
+set policy-expiry-date 0000-00-00 00:00:00
+set policy-expiry-date-utc ''
+set poolname ''
+set poolname6 ''
+set port-preserve enable
+set profile-group ''
+set profile-protocol-options default
+set profile-type single
+set radius-mac-auth-bypass disable
+set redirect-url ''
+set replacemsg-override-group ''
+set reputation-direction destination
+set reputation-direction6 destination
+set reputation-minimum 0
+set reputation-minimum6 0
+set rtp-addr ''
+set rtp-nat disable
+set schedule-timeout disable
+set sctp-filter-profile ''
+set send-deny-packet disable
+set service-negate disable
+set session-ttl ''
+set sgt ''
+set sgt-check disable
+set src-vendor-mac ''
+set srcaddr-negate disable
+set srcaddr6 ''
+set srcaddr6-negate disable
+set ssh-filter-profile ''
+set ssh-policy-redirect disable
+set status enable
+set tcp-mss-receiver 0
+set tcp-mss-sender 0
+set tcp-session-without-syn disable
+set timeout-send-rst disable
+set tos ''
+set tos-mask ''
+set tos-negate disable
+set traffic-shaper ''
+set traffic-shaper-reverse ''
+set users ''
+set utm-status disable
+set uuid 00000000-0000-0000-0000-000000000000
+set videofilter-profile ''
+set virtual-patch-profile ''
+set vlan-cos-fwd 255
+set vlan-cos-rev 255
+set vlan-filter ''
+set voip-profile ''
+set vpntunnel ''
+set waf-profile ''
+set wanopt disable
+set wanopt-detection active
+set wanopt-passive-opt default
+set wanopt-peer ''
+set wanopt-profile ''
+set wccp disable
+set webcache disable
+set webcache-https disable
+set webfilter-profile ''
+set webproxy-forward-server ''
+set webproxy-profile ''
+set ztna-device-ownership disable
+set ztna-ems-tag ''
+set ztna-ems-tag-secondary ''
+set ztna-geo-tag ''
+set ztna-policy-redirect disable
+set ztna-status disable
+set ztna-tags-match-logic or`,
+  address: `set allow-routing disable
+set associated-interface ''
+set cache-ttl 0
+set clearpass-spt unknown
+set color 0
+set comment ''
+set country ''
+set end-ip 0.0.0.0
+set epg-name ''
+set fabric-object disable
+set filter ''
+set fqdn ''
+set fsso-group ''
+set hw-model ''
+set hw-vendor ''
+set interface ''
+set macaddr ''
+set node-ip-only disable
+set obj-id ''
+set obj-tag ''
+set obj-type ip
+set organization ''
+set os ''
+set policy-group ''
+set route-tag 0
+set sdn ''
+set sdn-addr-type private
+set sdn-tag ''
+set start-ip 0.0.0.0
+set sub-type sdn
+set subnet-name ''
+set sw-version ''
+set tag-detection-level ''
+set tag-type ''
+set tenant ''
+set type ipmask
+set uuid 00000000-0000-0000-0000-000000000000
+set wildcard 0.0.0.0 0.0.0.0
+set wildcard-fqdn ''
+set ip ''
+set category ''`,
+  service: `set app-category ''
+set app-service-type disable
+set application ''
+set category ''
+set check-reset-range default
+set color 0
+set comment ''
+set fabric-object disable
+set helper auto
+set icmpcode ''
+set icmptype ''
+set protocol TCP/UDP/SCTP
+set protocol-number 0
+set proxy disable
+set sctp-portrange ''
+set session-ttl ''
+set tcp-halfclose-timer 0
+set tcp-halfopen-timer 0
+set tcp-rst-timer 0
+set tcp-timewait-timer 0
+set udp-idle-timer 0
+set udp-portrange ''
+set uuid 00000000-0000-0000-0000-000000000000
+set iprange 0.0.0.0
+set fqdn ''`,
+  vip: `set add-nat46-route enable
+set arp-reply enable
+set color 0
+set comment ''
+set dns-mapping-ttl 0
+set extaddr ''
+set extport ''
+set gratuitous-arp-interval 0
+set gslb-domain-name ''
+set gslb-hostname ''
+set h2-support enable
+set h3-support disable
+set http-cookie-age 60
+set http-cookie-domain ''
+set http-cookie-domain-from-host disable
+set http-cookie-generation 0
+set http-cookie-path ''
+set http-cookie-share same-ip
+set http-ip-header disable
+set http-ip-header-name ''
+set http-multiplex disable
+set http-multiplex-max-concurrent-request 0
+set http-multiplex-max-request 0
+set http-multiplex-ttl 15
+set http-redirect disable
+set https-cookie-secure disable
+set id 0
+set ipv6-mappedip ''
+set ipv6-mappedport ''
+set ldb-method static
+set mapped-addr ''
+set mappedport ''
+set max-embryonic-connections 1000
+set monitor ''
+set nat-source-vip disable
+set nat44 enable
+set nat46 disable
+set one-click-gslb-server disable
+set outlook-web-access disable
+set persistence none
+set portforward disable
+set portmapping-type 1-to-1
+set protocol tcp
+set server-type ''
+set service ''
+set src-filter ''
+set src-vip-filter disable
+set srcintf-filter ''
+set ssl-accept-ffdhe-groups enable
+set ssl-algorithm high
+set ssl-certificate ''
+set ssl-client-fallback enable
+set ssl-client-rekey-count 0
+set ssl-client-renegotiation secure
+set ssl-client-session-state-max 1000
+set ssl-client-session-state-timeout 30
+set ssl-client-session-state-type both
+set ssl-dh-bits 2048
+set ssl-hpkp disable
+set ssl-hpkp-age 5184000
+set ssl-hpkp-backup ''
+set ssl-hpkp-include-subdomains disable
+set ssl-hpkp-primary ''
+set ssl-hpkp-report-uri ''
+set ssl-hsts disable
+set ssl-hsts-age 5184000
+set ssl-hsts-include-subdomains disable
+set ssl-http-location-conversion disable
+set ssl-http-match-host enable
+set ssl-max-version tls-1.3
+set ssl-min-version tls-1.1
+set ssl-mode half
+set ssl-pfs require
+set ssl-send-empty-frags enable
+set ssl-server-algorithm client
+set ssl-server-max-version client
+set ssl-server-min-version client
+set ssl-server-renegotiation enable
+set ssl-server-session-state-max 100
+set ssl-server-session-state-timeout 60
+set ssl-server-session-state-type both
+set status enable
+set type static-nat
+set uuid 00000000-0000-0000-0000-000000000000
+set weblogic-server disable
+set websphere-server disable`,
+};
+
+const release = (number) => `#config-version=FGT60F-${number}-FW-build1:vdom=0`;
+const keysOf = (firewall) => firewall.notUnderstood.map((each) => each.key);
+const BAD6 = object('firewall address6', 'bad6', 'set ip6 2001:db8:bad::/64');
+const negated6 = (header, flag = 'set srcaddr-negate enable') => read(config({ header, more: BAD6,
+  policy: policy(base.replace('set srcaddr "all"', `set srcaddr "all"\nset srcaddr6 "bad6"\nset dstaddr6 "all"\n${flag}`)) }))
+  .stages[0].rules.filter((rule) => rule.match.families.includes(6))
+  .map((rule) => [rule.match.source.negated, rule.match.conditions.flat().map((each) => each.key)]);
+
+test('C1: one negate flag covers IPv6 up to 7.2.0, its own flag from 7.2.3', () => {
+  assert.deepEqual(negated6(release('7.0.12')), [[true, []]]);
+  assert.deepEqual(negated6(release('7.2.0')), [[true, []]]);
+  assert.deepEqual(negated6(release('7.2.3')), [[false, []]]);
+  assert.deepEqual(negated6(release('7.4.4')), [[false, []]]);
+  assert.deepEqual(negated6(release('7.4.4'), 'set srcaddr6-negate enable'), [[true, []]]);
+  assert.deepEqual(negated6(release('6.4.9')), [[true, ['fortigate:negate-covers-ipv6:6.4.9']], [false, ['fortigate:negate-leaves-ipv6:6.4.9']]]);
+});
+
+test('C2, C3: a key holds the whole block, child blocks included', () => {
+  const child = (address) => keysOf(read(config().replace('edit "port1"', `edit "port1"\nconfig newthing\nedit 1\nset ip ${address}\nnext\nend`)));
+  assert.notDeepEqual(child('1.1.1.1'), child('2.2.2.2'));
+  const route = (device) => read(config({ more: `${object('firewall address', 'o', 'set subnet 10.9.0.0 255.255.0.0')}
+config router static\nedit 2\nset dstaddr "o"\nset device "${device}"\nnext\nend` }));
+  assert.notDeepEqual(keysOf(route('port1')), keysOf(route('port2')));
+  assert.deepEqual(route('port1').routes, []);
+});
+
+test('C4, C5: full-cone NAT and VRRP are not passed over', () => {
+  const pool = object('firewall ippool', 'pool', 'set startip 203.0.113.5\nset endip 203.0.113.5\nset permit-any-host enable');
+  assert.equal(small('set nat enable\nset ippool enable\nset poolname "pool"', { more: pool }).stages[0].rules[0].unread.length, 1);
+  const vrrp = (ip) => read(config().replace('edit "port1"', `edit "port1"\nconfig vrrp\nedit 1\nset vrip ${ip}\nnext\nend`));
+  assert.deepEqual(vrrp('10.0.1.254').notUnderstood.map((each) => each.scope), ['links']);
+  assert.notDeepEqual(keysOf(vrrp('10.0.1.254')), keysOf(vrrp('10.0.1.253')));
+});
+
+test('C6: SD-WAN routes steer and are part of the key', () => {
+  const steering = (dst) => read(config({ more: `config system sdwan\nset status enable\nconfig members\nedit 1\nset interface "wan1"\nnext\nend\nend
+config router static\nedit 77\nset dst ${dst}\nset sdwan-zone "virtual-wan-link"\nnext\nend` })).steersTraffic.key;
+  assert.notEqual(steering('10.0.0.0/8'), steering('172.16.0.0/12'));
+  const alone = read(config({ more: 'config router static\nedit 77\nset dst 10.0.0.0/8\nset sdwan-zone "virtual-wan-link"\nnext\nend' }));
+  assert.equal(alone.steersTraffic.yes, true);
+});
+
+test('C7: internet service changes are part of the condition', () => {
+  const key = (number) => read(config({ more: object('firewall internet-service-append', '1', `set append-port ${number}`),
+    policy: policy('set srcintf "port1"\nset dstintf "wan1"\nset srcaddr "all"\nset internet-service enable\nset internet-service-name "Google-Web"\nset action accept\nset schedule "always"') }))
+    .stages[0].rules[0].match.conditions[0][0].key;
+  assert.notEqual(key(80), key(8080));
+});
+
+test('I1: delete, purge and move change the table', () => {
+  const two = `${policy(base, 1)}\n${policy(base, 2)}`;
+  assert.deepEqual(ruleNames(read(config({ policy: `${two}\ndelete 1` }))), ['p2']);
+  assert.deepEqual(ruleNames(read(config({ policy: `${two}\nmove 2 before 1` }))), ['p2', 'p1']);
+  assert.deepEqual(ruleNames(read(config({ policy: `${two}\nmove 1 after 2` }))), ['p2', 'p1']);
+  assert.deepEqual(ruleNames(read(config({ policy: `${two}\npurge` }))), []);
+  assert.throws(() => read(config({ policy: `${two}\nmove 1 before 9` })), ReaderError);
+  assert.deepEqual(read(config({ policy: 'set frobnicate 1' })).notUnderstood.map((each) => each.scope), ['policy']);
+  assert.deepEqual(read(config({ policy: `${two}\nclone 1 to 3` })).notUnderstood.map((each) => each.scope), ['policy']);
+});
+
+test('I2, I3: unknown statements and missing members in groups', () => {
+  const zone = object('system zone', 'z', 'set interface "port1"\nset intrazone allow\nappend interface "port2"');
+  assert.equal(read(config({ more: zone, policy: policy(base) })).notUnderstood.length, 1);
+  const group = object('firewall schedule group', 'g', 'set member "r"\nappend member "always"');
+  assert.equal(small('set schedule "g"', { more: group }).stages[0].rules[0].unread.length, 1);
+  for (const body of ['set member "v1"\nappend member "v2"', 'set member "v1" "nope"']) {
+    const firewall = read(config({ more: `${VIP}\n${object('firewall vipgrp', 'vg', body)}`, policy: policy(toVip.replace('"v1"', '"vg"')) }));
+    assert.equal(firewall.stages[0].rules[0].unread.length, 1, body);
+  }
+});
+
+test('I4: settings and overrides that change forwarding', () => {
+  for (const line of ['set multicast-skip-policy enable', 'set asymroute enable']) {
+    assert.equal(read(config({ settings: line })).notUnderstood.length, 1, line);
+  }
+  assert.deepEqual(read(config({ settings: 'set multicast-skip-policy disable\nset asymroute disable' })).notUnderstood, []);
+  const geography = (start) => read(config({ more: `${object('firewall address', 'us', 'set type geography\nset country "US"')}
+${object('system geoip-override', 'mine', `set country-id "A0"\nconfig ip-range\nedit 1\nset start-ip ${start}\nnext\nend`)}`,
+    policy: policy(base.replace('set dstaddr "all"', 'set dstaddr "us"')) })).stages[0].rules[0].match.destination.conditions[0].key;
+  assert.notEqual(geography('192.0.2.1'), geography('192.0.2.2'));
+});
+
+test('I5: a VIP on an unknown interface is unread, not a crash', () => {
+  const firewall = read(config({ more: VIP.replace('"wan1"', '"nolink"'),
+    policy: `${policy('set srcintf "port2"\nset dstintf "any"\nset srcaddr "all"\nset dstaddr "all"\nset action accept\nset schedule "always"\nset service "ALL"\nset nat enable')}\n${policy(toVip, 2)}` }));
+  assert.equal(firewall.dnat[0].unread.length > 0, true);
+});
+
+test('I6: blocks in full form read as the short ones do', () => {
+  const more = `${object('firewall address', 'a', `set subnet 10.0.1.0 255.255.255.0\n${FULL.address}`)}
+${object('firewall service custom', 's', `set tcp-portrange 80\n${FULL.service}`)}
+${object('firewall vip', 'v1', `set extip 203.0.113.3\nset mappedip "10.0.2.10"\nset extintf "wan1"\n${FULL.vip}`)}`;
+  const first = policy(`${base.replace('set srcaddr "all"', 'set srcaddr "a"').replace('"ALL"', '"s"')}\nset nat disable\n${FULL.policy}`);
+  const firewall = read(config({ more, policy: `${first}\n${policy(toVip, 2)}` }));
+  assert.deepEqual(firewall.notUnderstood, []);
+  assert.deepEqual(firewall.stages[0].rules.flatMap((rule) => rule.unread), []);
+  assert.deepEqual(firewall.dnat.flatMap((rule) => rule.unread), []);
+  assert.deepEqual([addr(ruleOf(firewall, 'p1').match.source), svc(ruleOf(firewall, 'p1').match.services)], [['10.0.1.0/24'], ['6/80']]);
+});
+
+test('I6: a route with default values written out is still a route', () => {
+  const route = read(config({ more: `config router static\nedit 1\nset dst 10.9.0.0 255.255.0.0\nset device "wan1"\nset dstaddr ''\nset internet-service 0\nset sdwan-zone ''\nset vrf unspecified\nset blackhole disable\nnext\nend` }));
+  assert.deepEqual([route.routes.length, route.notUnderstood, route.steersTraffic.yes], [1, [], false]);
+});
+
+test('I7: match-vip on a deny that names a VIP and addresses is a condition', () => {
+  const two = `${VIP}\n${VIP.replace('"v1"', '"v2"').replace('203.0.113.3', '203.0.113.4')}`;
+  const firewall = read(config({ more: two, policy: `${policy(deny.replace('"all"\nset schedule', '"v1" "all"\nset schedule'))}\n${policy(toVip.replace('"v1"', '"v2"'), 2)}` }));
+  const extra = ruleOf(firewall, 'p1 (other VIP traffic)');
+  assert.deepEqual([extra.match.dnat, extra.match.conditions.flat().map((each) => each.key)], [['v2'], ['fortigate:match-vip-with-vip:7.4.4']]);
+});
+
+test('minor: names with quotes, several ports, gateways from DHCP, proxy ARP, VLAN tags and clocks', () => {
+  const quoted = (mask) => read(config({ more: object('firewall address', 'a\\"b', `set subnet 10.0.1.0 ${mask}`),
+    policy: policy(`${base.replace('set srcaddr "all"', 'set srcaddr "a\\"b"')}\nset frobnicate 1`) })).stages[0].rules[0].unread[0].key;
+  assert.notEqual(quoted('255.255.255.0'), quoted('255.255.0.0'));
+  const two = VIP.replace('set extintf', 'set portforward enable\nset extport 80 81\nset extintf');
+  assert.equal(read(config({ more: two, policy: policy(toVip) })).dnat[0].unread.length, 1);
+  const dhcp = read(config({ more: 'config router static\nedit 1\nset device "wan1"\nset dynamic-gateway enable\nnext\nend' }));
+  assert.deepEqual(dhcp.notUnderstood.map((each) => each.scope), ['routes']);
+  const quiet = read(config({ more: VIP.replace('set extintf', 'set arp-reply disable\nset extintf'), policy: policy(toVip) }));
+  assert.equal(quiet.notCompared[0].what, 'proxy ARP, which is off for virtual IP v1');
+  const vlan = read(config().replace('edit "port1"', 'edit "port1"\nset vlanid 5\nset interface "port2"'));
+  assert.equal(vlan.notCompared[0].what, 'VLAN tags and which ports carry each interface');
+  const timed = small('set schedule "r"', { more: object('firewall schedule recurring', 'r', 'set day monday\nset start 09:00\nset end 17:00') });
+  assert.equal(timed.notCompared[0].what, 'the clock and time zone, which decide when schedules apply');
+});
+
+// ---- packets through the sample office ----
+
+const office = read(sample);
+const { leftId } = pairLinks(office, office, []);
+const PROTOCOLS = { tcp: 6, udp: 17, icmp: 1, gre: 47 };
+/** What the office does with one new session: 'drop', or the link it leaves by and what was rewritten. */
+function send([from, source, protocol, destination, port, to]) {
+  const address = parseIp(destination);
+  const icmp = protocol === 'icmp';
+  const { outcome } = outcomeOf(office, 'left', leftId, {
+    ingress: leftId.get(from), egress: leftId.get(to ?? from), protocol: PROTOCOLS[protocol], family: address.family,
+    source: parseIp(source).value, destination: address.value, sourcePort: icmp ? 0 : 40000,
+    destinationPort: icmp ? port * 256 : port, conditions: new Map(),
+  });
+  if (outcome.kind !== 'forward') return outcome.kind;
+  const text = (value) => formatRange({ family: address.family, low: value, high: value });
+  const out = [...leftId].find(([, id]) => id === outcome.egress)[0];
+  const { offset, portOffset } = outcome.destination;
+  return [out, offset || portOffset ? `to ${text(address.value + offset)}:${port + portOffset}` : '', outcome.source ? `from ${outcome.source}` : '']
+    .filter(Boolean).join(' ');
+}
+
+test('office packets: one hit and one near miss for every rule', () => {
+  const nat = 'wan1 from 203.0.113.2';
+  const cases = [
+    // [rule, packet that hits it, result, near miss, result]
+    [1, ['internal1', '10.1.10.200', 'tcp', '192.0.2.9', 443], 'drop', ['internal1', '10.1.10.201', 'tcp', '192.0.2.9', 443], nat],
+    [2, ['internal1', '10.1.10.5', 'udp', '192.0.2.9', 443], nat, ['internal1', '10.1.10.5', 'udp', '192.0.2.9', 444], 'drop'],
+    [3, ['internal1', '10.1.10.5', 'tcp', '192.0.2.9', 53], nat, ['internal1', '10.1.10.5', 'tcp', '192.0.2.9', 123], 'drop'],
+    [4, ['internal1', '10.1.10.5', 'icmp', '192.0.2.9', 8], nat, ['internal1', '10.1.10.5', 'icmp', '192.0.2.9', 13], 'drop'],
+    [5, ['internal1', '10.1.10.5', 'tcp', '10.1.20.10', 22], 'internal2', ['internal1', '10.1.10.5', 'tcp', '10.1.20.11', 22], 'drop'],
+    [6, ['internal1', '10.1.10.5', 'tcp', '10.1.20.20', 445], 'internal2', ['internal1', '10.1.10.5', 'tcp', '10.1.20.20', 446], 'drop'],
+    [7, ['internal1', '10.1.10.5', 'gre', '10.9.1.1', 0], 'hq-vpn', ['internal3', '10.1.30.5', 'gre', '10.9.1.1', 0], 'drop'],
+    [8, ['internal1', '2001:db8:1:10::5', 'tcp', '2001:db8:9::1', 443], 'wan1', ['internal1', '2001:db8:1:11::5', 'tcp', '2001:db8:9::1', 443], 'drop'],
+    [9, ['internal2', '10.1.20.17', 'tcp', '198.51.100.9', 443], nat, ['internal2', '10.1.20.10', 'tcp', '198.51.100.9', 443], 'drop'],
+    [10, ['internal3', '10.1.30.5', 'udp', '192.0.2.9', 53], nat, ['internal3', '10.1.30.5', 'udp', '192.0.2.9', 123], 'drop'],
+    [11, ['wan1', '192.0.2.9', 'tcp', '203.0.113.3', 443], 'internal2 to 10.1.20.10:443', ['wan1', '192.0.2.9', 'tcp', '203.0.113.3', 444], 'same-link'],
+    [12, ['wan1', '198.51.100.130', 'tcp', '203.0.113.3', 8443], 'internal2 to 10.1.20.10:22', ['wan1', '198.51.100.1', 'tcp', '203.0.113.3', 8443], 'drop'],
+    [13, ['wan1', '198.51.100.130', 'tcp', '203.0.113.4', 22], 'internal2 to 10.1.20.20:22', ['wan1', '198.51.100.130', 'tcp', '203.0.113.4', 23], 'drop'],
+    [14, ['hq-vpn', '10.9.1.1', 'tcp', '10.1.20.10', 443], 'internal2', ['hq-vpn', '10.9.1.1', 'tcp', '10.1.20.10', 22], 'drop'],
+    [15, ['hq-vpn', '10.9.5.5', 'tcp', '10.1.10.80', 3389], 'internal1', ['hq-vpn', '10.9.5.5', 'tcp', '10.1.10.81', 3389], 'drop'],
+  ];
+  for (const [rule, hit, wanted, miss, otherwise] of cases) {
+    assert.equal(send(hit), wanted, `rule ${rule} hit`);
+    assert.equal(send(miss), otherwise, `rule ${rule} near miss`);
+  }
+});
+
+test('office packets: private addresses are not reachable from outside, and the file server leaves as its public address', () => {
+  assert.equal(send(['wan1', '198.51.100.130', 'tcp', '10.1.20.10', 443]), 'drop');
+  assert.equal(send(['wan1', '198.51.100.130', 'tcp', '10.1.20.20', 22]), 'drop');
+  assert.equal(send(['internal2', '10.1.20.20', 'tcp', '198.51.100.9', 443]), 'wan1 from 203.0.113.4');
+});
+
+const FULL_INTERFACE = `set ac-name ''
+set aggregate ''
+set aggregate-type physical
+set algorithm L4
+set alias ''
+set allowaccess ''
+set ap-discover enable
+set arpforward enable
+set atm-protocol none
+set auth-cert ''
+set auth-portal-addr ''
+set auth-type auto
+set auto-auth-extension-device disable
+set bandwidth-measure-time 0
+set bfd global
+set bfd-desired-min-tx 250
+set bfd-detect-mult 3
+set bfd-required-min-rx 250
+set broadcast-forward disable
+set cli-conn-status 0
+set color 0
+set dedicated-to none
+set default-purdue-level 3
+set defaultgw enable
+set description ''
+set detected-peer-mtu 0
+set detectprotocol ping
+set detectserver ''
+set device-identification disable
+set device-user-identification enable
+set devindex 0
+set dhcp-broadcast-flag enable
+set dhcp-client-identifier ''
+set dhcp-relay-agent-option enable
+set dhcp-relay-allow-no-end-option disable
+set dhcp-relay-circuit-id ''
+set dhcp-relay-interface ''
+set dhcp-relay-interface-select-method auto
+set dhcp-relay-ip ''
+set dhcp-relay-link-selection 0.0.0.0
+set dhcp-relay-request-all-server disable
+set dhcp-relay-service disable
+set dhcp-relay-source-ip 0.0.0.0
+set dhcp-relay-type regular
+set dhcp-renew-time 0
+set dhcp-smart-relay disable
+set disc-retry-timeout 1
+set distance 5
+set dns-server-override enable
+set dns-server-protocol cleartext
+set drop-fragment disable
+set drop-overlapped-fragment disable
+set eap-ca-cert ''
+set eap-identity ''
+set eap-method ''
+set eap-password ''
+set eap-supplicant disable
+set eap-user-cert ''
+set egress-cos disable
+set egress-shaping-profile ''
+set estimated-downstream-bandwidth 0
+set estimated-upstream-bandwidth 0
+set explicit-ftp-proxy disable
+set explicit-web-proxy disable
+set external disable
+set fail-action-on-extender soft-restart
+set fail-alert-interfaces ''
+set fail-alert-method link-down
+set fail-detect disable
+set fail-detect-option link-down
+set fortilink disable
+set fortilink-backup-link 0
+set fortilink-neighbor-detect fortilink
+set fortilink-split-interface enable
+set forward-domain 0
+set forward-error-correction none
+set gateway-address 0.0.0.0
+set gwaddr 0.0.0.0
+set gwdetect disable
+set ha-priority 1
+set icmp-accept-redirect enable
+set icmp-send-redirect enable
+set ident-accept disable
+set idle-timeout 0
+set ike-saml-server ''
+set inbandwidth 0
+set ingress-cos disable
+set ingress-shaping-profile ''
+set ingress-spillover-threshold 0
+set interconnect-profile default
+set interface ''
+set internal 0
+set ip-managed-by-fortiipam inherit-global
+set ipmac disable
+set ips-sniffer-mode disable
+set ipunnumbered 0.0.0.0
+set l2forward disable
+set l2tp-client disable
+set lacp-ha-secondary enable
+set lacp-mode active
+set lacp-speed slow
+set lcp-echo-interval 5
+set lcp-max-echo-fails 3
+set link-up-delay 50
+set lldp-network-policy ''
+set lldp-reception vdom
+set lldp-transmission vdom
+set macaddr 00:00:00:00:00:00
+set managed-subnetwork-size 256
+set management-ip 0.0.0.0 0.0.0.0
+set measured-downstream-bandwidth 0
+set measured-upstream-bandwidth 0
+set member ''
+set min-links 1
+set min-links-down operational
+set mirroring-direction ''
+set mirroring-port ''
+set mode static
+set monitor-bandwidth disable
+set mtu 1500
+set mtu-override disable
+set mux-type llc-encaps
+set ndiscforward enable
+set netbios-forward disable
+set netflow-sampler disable
+set np-qos-profile 0
+set outbandwidth 0
+set padt-retry-timeout 1
+set password ''
+set phy-mode vdsl
+set ping-serv-status 0
+set poe enable
+set polling-interval 20
+set port-mirroring disable
+set pppoe-unnumbered-negotiate enable
+set pptp-auth-type auto
+set pptp-client disable
+set pptp-password ''
+set pptp-server-ip 0.0.0.0
+set pptp-timeout 0
+set pptp-user ''
+set preserve-session-route disable
+set priority 1
+set priority-override enable
+set proxy-captive-portal disable
+set pvc-atm-qos ubr
+set pvc-chan 0
+set pvc-crc 2
+set pvc-pcr 0
+set pvc-scr 0
+set pvc-vlan-id 7
+set pvc-vlan-rx-id 7
+set pvc-vlan-rx-op pass-through
+set pvc-vlan-tx-id 7
+set pvc-vlan-tx-op remove
+set reachable-time 30000
+set redundant-interface ''
+set remote-ip 0.0.0.0 0.0.0.0
+set replacemsg-override-group ''
+set retransmission enable
+set ring-rx 0
+set ring-tx 0
+set role undefined
+set sample-direction both
+set sample-rate 2000
+set secondary-IP disable
+set security-8021x-dynamic-vlan-id 0
+set security-8021x-master ''
+set security-8021x-member-mode switch
+set security-8021x-mode default
+set security-exempt-list ''
+set security-external-logout ''
+set security-external-web ''
+set security-groups ''
+set security-mac-auth-bypass disable
+set security-mode none
+set security-redirect-url ''
+set service-name ''
+set sflow-sampler disable
+set sfp-dsl disable
+set sfp-dsl-adsl-fallback disable
+set sfp-dsl-autodetect enable
+set sfp-dsl-mac 00:00:00:00:00:00
+set snmp-index 0
+set speed auto
+set spillover-threshold 0
+set src-check enable
+set status up
+set stp disable
+set stp-edge disable
+set stp-ha-secondary priority-adjust
+set stpforward disable
+set stpforward-mode rpl-all-ext-id
+set subst disable
+set substitute-dst-mac 00:00:00:00:00:00
+set sw-algorithm default
+set swc-first-create 0
+set swc-vlan 0
+set switch ''
+set switch-controller-access-vlan disable
+set switch-controller-arp-inspection disable
+set switch-controller-dhcp-snooping disable
+set switch-controller-dhcp-snooping-option82 disable
+set switch-controller-dhcp-snooping-verify-mac disable
+set switch-controller-dynamic ''
+set switch-controller-feature none
+set switch-controller-igmp-snooping disable
+set switch-controller-igmp-snooping-fast-leave disable
+set switch-controller-igmp-snooping-proxy disable
+set switch-controller-iot-scanning disable
+set switch-controller-learning-limit 0
+set switch-controller-mgmt-vlan 4094
+set switch-controller-nac ''
+set switch-controller-netflow-collect disable
+set switch-controller-offload disable
+set switch-controller-offload-gw disable
+set switch-controller-offload-ip 0.0.0.0
+set switch-controller-rspan-mode disable
+set switch-controller-source-ip outbound
+set switch-controller-traffic-policy ''
+set system-id 00:00:00:00:00:00
+set system-id-type auto
+set tc-mode ptm
+set tcp-mss 0
+set trunk disable
+set trust-ip-1 0.0.0.0 0.0.0.0
+set trust-ip-2 0.0.0.0 0.0.0.0
+set trust-ip-3 0.0.0.0 0.0.0.0
+set trust-ip6-1 ::/0
+set trust-ip6-2 ::/0
+set trust-ip6-3 ::/0
+set username ''
+set vci 35
+set vectoring enable
+set vindex 0
+set vlan-protocol 8021q
+set vlanforward disable
+set vlanid 0
+set vpi 0
+set vrf 0
+set vrrp-virtual-mac disable
+set wccp disable
+set weight 0
+set wifi-5g-threshold -78
+set wifi-acl deny
+set wifi-ap-band any
+set wifi-auth PSK
+set wifi-auto-connect enable
+set wifi-auto-save disable
+set wifi-broadcast-ssid enable
+set wifi-dns-server1 0.0.0.0
+set wifi-dns-server2 0.0.0.0
+set wifi-encrypt AES
+set wifi-fragment-threshold 2346
+set wifi-gateway 0.0.0.0
+set wifi-key ''
+set wifi-keyindex 1
+set wifi-mac-filter disable
+set wifi-passphrase ''
+set wifi-radius-server ''
+set wifi-rts-threshold 2346
+set wifi-security wpa-personal
+set wifi-ssid fortinet
+set wifi-usergroup ''
+set wins-ip 0.0.0.0`;
+const FULL_IPV6 = `set ip6-mode static
+set nd-mode basic
+set nd-cert ''
+set nd-security-level 0
+set nd-timestamp-delta 300
+set nd-timestamp-fuzz 1
+set nd-cga-modifier ''
+set ip6-dns-server-override enable
+set ip6-allowaccess ''
+set ip6-send-adv disable
+set icmp6-send-redirect enable
+set ip6-manage-flag disable
+set ip6-other-flag disable
+set ip6-max-interval 600
+set ip6-min-interval 198
+set ip6-link-mtu 0
+set ra-send-mtu enable
+set ip6-reachable-time 0
+set ip6-retrans-time 0
+set ip6-default-life 1800
+set ip6-hop-limit 0
+set autoconf disable
+set unique-autoconf-addr disable
+set interface-identifier ::
+set ip6-prefix-mode dhcp6
+set ip6-delegated-prefix-iaid 0
+set ip6-upstream-interface ''
+set ip6-subnet ::/0
+set dhcp6-relay-service disable
+set dhcp6-relay-type regular
+set dhcp6-relay-source-interface disable
+set dhcp6-relay-ip ''
+set dhcp6-relay-source-ip ::
+set dhcp6-relay-interface-id ''
+set dhcp6-client-options ''
+set dhcp6-prefix-delegation disable
+set dhcp6-information-request disable
+set cli-conn6-status 0
+set vrrp-virtual-mac6 disable
+set vrip6_link_local ::`;
+const FULL_SETTINGS = `set allow-linkdown-path disable
+set allow-subnet-overlap disable
+set application-bandwidth-tracking disable
+set asymroute disable
+set asymroute-icmp disable
+set asymroute6 disable
+set asymroute6-icmp disable
+set auxiliary-session disable
+set bfd disable
+set bfd-desired-min-tx 250
+set bfd-detect-mult 3
+set bfd-dont-enforce-src-port disable
+set bfd-required-min-rx 250
+set block-land-attack disable
+set central-nat disable
+set comments ''
+set default-app-port-as-service enable
+set default-policy-expiry-days 30
+set default-voip-alg-mode proxy-based
+set deny-tcp-with-icmp disable
+set detect-unknown-esp enable
+set device ''
+set dhcp-proxy disable
+set dhcp-proxy-interface ''
+set dhcp-proxy-interface-select-method auto
+set dhcp-server-ip ''
+set dhcp6-server-ip ''
+set discovered-device-timeout 28
+set dyn-addr-session-check disable
+set ecmp-max-paths 255
+set email-portal-check-dns enable
+set ext-resource-session-check disable
+set firewall-session-dirty check-all
+set fqdn-session-check disable
+set fw-session-hairpin disable
+set gateway 0.0.0.0
+set gateway6 ::
+set h323-direct-model disable
+set http-external-dest fortiweb
+set ike-dn-format with-space
+set ike-policy-route disable
+set ike-port 500
+set ike-quick-crash-detect disable
+set ike-session-resume disable
+set ike-tcp-port 4500
+set internet-service-app-ctrl-size 32768
+set internet-service-database-cache disable
+set ip 0.0.0.0 0.0.0.0
+set ip6 ::/0
+set lan-extension-controller-addr ''
+set link-down-access enable
+set lldp-reception global
+set lldp-transmission global
+set location-id 0.0.0.0
+set mac-ttl 300
+set manageip ''
+set manageip6 ::/0
+set multicast-forward enable
+set multicast-skip-policy disable
+set multicast-ttl-notchange disable
+set nat46-force-ipv4-packet-forwarding disable
+set nat46-generate-ipv6-fragment-header disable
+set nat64-force-ipv6-packet-forwarding enable
+set ngfw-mode profile-based
+set opmode nat
+set policy-offload-level disable
+set prp-trailer-action disable
+set sccp-port 2000
+set sctp-session-without-init disable
+set ses-denied-traffic disable
+set sip-expectation disable
+set sip-nat-trace enable
+set sip-ssl-port 5061
+set sip-tcp-port 5060
+set sip-udp-port 5060
+set snat-hairpin-traffic enable
+set status enable
+set strict-src-check disable
+set tcp-session-without-syn disable
+set utf8-spam-tagging enable
+set v4-ecmp-mode source-ip-based
+set vdom-type traffic
+set vpn-stats-log ipsec pptp l2tp ssl
+set vpn-stats-period 600
+set wccp-cache-engine disable`;
+const FULL_ADDRESS6 = `set cache-ttl 0
+set color 0
+set comment ''
+set country ''
+set end-ip ::
+set epg-name ''
+set fabric-object disable
+set fqdn ''
+set host ::
+set host-type any
+set macaddr ''
+set obj-id ''
+set route-tag 0
+set sdn ''
+set sdn-tag ''
+set start-ip ::
+set template ''
+set tenant ''
+set type ipprefix
+set uuid 00000000-0000-0000-0000-000000000000`;
+
+test('I6: interface, IPv6, settings and IPv6 address blocks in full form read cleanly', () => {
+  const full = config({ settings: FULL_SETTINGS, more: object('firewall address6', 'six', `set ip6 2001:db8::/32\n${FULL_ADDRESS6}`),
+    policy: policy(base.replace('set srcaddr "all"', 'set srcaddr "all"\nset srcaddr6 "six"\nset dstaddr6 "six"')) })
+    .replace('set ip 10.0.1.1 255.255.255.0', `set ip 10.0.1.1 255.255.255.0\n${FULL_INTERFACE}\nconfig ipv6\nset ip6-address 2001:db8:1::1/64\n${FULL_IPV6}\nend`);
+  const firewall = read(full);
+  assert.deepEqual(firewall.notUnderstood, []);
+  assert.deepEqual(firewall.stages[0].rules.flatMap((rule) => rule.unread), []);
+  assert.deepEqual([firewall.links[1].addresses.length, firewall.links[1].enabled, firewall.learnsRoutes.yes, firewall.notCompared], [2, true, false, []]);
+});
