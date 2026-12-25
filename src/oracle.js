@@ -7,8 +7,9 @@
 // Links
 //  a. A row with no link on this side, or a disabled one, neither receives nor sends. As ingress: drop. As egress
 //     (settled, forced or taken from packet.egress): drop, checked after same-link.
-//     A packet of an IP version the ingress link does not carry is dropped before destination NAT; carries null
-//     makes that the condition carriesCondition() of model.js.
+//     A packet of an IP version the ingress link does not carry is dropped after destination NAT and the own-address
+//     check: untranslated traffic to the firewall itself is 'self' whatever the link carries. One that would be
+//     translated or forwarded is dropped; carries null makes that the condition carriesCondition() of model.js.
 //  b. A route (static or connected) out of a disabled link does not exist. 'drop' routes always do.
 // Route lookup
 //  c. Longest prefix, then lowest preference. If the routes left over name different links (or a link and
@@ -79,8 +80,6 @@ export function outcomeOf(firewall, side, linkIds, packet) {
     ...result,
   });
   if (!ingressLink?.enabled) return done('drop');
-  const carried = ingressLink.carries?.[family];
-  if (carried === false || (carried === null && !holds('rule', carriesCondition(firewall.vendor, family, packet.ingress)))) return done('drop');
 
   // The packet as dnat leaves it.
   let destination = packet.destination;
@@ -194,6 +193,10 @@ export function outcomeOf(firewall, side, linkIds, packet) {
   const isOwn = firewall.links.some((link) => link.enabled
     && link.addresses.some((each) => each.family === family && each.value === destination));
   if (translatedBy === null && isOwn) return done('self');
+
+  // Only now what the link carries: whether it takes packets to the firewall itself is not compared.
+  const carried = ingressLink.carries?.[family];
+  if (carried === false || (carried === null && !holds('rule', carriesCondition(firewall.vendor, family, packet.ingress)))) return done('drop');
 
   // Decision 4.
   const route = forcesOut === null ? lookup(destination) : { out: forcesOut, nextHop: null };

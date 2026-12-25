@@ -739,3 +739,25 @@ test('alternatives in one rule make one item; what happens without a condition s
 test('a change that no condition touches carries an empty when', () => {
   assert.deepEqual(ipv4(compare({}, { rules: [] }))[0].when, []);
 });
+
+/** Whether a destination as the report writes it ("a", "a/n" or "a-b") holds an address. */
+const holds = (text, address) => {
+  if (text === 'any') return true;
+  const [first, last] = text.split('-');
+  const { low, high } = last ? { low: ip(first), high: ip(last) } : range(first);
+  return low <= ip(address) && ip(address) <= high;
+};
+
+test('traffic to an own address does not depend on what the link carries', () => {
+  const report = compare(ports(undefined), ports({ 6: null }));
+  assert.equal(report.verdict, 'cannot-tell');
+  const items = report.unsure.filter((each) => each.ipVersion === 6);
+  assert.ok(items.length > 0);
+  // The links own 2001:db8:0::1, 2001:db8:1::1 and 2001:db8:2::1.
+  for (const each of items) {
+    for (const own of ['2001:db8::1', '2001:db8:1::1', '2001:db8:2::1']) {
+      assert.ok(!each.destinations.some((text) => holds(text, own)), `${own} in ${each.destinations}`);
+    }
+  }
+  assert.equal(compare(ports({ 6: false }), ports({ 6: null })).verdict, 'cannot-tell');
+});

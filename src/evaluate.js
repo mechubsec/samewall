@@ -518,10 +518,8 @@ export function evaluate(sets, firewall, side, linkTable, family) {
     const inside = and(region, domain);
     const dead = minus(inside, ingressUp);
     if (dead !== EMPTY) yield leaf(dead, 'drop', 'no-route');
-    const refused = minus(and(inside, ingressUp), ingressLive);
-    if (refused !== EMPTY) yield leaf(refused, 'drop', 'not-carried');
 
-    for (const [packets, branch] of dnatBranches(and(inside, ingressLive))) {
+    for (const [packets, branch] of dnatBranches(and(inside, ingressUp))) {
       const moved = { offset: branch.offset, portOffset: branch.portOffset };
       const base = { dnat: branch.dnat, translation: moved };
       let rest = packets;
@@ -530,6 +528,9 @@ export function evaluate(sets, firewall, side, linkTable, family) {
         if (self !== EMPTY) yield leaf(self, 'self', 'self', base);
         rest = minus(rest, self);
       }
+      const refused = minus(rest, ingressLive);
+      if (refused !== EMPTY) yield leaf(refused, 'drop', 'not-carried', base);
+      rest = and(rest, ingressLive);
       if (rest === EMPTY) continue;
 
       const classes = branch.forcesOut === null
