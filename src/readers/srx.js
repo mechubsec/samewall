@@ -175,7 +175,7 @@ function setStatements(lines) {
     const line = index + 1;
     const text = raw.replace(PROMPT, '').trim();
     if (NOISE.test(text) || text.startsWith('#')) return;
-    const words = text.match(/"(?:[^"\\]|\\.)*"|\[|\]|[^\s[\]"]+|"/g) ?? [];
+    const words = text.match(/"(?:[^"\\]|\\.)*"|<[^<>\s;{}"]*>|\[|\]|[^\s[\]"]+|"/g) ?? [];
     const verb = words.shift();
     if (EDIT_VERBS.has(verb)) throw new ReaderError(`Line ${line} is a "${verb}" command. Paste the output of "show configuration", not the commands that change it.`);
     const expanded = words.includes('"') ? null : expandLists(words);
@@ -203,7 +203,7 @@ function curlyStatements(lines) {
     const text = raw.replace(PROMPT, '');
     return NOISE.test(text) ? '' : text;
   }).join('\n');
-  const lexer = /\/\*[\s\S]*?\*\/|#[^\n]*|"(?:[^"\\\n]|\\.)*"|[{}[\];]|\n|[^\s{}[\];"]+|"/g;
+  const lexer = /\/\*[\s\S]*?\*\/|#[^\n]*|"(?:[^"\\\n]|\\.)*"|<[^<>\s;{}"]*>|[{}[\];]|\n|[^\s{}[\];"]+|"/g;
   const statements = [];
   const bad = [];
   const stack = [];
@@ -736,8 +736,9 @@ function addRoute(context, instance, family, tokens) {
   const prefix = parsePrefix(destination);
   if (!prefix || (prefix.family === 4) !== (family === 'inet')) return lost(context, 'routes');
   let target = model.routes.find((known) => known.instance === instance && known.prefix.family === prefix.family && known.prefix.value === prefix.value && known.prefix.length === prefix.length);
-  if (!target) model.routes.push(target = { instance, prefix, preference: 5, hops: new Map(), drop: false, lines: [], text: context.text });
+  if (!target) model.routes.push(target = { instance, prefix, preference: 5, hops: new Map(), drop: false, lines: [], text: context.text, said: [] });
   target.lines.push(line);
+  target.said.push(context.tokens.join(' '));
   const hop = (name) => entry(target.hops, name, () => ({ preference: null, via: null }));
   let at = 0;
   while (at < rest.length) {
@@ -931,18 +932,37 @@ function newTree() {
   };
 }
 
+/** True when the last token names one entry of a list, so that an entry from a group stands beside the others. */
+function isListEntry(tokens) {
+  const [a, b, c, d] = tokens;
+  const [before3, before2, before] = tokens.slice(-4);
+  if (['address', 'address-set', 'application', 'application-set'].includes(before) && ['address-set', 'application-set'].includes(before3)) return true;
+  if (before === 'qualified-next-hop') return true;
+  if (a === 'interfaces') return before === 'address' && (before2 === 'inet' || before2 === 'inet6');
+  if (a === 'routing-instances') return tokens.length === 4 && c === 'interface';
+  if (a === 'policy-options') return tokens.length === 4 && b === 'prefix-list';
+  if (a !== 'security') return false;
+  if (b === 'nat') return c === 'source' && d === 'pool' && before === 'address';
+  if (b !== 'zones') return false;
+  if (before === 'interfaces') return before3 === 'security-zone';
+  return (before === 'system-services' || before === 'protocols') && before2 === 'host-inbound-traffic';
+}
+
 /** Whether adding an inherited statement is certain to mean what Junos means by it. */
 function certain(tree, tokens, origin) {
   const last = tokens.length - 1;
   // The place a statement's own value goes must be empty, except where each word is a thing of its own.
-  const member = ['address', 'address-set', 'application', 'application-set'].includes(tokens[last - 1]) && ['address-set', 'application-set'].includes(tokens[last - 3]);
   const flag = tokens[last] === 'count' || tokens[last - 1] === 'log';
-  if (!member && !flag && tree.others(tokens, last, origin).some((word) => word !== tokens[last])) return false;
+  if (!isListEntry(tokens) && !flag && tree.others(tokens, last, origin).some((word) => word !== tokens[last])) return false;
   if (tokens.some((word, at) => choiceAt(tokens, at) && EXCLUSIVE.some((choices) => choices.has(word)
     && tree.others(tokens, at, origin).some((other) => other !== word && choices.has(other))))) return false;
   // An address has one value, however it is written.
   const address = tokens.includes('address-book') ? tokens.indexOf('address', tokens.indexOf('address-book') + 1) : -1;
   if (address >= 0 && tree.others(tokens, address + 2, origin).length) return false;
+  // Where a new term would go among the terms already there is not known.
+  const term = tokens.indexOf('term');
+  if ((tokens[0] === 'firewall' || tokens[0] === 'policy-options') && term >= 0
+    && !tree.next.has(prefixKey(tokens, term + 2)) && tree.others(tokens, term + 1, origin).length) return false;
   // Where a new policy or NAT rule would go in the order is not known.
   if (tokens[0] !== 'security' || (tokens[1] !== 'policies' && tokens[1] !== 'nat')) return true;
   const rule = tokens.indexOf(tokens[1] === 'nat' ? 'rule' : 'policy', 2);
@@ -1037,8 +1057,12 @@ function inherit(statements) {
     changed = false;
     // What is applied deeper down takes precedence.
     for (const point of [...points].sort((a, b) => b.path.length - a.path.length)) {
-      const { path, group, source } = point;
-      if (harmlessGroup(harmless, group)) continue;
+      const { path, group, source, via = [] } = point;
+      // Each cluster node applies its own group.
+      const stands = group === '${node}' ? ['node0', 'node1'].filter((name) => groups.has(name)) : [group];
+      if (stands.length && stands.every((name) => harmlessGroup(harmless, name))) continue;
+      const chain = [...via, group];
+      const excluded = (tokens) => except.some((off) => chain.includes(off.group) && off.path.every((word, i) => word === tokens[i]));
       if (!groups.has(group) || group.includes('${')) { failed.add(source); continue; }
       for (const each of groups.get(group)) {
         const body = each.tokens.slice(2);
@@ -1046,11 +1070,13 @@ function inherit(statements) {
         if (places === null || directive(body, 'apply-groups-except')) { failed.add(source); continue; }
         for (const tokens of places) {
           if (directive(tokens, 'apply-groups')) {
-            const nested = { path: tokens.slice(0, -2), group: tokens.at(-1), source };
-            if (points.some((known) => known.group === nested.group && known.path.join(' ') === nested.path.join(' '))) continue;
+            const nested = { path: tokens.slice(0, -2), group: tokens.at(-1), source, via: chain };
+            // A group met again on its own chain would go round for ever.
+            if (excluded(nested.path) || chain.includes(nested.group)) continue;
+            if (points.some((known) => known.group === nested.group && known.path.join(' ') === nested.path.join(' ') && (known.via ?? []).join(' ') === chain.join(' '))) continue;
             points.push(nested);
             changed = true;
-          } else if (!except.some((off) => off.group === group && off.path.every((word, i) => word === tokens[i]))) {
+          } else if (!excluded(tokens)) {
             changed = add(tokens, `${group} at ${path.join(' ')}`, { line: each.line, text: each.text, source }) || changed;
           }
         }
@@ -1107,7 +1133,7 @@ function checkInstances(state) {
   const policy = (name, raw, from, to, position) => acrossInstances(state, {
     from: instancesOf(state, from), to: instancesOf(state, to), lines: raw.lines, what: `policy ${name}`, scope: 'policy',
     // Which of two such policies comes first matters, so the position is part of the place.
-    place: `${position}\n${name}\n${raw.texts.join('\n')}`,
+    place: `${position}\n${name}\n${[...raw.texts].sort().join('\n')}`,
   });
   for (const { from, to, rules } of model.pairs.values()) {
     [...rules].forEach(([name, raw], position) => policy(name, raw, zones([from]), zones([to]), `${from} ${to} ${position}`));
@@ -1148,10 +1174,36 @@ function hash(text) {
 const isRuleText = ({ tokens: [top, section, third, fourth] }) => top === 'security'
   && ((section === 'policies' && (third === 'from-zone' || third === 'global')) || (section === 'nat' && fourth === 'rule-set'));
 
+/** Words that begin something whose place among its neighbours matters. */
+const ORDERED = words('policy rule term rule-set input-list output-list import export import-rib apply-groups apply-groups-except');
+
+/**
+ * Statements as one text that does not depend on how unrelated statements are interleaved. What stands in an
+ * ordered list keeps its order.
+ */
+function canonical(statements) {
+  return statements.map(({ tokens }) => {
+    const at = tokens.findIndex((word) => ORDERED.has(word));
+    return { container: (at < 0 ? tokens : tokens.slice(0, tokens[0] === 'groups' ? Math.max(at, 2) : at)).join(' '), whole: tokens.join(' ') };
+  }).sort((a, b) => (a.container < b.container ? -1 : Number(a.container > b.container))).map((each) => each.whole).join('\n');
+}
+
+/** What says how the config is put together, or cannot change what is forwarded. */
+const isBookkeeping = ({ tokens }) => ['groups', 'system', 'snmp', 'chassis'].includes(tokens[0]) || isDirective(tokens)
+  || (tokens[0] === 'interfaces' && (tokens[1] === 'interface-range' || MANAGEMENT_PORT.test(tokens[1] ?? '')));
+
+/**
+ * The statements that keys are made from. Where every group and range was applied, they are left out, so that
+ * a plain export reads like a `| display inheritance` one. An apply-path may read anything, so it keeps all.
+ */
+function keyed(statements) {
+  const whole = !statements.some((each) => each.unexpanded || each.tokens.includes('apply-path'));
+  return statements.filter((each) => each.tokens[0] !== 'version' && each.tokens[1] !== 'host-name' && !(whole && isBookkeeping(each)));
+}
+
 /** Keys that are equal on two sides only if the statement, its rule and every definition are the same text. */
-function unreadMaker(statements) {
-  const definitions = hash(statements.filter((each) => !isRuleText(each) && each.tokens[0] !== 'version' && each.tokens[1] !== 'host-name')
-    .map((each) => each.tokens.join(' ')).sort().join('\n'));
+function unreadMaker(definitionText) {
+  const definitions = hash(definitionText);
   return ({ line, text }, place = text) => ({ line, text, shared: true, key: `srx:${hash(`${definitions}\n${place}`)}` });
 }
 
@@ -1593,7 +1645,7 @@ function buildLinks(state) {
 
 function buildRoutes(state) {
   const { model, firewall } = state;
-  const unknown = (route, text) => firewall.notUnderstood.push({ ...state.unread({ line: route.lines[0], text: `${text}: ${route.text}` }), scope: 'routes' });
+  const unknown = (route, text) => firewall.notUnderstood.push({ ...state.unread({ line: route.lines[0], text: `${text}: ${route.text}` }, `${text}: ${[...route.said].sort().join('\n')}`), scope: 'routes' });
   const connected = (address) => firewall.links.find((link) => link.enabled && link.addresses.some((prefix) => inside(prefix, address.family, address.value)));
   for (const route of model.routes.filter((each) => each.instance === state.instance)) {
     const { prefix, lines } = route;
@@ -1710,10 +1762,12 @@ export function readSrx(text, { context } = {}) {
 
   const firewall = newFirewall('srx');
   firewall.name = model.name;
-  const unread = unreadMaker(statements);
-  const digest = (start) => hash(statements.filter((each) => each.tokens.join(' ').startsWith(start)).map((each) => each.tokens.join(' ')).sort().join('\n'));
+  const defining = keyed(statements);
+  const definitionText = canonical(defining.filter((each) => !isRuleText(each)));
+  const unread = unreadMaker(definitionText);
+  const digest = (start) => hash(canonical(defining.filter((each) => each.tokens.join(' ').startsWith(start))));
   const state = {
-    model, firewall, unread, instance, links: [], elsewhere: new Map(), everything: statements.map((each) => each.tokens.join(' ')).join('\n'),
+    model, firewall, unread, instance, links: [], elsewhere: new Map(), everything: canonical(defining),
     feedDefinitions: digest('security dynamic-address'),
     categoryDefinitions: `${digest('security utm')}:${digest('security content-security')}`,
     profileDefinitions: digest('services user-identification'),
@@ -1785,7 +1839,7 @@ export function readSrx(text, { context } = {}) {
   if (model.steering.length) {
     firewall.steersTraffic = {
       yes: true, why: 'filter-based or application-based forwarding', lines: model.steering.map((each) => each.line),
-      key: `srx:${hash(statements.filter((each) => !isRuleText(each)).map((each) => each.tokens.join(' ')).sort().join('\n'))}`,
+      key: `srx:${hash(definitionText)}`,
     };
   }
   for (const [what, lines] of model.notCompared) firewall.notCompared.push({ what, lines: [...lines] });

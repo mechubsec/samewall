@@ -15,8 +15,11 @@ What the reader does not judge, or judges on weaker evidence. None of it has bee
 - IPv6 when `security forwarding-options family inet6 mode` is not set. The default differs between platforms.
 - `source-address-excluded` or `destination-address-excluded` with addresses of one IP version only, when IPv6 is forwarded.
 - `apply-groups` or `interface-range` where the result is not certain: a second value for a setting that takes one, the other of
-  two choices, a new policy or NAT rule (its place in the order), an unknown group or `${node}`, patterns beyond `*` and `?`.
-  Export with `show configuration | display inheritance | no-more` instead.
+  two choices, a new policy or NAT rule or a new filter term beside others (its place in the order), an unknown group,
+  `${node}` unless both node groups cannot change forwarding, patterns beyond `*` and `?`. A second value in a list such as
+  a policy's `source-address` also counts as uncertain. Export with `show configuration | display inheritance | no-more` instead.
+- A plain and a `display inheritance` export of one device give the same unread entries only where every group and range
+  was applied and nothing uses `apply-path`.
 - `next-table`, several next hops of equal preference, and a next hop that is not on a connected network.
 
 ## Routing instances

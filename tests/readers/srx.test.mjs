@@ -660,3 +660,121 @@ set security zones security-zone trust interfaces ge-0/0/6.0
   const odd = small('set interfaces interface-range lan member "ge-0/0/[1-3]"\nset interfaces interface-range lan unit 0 family inet mtu 1500\n');
   assert.match(odd.notUnderstood[0].text, ADVICE);
 });
+
+// ---------------------------------------------------------------- fix round 3
+
+const allKeys = (firewall) => [
+  ...firewall.notUnderstood.map((each) => `${each.scope} ${each.key}`),
+  ...firewall.stages.flatMap((stage) => stage.rules.flatMap((rule) => rule.unread.map((each) => `${rule.name} ${each.key}`))),
+  firewall.steersTraffic.key,
+].sort();
+const keysOf = (more) => allKeys(small(more));
+// A rule nobody can read, so that there is a key to look at.
+const ODD = policy('odd', 'match shiny x');
+
+test('a key keeps the order of what has an order', () => {
+  const rule = (name, action) => `set groups g security policies from-zone trust to-zone untrust policy ${name} match source-address any destination-address any application any
+set groups g security policies from-zone trust to-zone untrust policy ${name} then ${action}
+`;
+  assert.notDeepEqual(keysOf(`${rule('p1', 'deny')}${rule('p2', 'permit')}set apply-groups g\n`), keysOf(`${rule('p2', 'permit')}${rule('p1', 'deny')}set apply-groups g\n`));
+  const lists = (order) => `${rule('p1', 'deny').replace(/groups g/g, 'groups a')}${rule('p2', 'permit').replace(/groups g/g, 'groups b')}set apply-groups [ ${order} ]\n`;
+  assert.notDeepEqual(keysOf(lists('a b')), keysOf(lists('b a')));
+  const term = (name, then) => `set firewall family inet filter f term ${name} then ${then}\n`;
+  const filtered = 'set interfaces ge-0/0/1 unit 0 family inet filter input f\n';
+  assert.notDeepEqual(keysOf(filtered + term('a', 'discard') + term('b', 'accept')), keysOf(filtered + term('b', 'accept') + term('a', 'discard')));
+  const old = (name, then) => `set firewall filter f term ${name} then ${then}\n`;
+  assert.notDeepEqual(keysOf(filtered + old('a', 'discard') + old('b', 'accept')), keysOf(filtered + old('b', 'accept') + old('a', 'discard')));
+  const inputs = (list) => `set interfaces ge-0/0/1 unit 0 family inet filter input-list [ ${list} ]\n`;
+  assert.notDeepEqual(keysOf(inputs('f g')), keysOf(inputs('g f')));
+  // The order of addresses in the book means nothing.
+  const two = ['set security address-book global address x 10.0.7.0/24\n', 'set security address-book global address y 10.0.8.0/24\n'];
+  assert.deepEqual(keysOf(ODD + two[0] + two[1]), keysOf(ODD + two[1] + two[0]));
+});
+
+test('apply-groups-except also stops the groups nested inside the excluded one', () => {
+  const nested = `set groups H security policies default-policy permit-all
+set groups G security policies apply-groups H
+set apply-groups G
+`;
+  assert.equal(small(nested).stages[0].otherwise.length, 2);
+  const excepted = small(`${nested}set security policies apply-groups-except G\n`);
+  assert.equal(excepted.stages[0].otherwise.length, 1);
+});
+
+test('a wildcard with brackets is one word, quoted or not', () => {
+  for (const pattern of ['<ge-[0-9]*>', '"<ge-[0-9]*>"', '<[a-z]*>']) {
+    const set = `set groups g interfaces ${pattern} unit 0 family inet filter input f\nset interfaces ge-0/0/1 apply-groups g\n`;
+    assert.ok(small(set).notUnderstood.some((each) => ADVICE.test(each.text)), pattern);
+    const curly = `groups { g { interfaces { ${pattern} { unit 0 { family inet { filter { input f; } } } } } } }
+interfaces { ge-0/0/1 { apply-groups g; unit 0 { family inet { address 10.0.1.1/24; } } } }
+security { zones { security-zone trust { interfaces { ge-0/0/1.0; } } } }`;
+    assert.ok(read(curly).notUnderstood.some((each) => ADVICE.test(each.text)), pattern);
+  }
+});
+
+test('a plain export and an inherited export give the same keys where the groups are certain', () => {
+  const grouped = `set groups g security address-book global address extra 10.0.7.0/24
+set groups g security zones security-zone trust host-inbound-traffic system-services ssh
+set groups g routing-options static route 10.5.0.0/16 next-hop 192.0.2.99
+set groups node0 system host-name a
+set groups node1 system host-name b
+set apply-groups "\${node}"
+set apply-groups g
+`;
+  const inherited = `set routing-options static route 10.5.0.0/16 next-hop 192.0.2.99
+set security address-book global address extra 10.0.7.0/24
+set security zones security-zone trust host-inbound-traffic system-services ssh
+`;
+  const filtered = `${ODD}set interfaces ge-0/0/1 unit 0 family inet filter input f\nset firewall family inet filter f term t then routing-instance other\n`;
+  assert.deepEqual(keysOf(grouped + filtered), keysOf(inherited + filtered));
+  assert.equal(keysOf(grouped + filtered).length, 4);
+  // With a group that cannot be applied in full, the two stay apart.
+  assert.notDeepEqual(keysOf(`set apply-groups nowhere\n${filtered}`), keysOf(filtered));
+});
+
+test('named lists take what a group adds beside what is there', () => {
+  const firewall = small(`set groups g interfaces ge-0/0/1 unit 0 family inet address 10.0.3.1/24
+set groups g interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8::3/64
+set groups g interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8::4/64
+set groups g security zones security-zone trust interfaces ge-0/0/5.0
+set groups g security zones security-zone trust host-inbound-traffic system-services ping
+set groups g security nat source pool o address 192.0.2.2/32
+set groups g routing-options static route 10.5.0.0/16 qualified-next-hop 203.0.113.3 preference 7
+set security zones security-zone trust host-inbound-traffic system-services ssh
+set security nat source pool o address 192.0.2.1/32
+set routing-options static route 10.5.0.0/16 qualified-next-hop 203.0.113.1 preference 6
+set apply-groups g
+`);
+  assert.deepEqual(firewall.notUnderstood, []);
+  const lan = firewall.links.find((link) => link.name === 'ge-0/0/1.0');
+  assert.equal(lan.addresses.length, 4);
+  assert.equal(firewall.links.find((link) => link.name === 'ge-0/0/5.0').zone, 'trust');
+  assert.equal(firewall.routes.length, 2);
+});
+
+test('groups: node, undefined, deactivated, apply-path and curly inheritance comments', () => {
+  const deny = 'set groups g security policies default-policy permit-all\nset apply-groups g\n';
+  const reported = (text) => small(text).notUnderstood.some((each) => ADVICE.test(each.text));
+  assert.equal(reported('set groups node0 security policies default-policy permit-all\nset apply-groups "${node}"\n'), true);
+  assert.equal(reported('set apply-groups nowhere\n'), true);
+  assert.equal(small(deny).stages[0].otherwise.length, 2);
+  for (const off of ['deactivate apply-groups g\n', 'deactivate apply-groups\n']) {
+    const firewall = small(deny + off);
+    assert.deepEqual([firewall.stages[0].otherwise.length, firewall.notUnderstood], [1, []], off);
+  }
+  const gone = small(`${deny}deactivate groups g\n`);
+  assert.equal(gone.stages[0].otherwise.length, 1);
+  // What a prefix list takes from elsewhere in the config is in the key with everything else.
+  const path = (server) => `set policy-options prefix-list p apply-path "system ntp server <*>"\nset system ntp server ${server}\nset interfaces ge-0/0/1 unit 0 family inet filter input f\nset firewall family inet filter f term t from prefix-list p\n`;
+  assert.notDeepEqual(keysOf(path('192.0.2.1')), keysOf(path('192.0.2.2')));
+  const curly = `## Last commit: 2026-12-24 by admin
+interfaces {
+    ##
+    ## 'ge-0/0/1' was inherited from group 'g'
+    ##
+    ge-0/0/1 { unit 0 { family inet { ## '10.0.1.1/24' was inherited from group 'g'
+        address 10.0.1.1/24; } } }
+}
+security { zones { security-zone trust { interfaces { ge-0/0/1.0; } } } }`;
+  assert.deepEqual([read(curly).notUnderstood, read(curly).links[0].addresses.length], [[], 1]);
+});
