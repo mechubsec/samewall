@@ -9,6 +9,7 @@ import { parseIp } from '../src/ip.js';
 import { pairLinks, parseMap } from '../src/links.js';
 import { outcomeOf } from '../src/oracle.js';
 import { readConfig } from '../src/readers/index.js';
+import { toMarkdown } from '../src/report.js';
 import { CHANGES, CONDITIONAL, KINDS, LEARNING, REWRITES, SAMPLES, compare, edit, mapBetween, sampleOf, summary } from './mutate.mjs';
 
 // ---- The same office in every dialect ----
@@ -25,11 +26,11 @@ test('the office is the same in all four dialects, and curly against display set
 
 // An invented statement inside one rule.
 const UNREAD = new Map([
-  ['office.srx.set', [['policy hq-rdp then permit', 'policy hq-rdp then permit\nset security policies from-zone vpn to-zone trust policy hq-rdp match x-invented-knob 5']]],
-  ['office.srx.conf', [['policy hq-rdp {\n', 'policy hq-rdp {\n                x-invented-knob 5;\n']]],
-  ['office.fortigate.conf', [['set name "hq-rdp"', 'set name "hq-rdp"\n        set x-invented-knob enable']]],
-  ['office.panos.xml', [['<entry name="hq-rdp">', '<entry name="hq-rdp"><x-invented-knob>yes</x-invented-knob>']]],
-  ['office.asa.cfg', [['object RDP-HOSTS eq 3389', 'object RDP-HOSTS eq 3389 x-invented-knob']]],
+  ['office.srx.set', [['policy hq-rdp then permit', 'policy hq-rdp then permit\nset security policies from-zone vpn to-zone trust policy hq-rdp match x-invented-knob Hunter2-value']]],
+  ['office.srx.conf', [['policy hq-rdp {\n', 'policy hq-rdp {\n                x-invented-knob Hunter2-value;\n']]],
+  ['office.fortigate.conf', [['set name "hq-rdp"', 'set name "hq-rdp"\n        set x-invented-knob Hunter2-value']]],
+  ['office.panos.xml', [['<entry name="hq-rdp">', '<entry name="hq-rdp"><x-invented-knob>Hunter2-value</x-invented-knob>']]],
+  ['office.asa.cfg', [['object RDP-HOSTS eq 3389', 'object RDP-HOSTS eq 3389 x-invented-knob Hunter2-value']]],
 ]);
 
 test('each sample is the same as itself, also with an unread statement in it', () => {
@@ -38,7 +39,11 @@ test('each sample is the same as itself, also with an unread statement in it', (
       const report = compare(text, text);
       assert.deepEqual([report.verdict, report.blockers], ['same', []], `${sample.file}: ${summary(report)}`);
     }
-    assert.equal(compare(sample.text, edit(sample.text, UNREAD.get(sample.file))).verdict, 'cannot-tell', sample.file);
+    const report = compare(sample.text, edit(sample.text, UNREAD.get(sample.file)));
+    assert.equal(report.verdict, 'cannot-tell', sample.file);
+    assert.ok(report.notUnderstood.some((each) => each.side === 'right'), sample.file);
+    assert.ok(report.notUnderstood.every((each) => each.side === 'right'), sample.file);
+    assert.doesNotMatch(toMarkdown(report), /Hunter2-value/, sample.file);
   }
 });
 

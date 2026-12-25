@@ -344,6 +344,8 @@ It needs Node 22 or later and has no dependencies. `npx github:mechubsec/samewal
 `action.yml` is a composite action. Its inputs are `path`, `map`, `comment` (default false) and `fail-on` (`different`, `cannot-tell` or `never`; default `different`).
 It compares the file at the pull request's base commit with the file at its head, and writes the Markdown report to the job summary.
 With `comment: true` it also keeps one comment up to date on the pull request. If the token may not comment, as on a fork, it writes only the summary.
+When "can't tell" passes because `fail-on` is `different` or `never`, the comment and the summary open with a warning that a green check does not mean the two configs are the same.
+The report under it lists what samewall could not read first.
 Inputs reach the shell through environment variables, never by substitution into the script.
 
 ## How we know it works

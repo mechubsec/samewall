@@ -52,6 +52,19 @@ test('text: verdict first, then differences, unsettled, not compared', () => {
   for (const line of text.split('\n')) assert.ok(line.length <= 80, line);
 });
 
+test('text and markdown: "can\'t tell" shows "Not understood" before every other section', () => {
+  const titles = (shown, pattern) => [...shown.matchAll(pattern)].map(([, title]) => title);
+  const forms = [[toText, /^([A-Z][^:\n]*?)(?: \(\d+\))?$/gm], [toMarkdown, /^### (.*?)(?: \(\d+\))?$/gm]];
+  const report = { ...fixture(), cut: true };
+  for (const [form, pattern] of forms) {
+    // The text form starts with the verdict, which is a title of its own shape.
+    const sections = (verdict) => titles(form({ ...report, verdict }), pattern).filter((title) => title !== 'DIFFERENT' && title !== "CAN'T TELL");
+    const usual = sections('different');
+    assert.ok(usual.indexOf('Not understood') > 0, usual.join());
+    assert.deepEqual(sections('cannot-tell'), ['Not understood', ...usual.filter((title) => title !== 'Not understood')]);
+  }
+});
+
 test('text and markdown: a cut list and the changed lines are shown', () => {
   const report = { ...fixture(), cut: true, changedLines: { left: [3, 4], right: [9] } };
   for (const shown of [toText(report), toMarkdown(report)]) {

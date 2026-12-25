@@ -441,6 +441,27 @@ test('"different" says in the headline how many statements were not understood',
   assert.match(compare(lines, { ...lines, rules: [] }).headline, /: 1 difference; 2 statements were not understood\.$/);
 });
 
+test('notUnderstood lists the unread entries of rules too, each once, left first and by line', () => {
+  const entry = (line, text) => ({ line, text, key: text, shared: false });
+  const left = {
+    rules: [rule('ssh', { match: match({ services: tcp(22) }) }), web({}, { unread: [entry(30, 'set in-rule')] })],
+    notUnderstood: [{ ...entry(40, 'set loose'), scope: 'policy' }],
+  };
+  const both = entry(12, 'set in-nat');
+  const right = {
+    rules: [],
+    dnat: [dnatRule('odd', '10.1.20.10', { unread: [entry(20, 'set in-dnat'), both] })],
+    snat: [snatRule('odd', { kind: 'none' }, { unread: [both, entry(8, 'set in-snat'), entry(12, 'set other')] })],
+  };
+  const report = compare(left, right);
+  assert.deepEqual(report.notUnderstood.map(({ side, line, text }) => `${side} ${line} ${text}`), [
+    'left 30 set in-rule', 'left 40 set loose',
+    'right 8 set in-snat', 'right 12 set in-nat', 'right 12 set other', 'right 20 set in-dnat',
+  ]);
+  assert.equal(report.verdict, 'different');
+  assert.match(report.headline, /; 6 statements were not understood\.$/);
+});
+
 test('a statement with one text and two keys says that something behind it differs', () => {
   const lines = (key) => ({ notUnderstood: [{ line: 4, text: 'set odd thing', key, shared: true, scope: 'policy' }] });
   assert.deepEqual(compare(lines('one'), lines('two')).blockers, ['set odd thing (old line 4, new line 4) is on both sides, but it or something it depends on differs']);

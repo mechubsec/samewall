@@ -105,9 +105,11 @@ const text = readFileSync(newFile, 'utf8');
 if (text.startsWith('crash')) throw new Error('boom');
 if (text.startsWith('silent')) process.exit(0);
 if (text.startsWith('long')) { console.error('samewall: ' + 'y'.repeat(9000)); process.exit(3); }
-const code = { same: 0, different: 1, unsure: 2 }[text.split(/\\s/)[0]] ?? 3;
+const word = text.split(/\\s/)[0];
+const code = { same: 0, different: 1, unsure: 2, unread: 2 }[word] ?? 3;
 if (code === 3) console.error('samewall: cannot read this');
 else console.log('## samewall: X\\n\\n\\x60\\x60 100% sure::not \\x60 here \\x60\\x60\\nREPORT old=' + readFileSync(oldFile, 'utf8').trim() + ' new=' + text.trim() + (map ? ' map=' + readFileSync(map.slice(6), 'utf8').trim() : ''));
+if (word === 'unread') console.log('\\n### Not understood\\n\\n- old line 1: \\x60 set odd \\x60');
 process.exitCode = code;
 `;
 
@@ -261,11 +263,11 @@ test("action: a can't tell that passes is annotated and said in the summary", ()
     const result = runAction('x', 'unsure', { INPUT_FAIL_ON: failOn });
     assert.equal(result.status, 0, result.output);
     assert.match(result.output, /^::warning::samewall can't tell: 100%25 sure::not ` here$/m);
-    assert.match(result.summary, /could not prove the configs equal/);
+    assert.match(result.summary, /^> \[!WARNING\]$/m);
   }
   for (const [head, failOn] of [['same', 'different'], ['unsure', 'cannot-tell']]) {
     const result = runAction('x', head, { INPUT_FAIL_ON: failOn });
-    assert.doesNotMatch(result.output + result.summary, /can't tell:|could not prove/);
+    assert.doesNotMatch(result.output + result.summary, /can't tell:|\[!WARNING\]/);
   }
 });
 
@@ -296,6 +298,33 @@ test('action: no permission to comment is a warning', () => {
   const result = runAction('x', 'same', { INPUT_COMMENT: 'true', GH_FAIL: '1' });
   assert.equal(result.status, 0, result.output);
   assert.match(result.output, /::warning::/);
+});
+
+test('action: a passing "can\'t tell" opens the comment and the job summary with a warning', () => {
+  const box = (failOn, last) => [
+    '> [!WARNING]',
+    "> **A green check here does not mean that the two configs are the same.** samewall can't tell whether they are.",
+    `> The check passes only because \`fail-on\` is \`${failOn}\`. ${last}`,
+    '', '',
+  ].join('\n');
+  const listed = 'What samewall could not read is listed first, under "Not understood".';
+  for (const [head, failOn, last] of [['unread', 'different', listed], ['unread', 'never', listed], ['unsure', 'different', 'The reasons are listed below.']]) {
+    const result = runAction('x', head, { INPUT_COMMENT: 'true', INPUT_FAIL_ON: failOn });
+    assert.equal(result.status, 0, result.output);
+    assert.ok(result.summary.startsWith(box(failOn, last)), result.summary);
+    assert.ok(result.gh.includes(`<!-- samewall:-n my configs/fire wall.conf -->\n${box(failOn, last)}At commit ${result.headSha.slice(0, 12)}.\n\n`), result.gh);
+  }
+});
+
+test('action: nothing else gets the warning', () => {
+  const env = { INPUT_COMMENT: 'true' };
+  for (const [base, head, failOn] of [
+    ['x', 'same', 'different'], ['x', 'different', 'never'], ['x', 'unread', 'cannot-tell'], ['x', 'broken', 'never'], [null, 'unread', 'different'],
+  ]) {
+    const result = runAction(base, head, { ...env, INPUT_FAIL_ON: failOn });
+    assert.doesNotMatch(result.summary + result.gh, /\[!WARNING\]|green check/, `${head} ${failOn}`);
+    assert.match(result.gh, / -->\nAt commit /, `${head} ${failOn}`);
+  }
 });
 
 test('action: inputs reach the script only through env', () => {

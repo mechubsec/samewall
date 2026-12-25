@@ -1208,13 +1208,21 @@ function buildReport(context, left, right, map, contexts) {
   if (context.different) verdict = 'different';
   else if (context.unsettled || blockers.length || assumptions.length) verdict = 'cannot-tell';
 
+  // Loose statements and those inside rules. A NAT rule can sit in both NAT lists.
+  const notUnderstood = SIDES.flatMap((side) => {
+    const { notUnderstood: loose, stages, dnat, snat } = context.firewalls[side];
+    const inRules = [...stages.flatMap((stage) => stage.rules), ...dnat, ...snat].flatMap((rule) => rule.unread);
+    const once = new Map([...loose, ...inRules].map(({ line, text }) => [`${line} ${text}`, { side, line, text }]));
+    return [...once.values()].sort((a, b) => a.line - b.line);
+  });
+
   const atLeast = (which) => (context.cut[which] ? 'at least ' : '');
   const count = `${atLeast('differences')}${plural(differences.length, 'difference')}`;
   const unsettled = unsure.length ? `${atLeast('unsure')}${plural(unsure.length, 'thing')} the configs cannot settle` : '';
   let headline = 'These two firewalls treat every packet the same, for the traffic compared.';
   if (alone) headline = `${sentenceOfNothing}.${contexts ? ' Traffic between routing tables is not compared in this version.' : ''}`;
   else if (verdict === 'different') {
-    const unread = left.notUnderstood.length + right.notUnderstood.length;
+    const unread = notUnderstood.length;
     const missed = unread ? `; ${plural(unread, 'statement')} ${unread === 1 ? 'was' : 'were'} not understood` : '';
     headline = `These two firewalls do not treat every packet the same: ${count}${unsettled ? `, and ${unsettled}` : ''}${missed}.`;
   }
@@ -1251,7 +1259,7 @@ function buildReport(context, left, right, map, contexts) {
     cut: context.cut.differences || context.cut.unsure,
     assumptions,
     blockers,
-    notUnderstood: [['left', left], ['right', right]].flatMap(([name, firewall]) => firewall.notUnderstood.map(({ line, text }) => ({ side: name, line, text }))),
+    notUnderstood,
     notCompared: [
       ...notComparedOf(context, 'left', left),
       ...notComparedOf(context, 'right', right),
