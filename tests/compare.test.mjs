@@ -166,9 +166,24 @@ test('false same: nothing paired compares no traffic', () => {
   assert.match(report.headline, /no traffic was compared/);
 });
 
+test('a difference that happens only when a condition applies says so, and is not exact', () => {
+  const nights = [[condition('schedule:nights')]];
+  const report = compare({}, { rules: [web({ conditions: nights })], routes: [route('0.0.0.0/0', 'wan', '203.0.113.4')] });
+  assert.equal(report.verdict, 'different');
+  const line = (kind) => ipv4(report).find((each) => each.kind === kind);
+  assert.equal(line('closed').exact, false);
+  assert.match(line('closed').text, /^Some hosts on lan can no longer reach .* by tcp 443, when schedule:nights \(new config only\) does not apply\.$/);
+  assert.equal(line('changed').exact, false);
+  assert.match(line('changed').text, /by tcp 443 is handled differently, when schedule:nights \(new config only\) applies: before, /);
+});
+
+test('the headline of a cannot-tell names the first reason', () => {
+  assert.match(compare({}, steers('a')).headline, /^Cannot tell whether these two firewalls are the same: the new side steers traffic \(\d+ things?\)\.$/);
+});
+
 test('the headline says both what cannot be settled and what blocks', () => {
   const report = compare({}, { rules: [web({ conditions: [[condition('user:staff')]] })] }, { mapText: 'nonsense' });
-  assert.match(report.headline, /: 1 thing the configs cannot settle; line 1 of the link map cannot be read: nonsense\.$/);
+  assert.equal(report.headline, 'Cannot tell whether these two firewalls are the same: user:staff (new config only) (1 thing); line 1 of the link map cannot be read: nonsense.');
 });
 
 test('one side forwards and the other never can: opened, although the egress is unknown', () => {

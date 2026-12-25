@@ -387,15 +387,17 @@ function dependsOn(context, space, pair, side) {
 
 const labelOf = (space, name) => space.a.labels.get(name) ?? space.b.labels.get(name) ?? name;
 
+/** A condition's label, saying so when only one config asks about it. */
+const labelledBy = (space, name) => {
+  const inLeft = space.a.labels.has(name);
+  if (inLeft && space.b.labels.has(name)) return labelOf(space, name);
+  return `${labelOf(space, name)} (${inLeft ? 'old' : 'new'} config only)`;
+};
+
 /** Why one pair of decisions cannot be settled, in words. */
 function reasonsFor(context, space, { both, left, right, separate }) {
-  const { sets, a, b, unknown } = space;
-  const why = sets.variablesIn(both).map((name) => {
-    const inLeft = a.labels.has(name);
-    const inRight = b.labels.has(name);
-    if (inLeft && inRight) return labelOf(space, name);
-    return `${labelOf(space, name)} (${inLeft ? 'old' : 'new'} config only)`;
-  });
+  const { sets, unknown } = space;
+  const why = sets.variablesIn(both).map((name) => labelledBy(space, name));
   if (separate) {
     const reasonOf = (side) => [...unknown[side]].find(([, set]) => sets.and(set, both) !== sets.EMPTY)?.[0] ?? null;
     why.push(reasonWords(reasonOf('left'), reasonOf('right')));
@@ -505,7 +507,7 @@ function describe(context, space, group, domain) {
   boxes.push(service.box);
   const projected = sets.forSome(sets.forSome(set, 'conditions'), 'egress');
   const box = sets.forSome(and(boxes.reduce((result, each) => and(result, each), ALL), domain), 'egress');
-  const exact = !truncated && projected === box;
+  let exact = !truncated && projected === box;
 
   // Sources that the routes place behind the link they arrive on make the better example.
   const likely = or(a.likelySources(), b.likelySources());
@@ -559,6 +561,19 @@ function describe(context, space, group, domain) {
     };
   };
 
+  // A line that holds only for some answers to a condition must say which.
+  let when = '';
+  if (!group.isUnsure && sets.forSome(set, 'conditions') !== sets.forAll(set, 'conditions')) {
+    const phrases = sets.variablesIn(set).map((name) => {
+      const variable = sets.variable(name);
+      const label = labelledBy(space, name);
+      if (and(set, variable) === EMPTY) return `${label} does not apply`;
+      return sets.minus(set, variable) === EMPTY ? `${label} applies` : `depending on ${label}`;
+    });
+    when = phrases.every((each) => each.startsWith('depending')) ? joined(phrases) : `when ${joined(phrases)}`;
+    exact = false;
+  }
+
   const difference = {
     kind: group.kind, cause: group.cause, ipVersion: family,
     from: from.map(nameOf), to: to.map(nameOf), sources, destinations, services: service.services,
@@ -566,11 +581,11 @@ function describe(context, space, group, domain) {
     unlikelySource, count: group.pairs.size, text: '',
     ...(group.isUnsure ? { why: group.why.length ? group.why : ['the configs do not settle it'] } : {}),
   };
-  difference.text = sentence(difference, group.byPacketEgress);
+  difference.text = sentence(difference, group.byPacketEgress, when);
   return difference;
 }
 
-function sentence(difference, byPacketEgress) {
+function sentence(difference, byPacketEgress, when) {
   const anyHost = difference.sources[0] === 'any';
   const who = anyHost ? '' : joined(difference.sources);
   const where = difference.destinations[0] === 'any' ? 'any address' : joined(difference.destinations);
@@ -585,9 +600,10 @@ function sentence(difference, byPacketEgress) {
     const verb = { opened: 'can newly reach', closed: 'can still reach', changed: 'are treated the same when they reach' }[difference.kind];
     return `Cannot tell whether ${hosts} ${verb} ${where}${on} by ${by}: ${difference.why.join('; ')}.`;
   }
-  if (difference.kind === 'opened') return `${Hosts} can now reach ${where}${on} by ${by}.`;
-  if (difference.kind === 'closed') return `${Hosts} can no longer reach ${where}${on} by ${by}.`;
-  return `${difference.exact ? 'Traffic' : 'Some traffic'} from ${anyHost ? '' : `${who} on `}${from} to ${where}${on} by ${by} is handled differently: before, ${difference.left.result}; now, ${difference.right.result}.`;
+  const only = when ? `, ${when}` : '';
+  if (difference.kind === 'opened') return `${Hosts} can now reach ${where}${on} by ${by}${only}.`;
+  if (difference.kind === 'closed') return `${Hosts} can no longer reach ${where}${on} by ${by}${only}.`;
+  return `${difference.exact ? 'Traffic' : 'Some traffic'} from ${anyHost ? '' : `${who} on `}${from} to ${where}${on} by ${by} is handled differently${only}: before, ${difference.left.result}; now, ${difference.right.result}.`;
 }
 
 // ---- Checking the answer with the oracle ----
@@ -887,8 +903,9 @@ function buildReport(context, left, right, map) {
   let headline = 'These two firewalls treat every packet the same, for the traffic compared.';
   if (verdict === 'different') headline = `These two firewalls do not treat every packet the same: ${count}${unsettled ? `, and ${unsettled}` : ''}.`;
   else if (context.unsettled || blockers.length) {
+    const reason = unsure.length ? `${unsure[0].why[0]} (${plural(unsure.length, 'thing')})` : '';
     const blocked = blockers.length ? `${blockers[0]}${blockers.length > 1 ? `, and ${plural(blockers.length - 1, 'more reason')}` : ''}` : '';
-    headline = `Cannot tell whether these two firewalls are the same: ${[unsettled, blocked].filter(Boolean).join('; ')}.`;
+    headline = `Cannot tell whether these two firewalls are the same: ${[reason, blocked].filter(Boolean).join('; ')}.`;
   } else if (assumptions.length) headline = 'Same, if these assumptions hold.';
 
   const side = (firewall) => ({
