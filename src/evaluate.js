@@ -190,7 +190,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
   // learnedText is the same with what decides whether a learned route would win.
   const baseOf = (best) => {
     const base = tableSays(best);
-    return { ...base, learnedText: learnedBase(firewall, base.text, { length: best[0].prefix.length, preference: best[0].preference }) };
+    return { ...base, learnedText: learnedBase(firewall, base.text, { length: best[0].prefix.length, preference: best[0].preference, family }) };
   };
   const tableSays = (best) => {
     if (best.every((each) => each.out === 'drop')) return { text: 'drop', kind: 'drop' };
@@ -512,7 +512,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
   /** Every decision about the packets of region. Unknown-egress packets are reported to onUnknown. */
   function* run(region, detailed, onUnknown) {
     const leaf = (set, kind, reason, extra = {}) => ({
-      set, rule: null, ruleIndex: null, dnat: null, snat: null, reason, reasonKey: null, via: null, hop: null, translation: same, ...extra,
+      set, rule: null, ruleIndex: null, path: [], dnat: null, snat: null, reason, reasonKey: null, via: null, hop: null, translation: same, ...extra,
       outcome: { kind, egress: null, nextHop: null, destination: same, source: '', ...extra.outcome },
     });
     const inside = and(region, domain);
@@ -571,23 +571,29 @@ export function evaluate(sets, firewall, side, linkTable, family) {
           }
           for (const share of firstMatch(stageEntries(stages[0], link.name, branch, part, true), part, detailed)) {
             const { rule, ruleIndex, reason, translation, permit } = share.info;
-            const decided = { ...at, rule, ruleIndex };
+            // path: what decided in each stage the packet got to, one entry per stage.
+            const decided = { ...at, rule, ruleIndex, path: [{ rule, ruleIndex }] };
             if (!permit) {
               yield leaf(share.set, 'drop', reason, decided);
               continue;
             }
-            let passed = share.set;
+            // A detailed run keeps the paths apart; a combined one only needs what passed.
+            let passed = [{ set: share.set, path: decided.path }];
             for (const stage of stages.slice(1)) {
-              let next = EMPTY;
-              for (const later of firstMatch(stageEntries(stage, link.name, branch, passed, false), passed, detailed)) {
-                if (later.info.permit) next = or(next, later.set);
-                else yield leaf(later.set, 'drop', later.info.reason, { ...at, rule: later.info.rule, ruleIndex: later.info.ruleIndex });
+              const next = [];
+              for (const piece of passed) {
+                for (const later of firstMatch(stageEntries(stage, link.name, branch, piece.set, false), piece.set, detailed)) {
+                  const step = { rule: later.info.rule, ruleIndex: later.info.ruleIndex };
+                  const path = [...piece.path, step];
+                  if (!later.info.permit) yield leaf(later.set, 'drop', later.info.reason, { ...at, ...step, path });
+                  else if (detailed || !next.length) next.push({ set: later.set, path });
+                  else next[0].set = or(next[0].set, later.set);
+                }
               }
               passed = next;
-              if (passed === EMPTY) break;
             }
-            if (passed === EMPTY) continue;
-            const chosen = translation ? [{ set: passed, snat: null, translation }] : sourceNat(passed, link.name, branch, detailed);
+            const chosen = passed.flatMap((piece) => [...(translation ? [{ set: piece.set, snat: null, translation }] : sourceNat(piece.set, link.name, branch, detailed))]
+              .map((nat) => ({ ...nat, path: piece.path })));
             for (const nat of chosen) {
               for (const [translated, source, nominal] of translate(nat.set, nat.translation, egressId)) {
                 // A combined run has merged the next hops, so they are split here.
@@ -596,7 +602,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
                   const set = and(translated, entry.set);
                   if (set === EMPTY) continue;
                   yield leaf(set, 'forward', reason, {
-                    ...decided, snat: nat.snat, hop: entry.hop, nominal,
+                    ...decided, path: nat.path, snat: nat.snat, hop: entry.hop, nominal,
                     outcome: { egress: egressId, nextHop: entry.hop, destination: moved, source },
                   });
                 }

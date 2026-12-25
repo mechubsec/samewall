@@ -157,7 +157,7 @@ export function outcomeOf(firewall, side, linkIds, packet) {
     if (steersTraffic.yes) why.push(`steering ${steersTraffic.key || `${side}!`}`);
     if (learned) why.push('learned');
     if (tie) why.push('tie');
-    if (learned) base = learnedBase(firewall, base, best[0] ?? null);
+    if (learned) base = learnedBase(firewall, base, best[0] ? { ...best[0], family } : null);
     if (why.length) return { reason: `${why.join(' ')} over ${base}` };
     return { out, nextHop: out === 'drop' || hops === '-' ? null : hops };
   };

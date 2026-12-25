@@ -67,8 +67,8 @@ test('text and markdown: a cut list and the changed lines are shown', () => {
 test('text, markdown and JSON show when a difference applies', () => {
   const report = fixture();
   report.differences[0].when = ['application facebook-base', 'application facebook-chat'];
-  assert.match(toText(report), /when: application facebook-base or application facebook-chat/);
-  assert.match(toMarkdown(report), /- when: ` application facebook-base or application facebook-chat `/);
+  assert.match(toText(report), /when: application facebook-base and application facebook-chat/);
+  assert.match(toMarkdown(report), /- when: ` application facebook-base and application facebook-chat `/);
   assert.deepEqual(JSON.parse(toJson(report)).differences[0].when, report.differences[0].when);
   assert.ok(!toText(fixture()).includes('when:'));
 });
