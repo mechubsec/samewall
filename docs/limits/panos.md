@@ -16,7 +16,10 @@ Input is the running config as XML of one firewall. On a Panorama-managed firewa
 - A negated address list with one IP version on a firewall that has both.
 - ECMP turned on where equal-cost routes differ. A `shared/rulebase` security or NAT rulebase.
 - A schedule that covers the whole week is ignored; every other schedule is a condition and an assumption.
-- Static routes through `next-vr` or an FQDN next hop. With several virtual routers, one is read.
+- Static routes through `next-vr` or an FQDN next hop. With several virtual routers, one is read. Traffic between
+  routers or to an external zone is not compared: each enabled security, NAT, PBF or SD-WAN rule that reaches across is
+  listed as not understood (identical on both sides it does not block), with its position, as are `next-vr` routes,
+  redistribution profiles and the default rules. Rules wholly elsewhere are listed per router as not compared.
 
 ## Assumptions not checked against a device
 
