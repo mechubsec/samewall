@@ -214,6 +214,10 @@ export function readAsa(text, { context } = {}) {
     const device = block.text.slice('interface '.length);
     const nameif = block.children.map((child) => /^nameif (\S+)$/.exec(child.text)?.[1]).find(Boolean);
     if (!nameif || (vrfs.length && vrfOf(block) !== vrf)) continue;
+    if (interfaces.has(nameif)) {
+      notUnderstood(block.line, `${device}: a second interface named ${nameif}`, 'links', blockLines(block));
+      continue;
+    }
     const link = {
       name: nameif, zone: nameif, kind: /^tunnel/i.test(device) ? 'tunnel' : 'port', addresses: [], dynamicAddress: false, enabled: true,
       lines: [block.line, ...block.children.map((child) => child.line)],
@@ -249,6 +253,8 @@ export function readAsa(text, { context } = {}) {
       else if (/^vrf /.test(statement)) notUnderstood(line, `interface ${nameif}: ${statement}`, 'links');
       else if (!INTERFACE_NO_EFFECT.test(statement)) notUnderstood(line, `interface ${nameif}: ${statement}`, 'links');
     }
+    // IPv6 is off until an address or "ipv6 enable" turns it on. Cisco does not say what then happens to IPv6 that arrives.
+    if (!block.children.some((child) => /^ipv6 (enable$|address )/.test(child.text))) link.carries = { 6: null };
     interfaces.set(nameif, info);
     firewall.links.push(link);
     definitions.set(nameif, [`interface ${device}`, ...block.children.map((child) => child.text)]);
@@ -263,6 +269,7 @@ export function readAsa(text, { context } = {}) {
   };
 
   // ---- Objects ----
+  const strayLines = new Map(); // unknown line of an object that NAT uses -> object name
   const addressOf = (word, mask) => {
     const address = resolve(word);
     if (mask !== undefined) {
@@ -276,13 +283,20 @@ export function readAsa(text, { context } = {}) {
     return rangeOf(prefix);
   };
 
-  const fqdn = (version4or6, host, line) => condition(`fqdn:${host.toLowerCase()}`, `FQDN ${host}`, line, { assumption: true, version: version4or6 });
+  const fqdn = (version4or6, host, line) => condition(`fqdn:${host.toLowerCase()}`, `FQDN ${host}`, line, { assumption: true, real: true, version: version4or6 });
 
-  const objectAddresses = (name) => {
+  /** The one line that defines an object. For NAT, lines the reader does not know are reported and passed over. */
+  const bodyOf = (name, object, kind, lenient, record = true) => {
+    const known = lenient ? object.body.filter((each) => kind.test(each.text)) : object.body;
+    if (known.length !== 1) throw new Unusable(`object ${name} has ${known.length} defining lines`);
+    for (const each of object.body) if (record && each !== known[0]) strayLines.set(each, name);
+    return known[0];
+  };
+
+  const objectAddresses = (name, lenient = false, record = true) => {
     const object = objects.get(name);
     if (!object || object.kind !== 'network') throw new Unusable(`undefined network object ${name}`);
-    if (object.body.length !== 1) throw new Unusable(`network object ${name} has ${object.body.length} address lines`);
-    const [{ line, text: statement }] = object.body;
+    const { line, text: statement } = bodyOf(name, object, /^(host|subnet|range|fqdn) /, lenient, record);
     const words = statement.split(' ');
     if (words[0] === 'host' && words.length === 2) return { ranges: [addressOf(words[1])], conditions: [] };
     if (words[0] === 'subnet' && words.length <= 3) return { ranges: [addressOf(words[1], words[2])], conditions: [] };
@@ -332,7 +346,11 @@ export function readAsa(text, { context } = {}) {
   const portsAt = (words, at) => {
     const operator = words[at];
     if (operator === 'eq') return { ranges: [[portNumber(words[at + 1]), portNumber(words[at + 1])]], next: at + 2 };
-    if (operator === 'range') return { ranges: [[portNumber(words[at + 1]), portNumber(words[at + 2])]], next: at + 3 };
+    if (operator === 'range') {
+      const range = [portNumber(words[at + 1]), portNumber(words[at + 2])];
+      if (range[0] > range[1]) throw new Unusable(`port range ${range.join(' ')} is reversed`);
+      return { ranges: [range], next: at + 3 };
+    }
     if (operator === 'lt' || operator === 'gt' || operator === 'neq') {
       const port = portNumber(words[at + 1]);
       const below = port > 0 ? [[0, port - 1]] : [];
@@ -399,11 +417,11 @@ export function readAsa(text, { context } = {}) {
     return protocols.flatMap((protocol) => crossTerms(protocol, sourceRanges, destinationRanges));
   };
 
-  const objectTerms = (name) => {
+  const objectTerms = (name, lenient = false) => {
     const object = objects.get(name);
     if (!object || object.kind !== 'service') throw new Unusable(`undefined service object ${name}`);
-    const words = object.body[0]?.text.split(' ');
-    if (object.body.length !== 1 || words[0] !== 'service' || words[1] === 'object') throw new Unusable(`service object ${name}`);
+    const words = bodyOf(name, object, /^service /, lenient).text.split(' ');
+    if (words[0] !== 'service' || words[1] === 'object') throw new Unusable(`service object ${name}`);
     return serviceTerms(words.slice(1));
   };
 
@@ -458,7 +476,7 @@ export function readAsa(text, { context } = {}) {
     while (['user', 'user-group', 'object-group-user', 'security-group', 'object-group-security'].includes(words[next])) {
       const length = words[next] === 'security-group' ? 3 : 2;
       const statement = words.slice(next, next + length).join(' ');
-      lists.push([condition(`asa:identity:${closure(statement)}`, statement, line)]);
+      lists.push([condition(`asa:identity:${closure(statement)}`, statement, line, { real: true })]);
       next += length;
     }
     return next;
@@ -516,7 +534,8 @@ export function readAsa(text, { context } = {}) {
       // The shared form leaves clocks and time zones out, hence an assumption.
       if (schedule !== '') {
         const key = schedule ? `schedule:${schedule}` : `asa:schedule:${closure([...zoneTexts, ...statements])}`;
-        narrowing.push([condition(key, `time range ${words[at + 1]}`, block.line, { assumption: Boolean(schedule) })]);
+        const recurring = statements.length > 0 && statements.every((each) => each.startsWith('periodic '));
+        narrowing.push([condition(key, `time range ${words[at + 1]}`, block.line, { assumption: Boolean(schedule), ...(recurring && { real: true }) })]);
       }
       at += 2;
     }
@@ -630,7 +649,7 @@ export function readAsa(text, { context } = {}) {
     const mask = family === 4 ? rest[2] : undefined;
     let [gateway, ...options] = rest.slice(family === 4 ? 3 : 2);
     let preference = 1;
-    if (/^\d+$/.test(options[0] ?? '')) { preference = Number(options[0]); options = options.slice(1); }
+    if (/^\d{1,3}$/.test(options[0] ?? '')) { preference = Number(options[0]); options = options.slice(1); }
     if (options[0] === 'track' && options.length === 2) {
       firewall.notCompared.push({ what: 'route tracking: a tracked route is taken to be up', lines: [line] });
       options = [];
@@ -641,13 +660,15 @@ export function readAsa(text, { context } = {}) {
     try {
       const out = name === 'Null0' ? 'drop' : linkOf(name).link.name;
       const range = addressOf(destination, mask);
-      if (range.family !== family || options.length) throw new Unusable(statement);
+      // "tunneled" is a default for decrypted VPN traffic only, so it is no ordinary route.
+      if (range.family !== family || options[0] === 'tunneled') throw new Unusable(statement);
       const length = family === 4 && mask !== undefined ? maskLength(mask) : parsePrefix(resolve(destination)).length;
       const hop = gateway === undefined ? null : parseIp(resolve(gateway));
       if (gateway !== undefined && !hop && out !== 'drop') throw new Unusable(statement);
       // A tunnel is point to point, so its gateway does not choose where the packet goes.
       const nextHop = out === 'drop' || interfaces.get(out).link.kind === 'tunnel' || !hop ? null : formatIp(hop);
       firewall.routes.push({ family, prefix: { family, value: range.low, length }, out, nextHop, preference, lines: [line] });
+      if (options.length) notUnderstood(line, statement, 'routes');
     } catch (error) {
       if (!(error instanceof Unusable)) throw error;
       notUnderstood(line, statement, 'routes');
@@ -668,7 +689,7 @@ export function readAsa(text, { context } = {}) {
       if (!found) throw new Unusable(`no address on ${interfaceName}`);
       return [found];
     }
-    const found = groups.has(word) ? groupAddresses(word) : objects.has(word) ? objectAddresses(word) : { ranges: [addressOf(word)], conditions: [] };
+    const found = groups.has(word) ? groupAddresses(word) : objects.has(word) ? objectAddresses(word, true) : { ranges: [addressOf(word)], conditions: [] };
     if (found.conditions.length || !found.ranges.length) throw new Unusable(`NAT of ${word}`);
     return found.ranges;
   };
@@ -683,7 +704,7 @@ export function readAsa(text, { context } = {}) {
   };
 
   const portService = (name) => {
-    const [only, ...more] = objectTerms(name);
+    const [only, ...more] = objectTerms(name, true);
     const side = only.destinationPorts ? 'destination' : 'source';
     const ports = only[`${side}Ports`];
     if (more.length || !ports || ports[0] !== ports[1] || (only.sourcePorts && only.destinationPorts)) throw new Unusable(`NAT service object ${name}`);
@@ -753,7 +774,7 @@ export function readAsa(text, { context } = {}) {
       } else if (word === 'unidirectional') rule.unidirectional = true;
       else if (word === 'route-lookup') rule.routeLookup = true;
       else if (word === 'description') break;
-      else if (word !== 'dns' && word !== 'no-proxy-arp') throw new Unusable(statement);
+      else if (word !== 'dns' && word !== 'no-proxy-arp') rule.unknownOption = true;
     }
     return rule;
   };
@@ -763,7 +784,7 @@ export function readAsa(text, { context } = {}) {
     const words = statement.split(' ').slice(1);
     const [real, mapped] = interfacePair(words[0], statement);
     const type = words[1];
-    const rule = { real, mapped, type, realSource: objectAddresses(name).ranges, destination: null, ports: null, unidirectional: false, routeLookup: false };
+    const rule = { real, mapped, type, realSource: objectAddresses(name, true).ranges, destination: null, ports: null, unidirectional: false, routeLookup: false };
     if (!rule.realSource.length) throw new Unusable(statement);
     let at = 2;
     if (type === 'static') {
@@ -778,21 +799,29 @@ export function readAsa(text, { context } = {}) {
       const word = words[at++];
       if (word === 'service' && type === 'static') {
         const [protocol] = protocolsOf(words[at]);
+        if (![6, 17, 132].includes(protocol)) throw new Unusable(statement);
         rule.ports = { side: 'source', protocol, real: portNumber(words[at + 1]), mapped: portNumber(words[at + 2]) };
         at += 3;
       } else if (word === 'route-lookup') rule.routeLookup = true;
-      else if (word !== 'dns' && word !== 'no-proxy-arp') throw new Unusable(statement);
+      else if (word !== 'dns' && word !== 'no-proxy-arp') rule.unknownOption = true;
     }
     return rule;
   };
 
   const parsedNat = [];
+  // NAT order matters, so these keys are shared only with an identical NAT table.
+  const natTable = [...natLines.map((block) => block.text), ...[...objects.values()].flatMap((object) => object.nat.map((each) => `object ${object.name} ${each.text}`))];
+  const natNotUnderstood = (line, statement, section) => firewall.notUnderstood.push({
+    line, text: statement, key: `asa:${closure([`section ${section}`, statement, 'in', ...natTable])}`, shared: true, scope: 'nat',
+  });
   // Free text must not be read as keywords.
   const withoutDescription = (statement) => statement.split(' description ')[0];
   const addNat = (name, section, line, statement, parse) => {
     if (withoutDescription(statement).split(' ').includes('inactive')) return;
     try {
       const rule = parse();
+      // What was read is kept; the option may still change what the rule does.
+      if (rule.unknownOption) natNotUnderstood(line, statement, section);
       if (rule.type === 'static') {
         const families = (ranges) => [...new Set(ranges.map((range) => range.family))].sort().join();
         if (families(rule.realSource) !== families(rule.mappedSource)) throw new Unusable('NAT between IPv4 and IPv6');
@@ -803,9 +832,7 @@ export function readAsa(text, { context } = {}) {
       parsedNat.push({ ...rule, name, section, line });
     } catch (error) {
       if (!(error instanceof Unusable)) throw error;
-      // NAT order matters, so the key is shared only with an identical NAT table.
-      const nat = [...natLines.map((block) => block.text), ...[...objects.values()].flatMap((object) => object.nat.map((each) => `object ${object.name} ${each.text}`))];
-      firewall.notUnderstood.push({ line, text: statement, key: `asa:${closure([`section ${section}`, statement, 'in', ...nat])}`, shared: true, scope: 'nat' });
+      natNotUnderstood(line, statement, section);
     }
   };
 
@@ -819,7 +846,7 @@ export function readAsa(text, { context } = {}) {
   // Object NAT: static first, then fewest real addresses, lowest address, object name.
   const count = (object) => {
     try {
-      const { ranges } = objectAddresses(object.name);
+      const { ranges } = objectAddresses(object.name, true, false);
       return { size: ranges.reduce((sum, range) => sum + sizeOf(range) + 1n, 0n), low: ranges[0]?.low ?? 0n };
     } catch (error) {
       if (!(error instanceof Unusable)) throw error;
@@ -828,12 +855,16 @@ export function readAsa(text, { context } = {}) {
   };
   const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   [...objects.values()].filter((object) => object.nat.length)
-    .map((object) => ({ object, dynamic: object.nat[0].text.split(' ')[2] === 'dynamic' ? 1 : 0, ...count(object) }))
+    .map((object) => ({ object, dynamic: object.nat.at(-1).text.split(' ')[2] === 'dynamic' ? 1 : 0, ...count(object) }))
     .sort((a, b) => a.dynamic - b.dynamic || compare(a.size, b.size) || compare(a.low, b.low) || compare(a.object.name, b.object.name))
-    .forEach(({ object }) => object.nat.forEach(({ line, text: statement }) => {
+    .forEach(({ object }) => {
+      // Cisco allows one NAT rule per object and does not say what a second line does; the later one is read.
+      for (const { line, text: statement } of object.nat.slice(0, -1)) natNotUnderstood(line, statement, 2);
+      const { line, text: statement } = object.nat.at(-1);
       addNat(`object nat ${object.name}`, 2, line, statement, () => objectNat(object.name, statement));
-    }));
+    });
   addManual(3);
+  for (const [{ line, text: stray }, name] of strayLines) natNotUnderstood(line, `object ${name}: ${stray}`, 2);
 
   // Each rule becomes destination rules (both directions), source rules and reverse-path entries.
   const list = (name) => (name === 'any' ? 'any' : [name]);
