@@ -913,3 +913,12 @@ test('a setting that decides whether a rule applies or what a name means is read
   const group = (user) => read(config({ rules: rule('r', { 'source-user': m('staff') }), vsys: `<local-user-database><user-group><entry name="staff"><user>${m(user)}</user></entry></user-group></local-user-database>` })).stages[0].rules[0].match.conditions[0][0].key;
   assert.notEqual(group('ann'), group('bob'));
 });
+
+test('system settings with no known effect are named, never skipped in silence', () => {
+  const device = `<deviceconfig><system><hostname>fw</hostname><timezone>UTC</timezone><panorama><local-panorama/></panorama><ntp-servers><x>s3cret</x></ntp-servers></system>
+<setting><session/><zip><enable>s3cret</enable></zip><management><idle-timeout>5</idle-timeout></management></setting>
+<high-availability><enabled>yes</enabled></high-availability></deviceconfig>`;
+  const found = read(config().replace('<deviceconfig><system></system></deviceconfig>', device)).notCompared.filter((each) => each.what.startsWith('system settings'));
+  assert.deepEqual(found.map((each) => [each.what, each.lines.length]), [['system settings: system/ntp-servers, setting/zip, setting/management, high-availability/enabled', 3]]);
+  assert.deepEqual(read(office).notCompared.filter((each) => each.what.startsWith('system settings')), []);
+});

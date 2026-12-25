@@ -289,6 +289,17 @@ export function readPanos(text, { context } = {}) {
   for (const each of [...allVsys, ...entries(child(pushed, 'vsys'))]) if (each !== vsys && each !== pushedVsys) whole(each);
   skip(device, words('plugins platform'));
   skip(child(device, 'deviceconfig'), words('system setting high-availability'));
+  // Whatever else is under these three is named, not judged. Left out, with the reason:
+  // hostname is the firewall's name; timezone is listed where schedules use it; panorama* only says who manages
+  // the firewall, and what it pushes is read from the merged config; the listed settings get their own entry below.
+  const readElsewhere = {
+    system: (name) => name === 'hostname' || name === 'timezone' || name.startsWith('panorama'),
+    setting: (name) => ['session', 'tcp', 'application', 'ctd'].includes(name),
+    'high-availability': () => false,
+  };
+  const unjudged = Object.entries(readElsewhere).flatMap(([section, known]) => (at(device, `deviceconfig/${section}`)?.children ?? [])
+    .filter((each) => !known(each.name)).map((each) => ({ name: `${section}/${each.name}`, line: each.line })));
+  if (unjudged.length) firewall.notCompared.push({ what: `system settings: ${unjudged.map((each) => each.name).join(', ')}`, lines: [...new Set(unjudged.map((each) => each.line))] });
   const note = (node, what) => {
     if (node?.children.length) firewall.notCompared.push({ what, lines: [node.line] });
   };

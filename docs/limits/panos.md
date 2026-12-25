@@ -52,6 +52,8 @@ Input is the running config as XML of one firewall. On a Panorama-managed firewa
   static ARP and neighbor entries, NDP proxy, Bonjour reflector, multicast routing, BFD on a static route, DHCP
   relay, QoS on interfaces and QoS marking, device settings (session, TCP, application, content inspection), vsys
   settings and GlobalProtect.
+- Other children of `deviceconfig` `system`, `setting` and `high-availability` are named in one not-compared entry,
+  "system settings: …" (not `hostname`, `timezone` or `panorama`).
 - Path monitoring, zone protection, security profiles, QoS, decryption, DoS rules
   (each listed, including those that deny), NAT pool fallback, DNS rewrite
   and IPsec selectors are listed as not compared.
