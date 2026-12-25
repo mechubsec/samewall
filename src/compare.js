@@ -1161,22 +1161,27 @@ function notComparedOf(context, side, firewall) {
  */
 function attachments({ table }, left, right) {
   const assumptions = [];
-  const lines = [];
+  const lines = { left: [], right: [] };
+  let pairs = 0;
+  const oneVendor = left.vendor === right.vendor;
   for (const row of table.rows) {
     if (row.left === null || row.right === null) continue;
     const [old, fresh] = [[left, row.left], [right, row.right]].map(([firewall, name]) => firewall.links.find((link) => link.name === name)?.attachment);
-    if (!old && !fresh) continue;
-    const oneVendor = left.vendor === right.vendor;
-    if (oneVendor ? old?.key === fresh?.key : !(Number.isInteger(old?.vlan) && Number.isInteger(fresh?.vlan) && old.vlan !== fresh.vlan)) {
-      if (!oneVendor) lines.push(...old?.lines ?? []);
-      continue;
+    pairs++;
+    if (!oneVendor) {
+      lines.left.push(...old?.lines ?? []);
+      lines.right.push(...fresh?.lines ?? []);
     }
+    if (oneVendor ? old?.key === fresh?.key : !(Number.isInteger(old?.vlan) && Number.isInteger(fresh?.vlan) && old.vlan !== fresh.vlan)) continue;
     const where = [['old', old], ['new', fresh]].map(([word, each]) => [word, lineList(each?.lines ?? []).slice(2, -1)])
       .filter(([, list]) => list).map(([word, list]) => `${word} ${list}`);
     assumptions.push(`${row.left} and ${row.right} are the same network, although the port or VLAN is not the same${where.length ? ` (${where.join('; ')})` : ''}`);
   }
-  const unchecked = lines.length ? [{ side: 'left', what: 'which port and VLAN each link uses', lines }] : [];
-  return { assumptions, notCompared: unchecked };
+  // Across vendors the spelling of a port says nothing, so this is always left open, with or without lines to show.
+  const sides = SIDES.filter((side) => lines[side].length);
+  const notCompared = oneVendor || !pairs ? [] : (sides.length ? sides : ['left'])
+    .map((side) => ({ side, what: 'which port and VLAN each link uses', lines: lines[side] }));
+  return { assumptions, notCompared };
 }
 
 const ORDER = { opened: 0, closed: 1, changed: 2 };

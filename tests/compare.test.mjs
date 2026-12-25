@@ -986,13 +986,13 @@ test('false same: a link that hangs on another port or VLAN is an assumption', (
 });
 
 test('across vendors only the VLAN numbers can be held against each other', () => {
-  const port = { what: 'which port and VLAN each link uses', side: 'left', lines: [3] };
+  const port = [{ what: 'which port and VLAN each link uses', side: 'left', lines: [3] }, { what: 'which port and VLAN each link uses', side: 'right', lines: [4] }];
   const asa = (vlan) => ({ ...hung('Ethernet0/1 secret-key', vlan, 4), vendor: 'asa' });
   const other = compare(hung('ge-0/0/1', 10, 3), asa(20));
   assert.deepEqual([other.verdict, other.assumptions.includes(moved)], ['cannot-tell', true]);
   for (const vlan of [10, null]) {
     const report = compare(hung('ge-0/0/1', 10, 3), asa(vlan));
-    assert.deepEqual([report.assumptions.includes(moved), report.notCompared.filter((each) => each.what === port.what)], [false, [port]]);
+    assert.deepEqual([report.assumptions.includes(moved), report.notCompared.filter((each) => each.what === port[0].what)], [false, port]);
     assert.doesNotMatch(JSON.stringify(report), /secret-key/);
   }
 });
@@ -1015,4 +1015,12 @@ test('false same: equal routes over two next hops of one link that share traffic
   const report = compare(shared('srx weights 1 1', hops), shared('srx weights 1 9', hops));
   assert.deepEqual([report.verdict, report.blockers], ['cannot-tell', ['the two sides share traffic over equal routes to one link differently']]);
   assert.doesNotMatch(JSON.stringify(report), /weights/);
+});
+
+test('across vendors the report always says that ports and VLANs were not compared', () => {
+  const what = 'which port and VLAN each link uses';
+  const entries = (left, right) => compare(left, right).notCompared.filter((each) => each.what === what).map(({ side, lines }) => [side, lines]);
+  assert.deepEqual(entries({}, { vendor: 'asa' }), [['left', []]]);
+  assert.deepEqual(entries({}, { ...hung('vlan 20', 20, 4), vendor: 'asa' }), [['right', [4]]]);
+  assert.deepEqual(entries({}, {}), []);
 });
