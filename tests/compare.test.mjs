@@ -568,7 +568,7 @@ function generator(seed) {
       forcesOut: chance(10) ? choose(NAMES) : null, unread: unread(),
     }));
     const dnatNames = dnat.map((each) => each.name);
-    const links = [link('wan', '203.0.113.2/29'), link('lan', '10.1.10.1/24'), link('dmz', chance(5) ? '10.1.21.1/24' : '10.1.20.1/24', { enabled: !chance(5) })];
+    const links = [link('wan', '203.0.113.2/29'), link('lan', '10.1.10.1/24', chance(12) ? { carries: { 4: choose([false, null]) } } : {}), link('dmz', chance(5) ? '10.1.21.1/24' : '10.1.20.1/24', { enabled: !chance(5) })];
     const routes = [route('0.0.0.0/0', choose(['wan', 'wan', 'wan', 'drop']), choose(['203.0.113.1', '203.0.113.4']))];
     if (chance(20)) routes.push(route(choose(['198.51.100.0/24', '0.0.0.0/0', '10.9.0.0/16']), choose(['dmz', 'wan', 'drop']), '10.1.20.254'));
     const stages = [{ rules: Array.from({ length: 1 + next(8) }, (_, i) => makeRule(`r${i}`, dnatNames)), otherwise: [{ in: 'any', out: 'any', action: chance(15) ? 'permit' : 'drop' }] }];
