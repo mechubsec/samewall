@@ -6,6 +6,8 @@ What the reader does not judge, or judges on weaker evidence. Unless said above,
 
 ## Read as "can't tell"
 
+- A forwarding table export policy that does anything but `accept` and `load-balance`, or that is not defined: it may keep routes
+  out of forwarding.
 - A VLAN without a routed interface that joins two or more ports: what is switched between them is not compared.
 - An application that is not in the reader's table, such as `junos-snmp` (Junos has none), `junos-persistent-nat` (ports on
   protocol 255) and `junos-gprs-sctp` (port 0). A custom application matched by RPC program or UUID. The rule is unread.

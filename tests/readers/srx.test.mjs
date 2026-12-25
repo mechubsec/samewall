@@ -1234,3 +1234,13 @@ test('an irb stays up when anything this reader does not know could put a port i
   for (const line of ['protocols rstp interface all', 'protocols ospf area 0 interface irb.20', 'protocols l2-learning global-mode switching',
     'interfaces ge-0/0/1 description x', 'interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode access']) assert.equal(up(`set ${line}\n`), false, line);
 });
+
+test('a forwarding-table export policy that does more than share load is not understood', () => {
+  const policyOf = (then) => `set routing-options forwarding-table export p\nset policy-options policy-statement p term a from route-filter 0.0.0.0/0 exact\nset policy-options policy-statement p term a then ${then}\n`;
+  const found = (text) => small(text).notUnderstood.filter((each) => each.scope === 'routes');
+  for (const then of ['load-balance per-packet', 'load-balance consistent-hash', 'accept']) assert.equal(found(policyOf(then)).length, 0, then);
+  for (const then of ['reject', 'next policy', 'next-hop discard']) assert.equal(found(policyOf(then)).length, 1, then);
+  assert.notEqual(found(policyOf('reject'))[0].key, found(policyOf('reject').replace('0.0.0.0/0', '10.0.0.0/8'))[0].key);
+  assert.equal(found('set routing-options forwarding-table export missing\n').length, 1);
+  assert.equal(found('set routing-options forwarding-table export [ q p ]\n' + policyOf('accept')).length, 1);
+});

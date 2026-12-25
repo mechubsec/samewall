@@ -2036,6 +2036,23 @@ function noteSwitching(state, wiring) {
   }
 }
 
+/**
+ * A route that a forwarding table export policy rejects stays in the routing table and is not used. Only policies
+ * that do nothing but accept and share load are passed over.
+ */
+function noteForwardingExport(state, statements) {
+  for (const { tokens, line } of statements) {
+    const at = tokens.indexOf('forwarding-table');
+    const name = tokens[at + 2];
+    if (at < 0 || tokens[at + 1] !== 'export' || name === undefined) continue;
+    if (tokens[0] === 'routing-instances' && tokens[1] !== state.instance) continue;
+    const policy = statements.filter(({ tokens: each }) => each[0] === 'policy-options' && each[1] === 'policy-statement' && each[2] === name);
+    const changes = policy.some(({ tokens: each }) => each.includes('then') && !['accept', 'load-balance'].includes(each[each.indexOf('then', 3) + 1]));
+    if (policy.length && !changes) continue;
+    state.firewall.notUnderstood.push({ ...state.unread({ line, text: `forwarding-table export policy ${name}` }, `forwarding-table ${name}\n${canonical(policy)}`), scope: 'routes' });
+  }
+}
+
 /** Auto route insertion: a route to each traffic selector's remote prefix through the bound tunnel. */
 function buildSelectorRoutes(state) {
   const { model, firewall } = state;
@@ -2152,6 +2169,7 @@ export function readSrx(text, { context } = {}) {
   buildAttachments(state, wiring);
   noteSwitching(state, wiring);
   buildRoutes(state);
+  noteForwardingExport(state, statements);
   buildSelectorRoutes(state);
   checkInstances(state);
   state.forwardsV6 = model.inet6 !== 'drop' && firewall.links.some((link) => link.addresses.some((each) => each.family === 6));
