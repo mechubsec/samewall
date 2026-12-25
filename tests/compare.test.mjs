@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { parseIp, parsePrefix, rangeOf } from '../src/ip.js';
 import { anyMatch, anyService, checkModel, newFirewall, outcomeKey } from '../src/model.js';
@@ -7,6 +8,7 @@ import { anyMatch, anyService, checkModel, newFirewall, outcomeKey } from '../sr
 const compared = (outcome) => (outcome.kind === 'same-link' ? 'drop' : outcomeKey(outcome));
 import { alignSources, compareFirewalls } from '../src/compare.js';
 import { pairLinks } from '../src/links.js';
+import { readConfig } from '../src/readers/index.js';
 import { outcomeOf } from '../src/oracle.js';
 import { createSets } from '../src/sets.js';
 
@@ -38,7 +40,7 @@ const firewall = ({ rules = [web()], links = LINKS(), vendor = 'srx', otherwise 
 const compare = (left, right, options) => compareFirewalls(firewall(left), firewall(right), options);
 const ipv4 = (report) => report.differences.filter((each) => each.ipVersion === 4);
 const summary = (report) => ipv4(report).map((each) => `${each.kind} ${each.cause} ${each.services.join(',')}`);
-const bgp = { learnsRoutes: { yes: true, why: 'bgp' } };
+const bgp = { learnsRoutes: { yes: true, why: 'bgp', key: 'bgp' } };
 const steers = (key) => ({ steersTraffic: { yes: true, why: 'sd-wan', key, lines: [1] } });
 
 test('identical firewalls are the same', () => {
@@ -191,6 +193,46 @@ test('false same: the static routes below learned ones differ', () => {
   const report = compare(bgp, { ...bgp, routes: [route('0.0.0.0/0', 'wan', '203.0.113.4')] });
   assert.equal(report.verdict, 'cannot-tell');
   assert.ok(report.unsure[0].why.includes('the static routes below the learned ones differ'));
+});
+
+// What decides whether a learned route beats a static one must be part of the comparison.
+const notProven = (left, right) => {
+  const report = compare(left, right);
+  assert.equal(report.verdict, 'cannot-tell');
+  assert.ok(report.unsure.length > 0);
+  return report;
+};
+const via = (...routes) => ({ ...bgp, routes });
+const uplink = route('0.0.0.0/0', 'wan', '203.0.113.1');
+
+test('false same: a more specific static route below learned ones is removed', () => {
+  notProven(via(uplink, route('10.5.0.0/16', 'wan', '203.0.113.1')), via(uplink));
+});
+
+test('false same: the distance of a static route below learned ones changes', () => {
+  notProven(via(uplink), via(route('0.0.0.0/0', 'wan', '203.0.113.1', 250)));
+});
+
+test('false same: a discard route appears where there was no route', () => {
+  const some = route('198.51.100.0/24', 'wan', '203.0.113.1');
+  notProven(via(some), via(some, route('10.0.0.0/8', 'drop')));
+});
+
+test('false same: both sides steer alike and only one learns routes', () => {
+  const report = notProven({ ...steers('a'), ...bgp }, steers('a'));
+  assert.ok(report.unsure[0].why.includes('routes are learned on one side only'));
+});
+
+test('false same: the review case through real SRX config text', () => {
+  const office = readFileSync(new URL('./samples/office.srx.set', import.meta.url), 'utf8');
+  const old = `${office}
+set protocols bgp group up type external
+set protocols bgp group up peer-as 65001
+set protocols bgp group up neighbor 203.0.113.1
+`;
+  const report = compareFirewalls(readConfig(old), readConfig(`${old}set routing-options static route 0.0.0.0/0 preference 250\n`));
+  assert.equal(report.verdict, 'cannot-tell');
+  assert.ok(report.unsure.some((each) => each.why.includes('the static routes below the learned ones differ')));
 });
 
 test('false same: routes are learned on one side only', () => {

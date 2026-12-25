@@ -406,19 +406,27 @@ function reasonsFor(context, space, { both, left, right, separate }) {
   return [...new Set(why)];
 }
 
+/** The causes in a reason key: see rule e of oracle.js. */
+const causesOf = (reason) => {
+  if (reason === null) return { steering: '', learned: false, tie: false };
+  const why = reason.slice(0, reason.lastIndexOf(' over '));
+  const rest = why.replace(/(^| )tie$/, '');
+  return { steering: rest.replace(/(^| )learned$/, ''), learned: /(^| )learned$/.test(rest), tie: rest !== why };
+};
+
 const reasonWords = (left, right) => {
-  const why = (reason) => reason?.split(' ')[0] ?? null;
-  const [old, fresh] = [why(left), why(right)];
-  if (old === 'steering' && fresh === 'steering') {
-    const rules = (reason) => reason.slice(0, reason.lastIndexOf(' over '));
-    return rules(left) === rules(right) ? 'the routes below the traffic steering differ' : 'the two sides steer traffic differently';
+  const [old, fresh] = [causesOf(left), causesOf(right)];
+  if (old.steering && fresh.steering) {
+    if (old.steering !== fresh.steering) return 'the two sides steer traffic differently';
+    if (old.learned !== fresh.learned) return 'routes are learned on one side only';
+    return 'the routes below the traffic steering differ';
   }
-  if (old === 'steering') return 'the old side steers traffic';
-  if (fresh === 'steering') return 'the new side steers traffic';
-  if (old === 'learned' && fresh === 'learned') return 'the static routes below the learned ones differ';
-  if (old === 'learned' || fresh === 'learned') return 'routes are learned on one side only';
-  if (old === 'tie' && fresh === 'tie') return 'equal routes leave the link open, and they differ between the sides';
-  return `equal routes leave the link open on the ${old === 'tie' ? 'old' : 'new'} side`;
+  if (old.steering) return 'the old side steers traffic';
+  if (fresh.steering) return 'the new side steers traffic';
+  if (old.learned && fresh.learned) return 'the static routes below the learned ones differ';
+  if (old.learned || fresh.learned) return 'routes are learned on one side only';
+  if (old.tie && fresh.tie) return 'equal routes leave the link open, and they differ between the sides';
+  return `equal routes leave the link open on the ${old.tie ? 'old' : 'new'} side`;
 };
 
 /** The services of a set as text, and the set of everything that text names. */

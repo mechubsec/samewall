@@ -75,7 +75,7 @@ test('explain names the deciding rule, NAT rule and reason for the packets given
 
 test('learned routes leave the egress to the packet, under a reason key', () => {
   const box = run(firewall({ learnsRoutes: { yes: true, why: 'bgp' } }));
-  assert.deepEqual(box.result.egressUnknown.map((each) => each.key), ['learned over 0 203.0.113.1']);
+  assert.deepEqual(box.result.egressUnknown.map((each) => each.key), ['learned over 0 203.0.113.1 /0 srx 1']);
   const outbound = packet('lan', '10.1.10.5', '198.51.100.7');
   assert.deepEqual(keyOf(box, { ...outbound, egress: 2 }), ['forward 2 - 0:0 -']);
   assert.ok(box.sets.has(box.result.egressUnknown[0].set, outbound));

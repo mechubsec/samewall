@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { anyMatch, checkModel, newFirewall, outcomeKey, sourceText, unreadVariable, variableName } from '../src/model.js';
+import { anyMatch, checkModel, newFirewall, outcomeKey, sourceText, unreadVariable, variableName, learnedBase } from '../src/model.js';
 import { blocksOf, formatRange, parsePrefix, rangeOf } from '../src/ip.js';
 
 const link = (name) => ({ name, zone: null, kind: 'port', addresses: [], dynamicAddress: false, enabled: true, lines: [1] });
@@ -63,4 +63,12 @@ test('an unread variable names the whole rule and leaves out what is only for di
   const one = name({ match: after }, { ...box, dnat: [dnat(2n)] });
   assert.equal(name({ match: renamed }, { ...box, dnat: [{ ...dnat(2n), name: 'm' }] }), one);
   assert.notEqual(name({ match: after }, { ...box, dnat: [dnat(3n)] }), one);
+});
+
+test('learnedBase: the vendor default distance is shared, any other rank is its vendor\'s own', () => {
+  assert.equal(learnedBase('srx', '0 -', { length: 8, preference: 5 }), '0 - /8 default');
+  assert.equal(learnedBase('fortigate', '0 -', { length: 8, preference: 10 * 65536 + 1 }), '0 - /8 default');
+  assert.equal(learnedBase('panos', '0 -', { length: 8, preference: 20 * 65536 + 10 }), '0 - /8 panos 20');
+  assert.equal(learnedBase('asa', '0 -', { length: 0, preference: 250 }), '0 - /0 asa 250');
+  assert.equal(learnedBase('asa', 'drop', null), 'no route');
 });

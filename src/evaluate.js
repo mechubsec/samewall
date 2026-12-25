@@ -3,7 +3,7 @@
 // Everything is in original packet coordinates: what a rule says about translated fields is shifted back.
 
 import { parseIp, rangeOf, widthOf } from './ip.js';
-import { PORT_PROTOCOLS, outcomeKey, sourceText, unreadVariable, variableName } from './model.js';
+import { PORT_PROTOCOLS, learnedBase, outcomeKey, sourceText, unreadVariable, variableName } from './model.js';
 
 const BLOCK_LIMIT = 1000;
 const ICMP = { 4: 1, 6: 58 };
@@ -177,7 +177,12 @@ export function evaluate(sets, firewall, side, linkTable, family) {
     else if (each.preference === held[0].preference) held.push(each);
   }
   // What the table gives for one prefix, with steering and learning switched off.
+  // learnedText is the same with what decides whether a learned route would win.
   const baseOf = (best) => {
+    const base = tableSays(best);
+    return { ...base, learnedText: learnedBase(firewall.vendor, base.text, { length: best[0].prefix.length, preference: best[0].preference }) };
+  };
+  const tableSays = (best) => {
     if (best.every((each) => each.out === 'drop')) return { text: 'drop', kind: 'drop' };
     const items = (list) => [...new Set(list.map((each) => (each.out === 'drop' ? 'drop' : `${ids.get(each.out)} ${each.nextHop ?? '-'}`)))].sort();
     if (best.some((each) => each.out !== best[0].out)) return { text: items(best).join(','), kind: 'tie' };
@@ -196,42 +201,39 @@ export function evaluate(sets, firewall, side, linkTable, family) {
   /** @returns {{kind: 'settled'|'drop'|'unknown', id?: number, nextHop?: string|null, reason?: string, set: number}[]} */
   const lookup = (field) => {
     if (lookups.has(field)) return lookups.get(field);
-    const bases = new Map(); // base text -> {base, sets}
+    const bases = new Map(); // both texts of a base -> {base, sets}
+    const textsOf = (base) => `${base.text}|${base.learnedText}`;
     const add = (base, set) => {
       if (set === EMPTY) return;
-      if (!bases.has(base.text)) bases.set(base.text, { base, sets: [] });
-      bases.get(base.text).sets.push(set);
+      if (!bases.has(textsOf(base))) bases.set(textsOf(base), { base, sets: [] });
+      bases.get(textsOf(base)).sets.push(set);
     };
     let covered = EMPTY;
     for (const length of [...byLength.keys()].sort((a, b) => b - a)) {
       const groups = new Map();
       for (const { prefix, base } of byLength.get(length)) {
-        if (!groups.has(base.text)) groups.set(base.text, { base, list: [] });
-        groups.get(base.text).list.push(prefixSet(field, prefix));
+        if (!groups.has(textsOf(base))) groups.set(textsOf(base), { base, list: [] });
+        groups.get(textsOf(base)).list.push(prefixSet(field, prefix));
       }
       const unions = [...groups.values()].map(({ base, list }) => ({ base, set: anyOf(list) }));
       for (const { base, set } of unions) add(base, minus(set, covered));
       covered = or(covered, anyOf(unions.map((each) => each.set)));
     }
-    add({ text: 'drop', kind: 'drop' }, not(covered));
+    add({ text: 'drop', learnedText: 'no route', kind: 'drop' }, not(covered));
 
     const near = anyOf(connected.map((prefix) => prefixSet(field, prefix)));
     const steering = firewall.steersTraffic.yes ? `steering ${firewall.steersTraffic.key || `${side}!`}` : null;
     const classes = [];
     for (const { base, sets: list } of bases.values()) {
       const set = anyOf(list);
-      const unknown = (why, part) => {
-        if (part !== EMPTY) classes.push({ kind: 'unknown', reason: `${why} over ${base.text}`, set: part });
-      };
-      const settled = (part) => {
-        if (base.kind === 'tie') unknown('tie', part);
-        else if (part !== EMPTY) classes.push({ kind: base.kind, id: base.id, nextHop: base.nextHop, set: part });
-      };
-      if (steering) unknown(steering, set);
-      else if (firewall.learnsRoutes.yes) {
-        settled(and(set, near));
-        unknown('learned', minus(set, near));
-      } else settled(set);
+      // Outside the connected subnets a side that learns routes has one cause more.
+      const beyond = firewall.learnsRoutes.yes ? minus(set, near) : EMPTY;
+      for (const [part, learned] of [[minus(set, beyond), false], [beyond, true]]) {
+        if (part === EMPTY) continue;
+        const why = [steering, learned && 'learned', base.kind === 'tie' && 'tie'].filter(Boolean);
+        if (why.length) classes.push({ kind: 'unknown', reason: `${why.join(' ')} over ${learned ? base.learnedText : base.text}`, set: part });
+        else classes.push({ kind: base.kind, id: base.id, nextHop: base.nextHop, set: part });
+      }
     }
     lookups.set(field, classes);
     return classes;

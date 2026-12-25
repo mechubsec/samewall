@@ -212,6 +212,21 @@ export function unreadVariable(side, what, rule, linkIds, firewall) {
  * @property {string} source  '' unchanged, else sourceText()
  */
 
+// Each vendor's default static distance. All four beat every routing protocol's default.
+const DEFAULT_STATIC = { srx: 5, asa: 1, fortigate: 10, panos: 10 };
+
+/**
+ * The base of a reason key where a learned route could win: what decides it is the prefix length and the
+ * distance of the best static route. best is null when there is no route, which is not the same as a discard.
+ * FortiGate and PAN-OS keep distance * 65536 + priority or metric in preference; only the distance counts.
+ * @param {string} base what the table says @param {{length: number, preference: number}|null} best
+ */
+export function learnedBase(vendor, base, best) {
+  if (!best) return 'no route';
+  const distance = vendor === 'fortigate' || vendor === 'panos' ? Math.floor(best.preference / 65536) : best.preference;
+  return `${base} /${best.length} ${distance === DEFAULT_STATIC[vendor] ? 'default' : `${vendor} ${distance}`}`;
+}
+
 /** Text for a source translation, equal exactly when the resulting addresses are equal. */
 export function sourceText(ranges) {
   const sorted = [...ranges].sort((a, b) => (a.low < b.low ? -1 : a.low > b.low ? 1 : 0));
