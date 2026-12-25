@@ -920,3 +920,11 @@ test('with unrelated egresses, a line that a condition stops names the condition
   assert.ok(closed.length > 0);
   for (const each of closed) assert.deepEqual([each.exact, each.when], [true, ['application x (new config only) does not apply']]);
 });
+
+test('many repeated lines are counted in good time', () => {
+  const text = 'next\n'.repeat(200_000);
+  const started = performance.now();
+  const report = compare({}, {}, { texts: { left: text, right: `${text}next\n` } });
+  assert.deepEqual(report.changedLines, { left: [], right: [200_001] });
+  assert.ok(performance.now() - started < 20_000);
+});

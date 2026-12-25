@@ -1000,7 +1000,9 @@ function changedLines(texts) {
     const lines = new Map();
     String(texts[side]).split(/\r\n?|\n/).forEach((raw, index) => {
       const line = raw.trim().replace(/\s+/g, ' ');
-      if (line) lines.set(line, [...(lines.get(line) ?? []), index + 1]);
+      if (!line) return;
+      if (!lines.has(line)) lines.set(line, []);
+      lines.get(line).push(index + 1);
     });
     return lines;
   });
