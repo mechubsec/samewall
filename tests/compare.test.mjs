@@ -911,3 +911,12 @@ test('a when phrase says whether a name was matched as the destination', () => {
   assert.match(item.text, /, when the destination matches FQDN updates\.example\.com\.$/);
   assert.deepEqual(item.when, ['the destination matches FQDN updates.example.com']);
 });
+
+test('with unrelated egresses, a line that a condition stops names the condition', () => {
+  const used = { key: 'application x', label: 'application x', shared: true, real: true, assumption: false, lines: [1] };
+  const rules = [rule('all', { in: ['wan'] })];
+  const asking = [rule('all', { in: ['wan'], match: match({ conditions: [[used]] }) })];
+  const closed = ipv4(compare({ rules }, { rules: asking, ...steers('a') })).filter((each) => each.kind === 'closed');
+  assert.ok(closed.length > 0);
+  for (const each of closed) assert.deepEqual([each.exact, each.when], [true, ['application x (new config only) does not apply']]);
+});

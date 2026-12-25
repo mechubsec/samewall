@@ -615,7 +615,7 @@ const SHOWN_CONDITIONS = 3;
  * A line marked exact holds for every packet it shows, whatever the conditions it does not name.
  */
 function conditionsOf(space, group, set, mode) {
-  const { sets, a, b, apart, compared } = space;
+  const { sets, a, b, apart, compared, domain } = space;
   const { EMPTY, ALL, and, minus } = sets;
   const nothing = { phrase: '', when: [], exact: true };
   if (group.isUnsure) return nothing;
@@ -623,11 +623,16 @@ function conditionsOf(space, group, set, mode) {
   // The packets of the line, and where (packet, conditions) its effect happens.
   const forget = (each) => (group.separate ? sets.forSome(each, 'egress') : each);
   const fields = forget(sets.forSome(set, 'conditions'));
-  const under = (side, key) => {
-    const held = compared[side].get(key)?.set ?? EMPTY;
-    return group.separate ? forget(and(held, apart)) : held;
+  const under = (side, key) => compared[side].get(key)?.set ?? EMPTY;
+  // Where each side takes its own egress, its outcome must be one of the line's whichever link that is.
+  const whatever = (side, at) => {
+    const keys = new Set([...group.effects.values()].map((pair) => pair[at]));
+    const of = (wanted) => forget(and(sets.any([...compared[side].values()].filter((each) => keys.has(each.key) === wanted).map((each) => each.set)), and(apart, domain)));
+    return minus(of(true), of(false));
   };
-  const effect = sets.any([...group.effects.values()].map(([old, fresh]) => and(under('left', old), under('right', fresh))));
+  const effect = group.separate
+    ? and(whatever('left', 0), whatever('right', 1))
+    : sets.any([...group.effects.values()].map(([old, fresh]) => and(under('left', old), under('right', fresh))));
   if (minus(fields, effect) === EMPTY) return nothing;
 
   // Under "one real condition", a line's packets hold under one of a few: those are alternatives.
@@ -691,6 +696,7 @@ function conditionsOf(space, group, set, mode) {
   const shown = parts.slice(0, SHOWN_CONDITIONS);
   const phrases = [...shown.map((each) => each.phrase), ...rest];
   const real = (name) => [a, b].some((each) => each.reals.has(name)) && [a, b].every((each) => each.reals.get(name) !== false);
+  if (!phrases.length) return { ...nothing, exact: proven };
   return {
     phrase: phrases.every((each) => each.startsWith('depending')) ? joined(phrases) : `when ${joined(phrases)}`,
     when: [...shown.map((each) => each.entry), ...rest],
