@@ -187,6 +187,8 @@ export function evaluate(sets, firewall, side, linkTable, family) {
     else if (each.preference === held[0].preference) held.push(each);
   }
   // What the table gives for one prefix, with steering and learning switched off.
+  // One word of the reason, so no spaces. A tie is only the same as one that shares traffic the same way.
+  const tieWord = firewall.tieKey ? `tie ${JSON.stringify(firewall.tieKey).replaceAll(' ', '\\u0020')}` : 'tie';
   // learnedText is the same with what decides whether a learned route would win.
   const baseOf = (best) => {
     const base = tableSays(best);
@@ -240,7 +242,7 @@ export function evaluate(sets, firewall, side, linkTable, family) {
       const beyond = firewall.learnsRoutes.yes ? minus(set, near) : EMPTY;
       for (const [part, learned] of [[minus(set, beyond), false], [beyond, true]]) {
         if (part === EMPTY) continue;
-        const why = [steering, learned && 'learned', base.kind === 'tie' && 'tie'].filter(Boolean);
+        const why = [steering, learned && 'learned', base.kind === 'tie' && tieWord].filter(Boolean);
         if (why.length) classes.push({ kind: 'unknown', reason: `${why.join(' ')} over ${learned ? base.learnedText : base.text}`, set: part });
         else classes.push({ kind: base.kind, id: base.id, nextHop: base.nextHop, set: part });
       }

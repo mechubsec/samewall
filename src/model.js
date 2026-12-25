@@ -112,6 +112,7 @@ import { formatRange, widthOf } from './ip.js';
  *   DHCP, PPPoE or router advertisement. key: the whole config but what surely cannot
  *   change what is learned (rules, NAT, objects, logging, remarks), starting with the vendor; '' when nothing is learned. A missing key never equals another.
  * @property {{yes: boolean, why: string, key: string, lines: number[]}} steersTraffic  key: normalized text
+ * @property {string} [tieKey]  everything that decides how equal routes share traffic, starting with the vendor; never shown
  * @property {DestinationRule[]} dnat  first match wins
  * @property {{rules: Rule[], otherwise: {in: string[]|'any', out: string[]|'any', action: 'permit'|'drop'}[]}[]} stages
  *   a packet must pass every stage. otherwise: first match wins, and the last entry covers any to any
@@ -143,7 +144,7 @@ export const anyMatch = () => ({
 export const newFirewall = (vendor) => ({
   vendor, name: '', links: [], routes: [],
   learnsRoutes: { yes: false, why: '', key: '', lines: [] }, steersTraffic: { yes: false, why: '', key: '', lines: [] },
-  dnat: [], stages: [], snat: [], notUnderstood: [], notCompared: [],
+  tieKey: '', dnat: [], stages: [], snat: [], notUnderstood: [], notCompared: [],
 });
 
 /** Error a reader throws when it cannot read a config at all. contexts: names the user must choose from. */
@@ -348,6 +349,7 @@ export function checkModel(firewall) {
     need(route.prefix.family === route.family && Number.isFinite(route.preference), `routes[${i}]`, 'has bad fields');
     lines(route.lines, `routes[${i}]`);
   });
+  need(firewall.tieKey === undefined || typeof firewall.tieKey === 'string', 'tieKey', 'is not text');
   unique(firewall.dnat, 'dnat');
   for (const rule of firewall.dnat) {
     const path = `dnat ${rule.name}`;

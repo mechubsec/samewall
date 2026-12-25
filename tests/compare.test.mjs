@@ -996,3 +996,23 @@ test('across vendors only the VLAN numbers can be held against each other', () =
     assert.doesNotMatch(JSON.stringify(report), /secret-key/);
   }
 });
+
+const shared = (tieKey, outs = [['wan', '203.0.113.1'], ['dmz', '10.1.20.2']]) => ({
+  tieKey, routes: outs.map(([out, hop]) => route('0.0.0.0/0', out, hop)),
+});
+
+test('false same: equal routes over two links that share traffic differently', () => {
+  assert.equal(compare(shared('srx weights 1 1'), shared('srx weights 1 1')).verdict, 'same');
+  const report = compare(shared('srx weights 1 1'), shared('srx weights 1 9'));
+  assert.equal(report.verdict, 'cannot-tell');
+  assert.ok(report.unsure.some((each) => each.why.includes('the two sides share traffic over equal routes differently')));
+  assert.doesNotMatch(JSON.stringify(report), /weights/);
+});
+
+test('false same: equal routes over two next hops of one link that share traffic differently', () => {
+  const hops = [['wan', '203.0.113.1'], ['wan', '203.0.113.4']];
+  assert.equal(compare(shared('srx weights 1 1', hops), shared('srx weights 1 1', hops)).verdict, 'same');
+  const report = compare(shared('srx weights 1 1', hops), shared('srx weights 1 9', hops));
+  assert.deepEqual([report.verdict, report.blockers], ['cannot-tell', ['the two sides share traffic over equal routes to one link differently']]);
+  assert.doesNotMatch(JSON.stringify(report), /weights/);
+});

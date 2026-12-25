@@ -539,10 +539,11 @@ function reasonsFor(context, space, { both, left, right, separate }) {
 
 /** The causes in a reason key: see rule e of oracle.js. */
 const causesOf = (reason) => {
-  if (reason === null) return { steering: '', learned: false, tie: false };
+  if (reason === null) return { steering: '', learned: false, tie: null };
   const why = reason.slice(0, reason.lastIndexOf(' over '));
-  const rest = why.replace(/(^| )tie$/, '');
-  return { steering: rest.replace(/(^| )learned$/, ''), learned: /(^| )learned$/.test(rest), tie: rest !== why };
+  const tie = /(^| )tie( "[^ ]*")?$/.exec(why);
+  const rest = tie ? why.slice(0, tie.index) : why;
+  return { steering: rest.replace(/(^| )learned$/, ''), learned: /(^| )learned$/.test(rest), tie: tie ? tie[2] ?? '' : null };
 };
 
 const reasonWords = (left, right) => {
@@ -556,8 +557,11 @@ const reasonWords = (left, right) => {
   if (fresh.steering) return 'the new side steers traffic';
   if (old.learned && fresh.learned) return 'the static routes below the learned ones differ';
   if (old.learned || fresh.learned) return 'routes are learned on one side only';
-  if (old.tie && fresh.tie) return 'equal routes leave the link open, and they differ between the sides';
-  return `equal routes leave the link open on the ${old.tie ? 'old' : 'new'} side`;
+  if (old.tie !== null && fresh.tie !== null) {
+    if (old.tie !== fresh.tie) return 'the two sides share traffic over equal routes differently';
+    return 'equal routes leave the link open, and they differ between the sides';
+  }
+  return `equal routes leave the link open on the ${old.tie !== null ? 'old' : 'new'} side`;
 };
 
 /** The services of a set as text, and the set of everything that text names. */
@@ -1023,6 +1027,7 @@ function structureOf(firewall, ids) {
     steers: [firewall.steersTraffic.yes, firewall.steersTraffic.key],
     dnat: firewall.dnat,
     stages: firewall.stages,
+    ties: firewall.tieKey ?? '',
     snat: firewall.snat,
   };
   const display = new Set(['name', 'lines', 'label', 'line', 'text', 'assumption']);
@@ -1047,6 +1052,19 @@ function blockersOf(context, left, right, map) {
     if (row.how !== null) continue;
     const [side, word] = row.left !== null ? ['left', 'old'] : ['right', 'new'];
     blockers.push(`link ${row[side]} of the ${word} config has no partner in the other config`);
+  }
+
+  // Equal routes to one link leave the egress known, so no reason carries how they share the traffic.
+  const hopsShared = (firewall) => {
+    const hops = new Map();
+    for (const { prefix, preference, out, nextHop } of firewall.routes) {
+      const key = `${prefix.family} ${prefix.value}/${prefix.length} ${preference} ${out}`;
+      hops.set(key, (hops.get(key) ?? new Set()).add(nextHop));
+    }
+    return [...hops.values()].some((each) => each.size > 1);
+  };
+  if ((left.tieKey ?? '') !== (right.tieKey ?? '') && (hopsShared(left) || hopsShared(right))) {
+    blockers.push('the two sides share traffic over equal routes to one link differently');
   }
 
   // A statement outside any rule, or an unread NAT rule, needs an equal and shared partner on the other side.
