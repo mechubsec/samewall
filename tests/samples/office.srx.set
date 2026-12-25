@@ -54,6 +54,8 @@ set security nat proxy-arp interface ge-0/0/0.0 address 203.0.113.3/32
 set security nat proxy-arp interface ge-0/0/0.0 address 203.0.113.4/32
 set security policies from-zone trust to-zone untrust policy block-kiosk match source-address kiosk destination-address any-ipv4 application any
 set security policies from-zone trust to-zone untrust policy block-kiosk then deny
+set security policies from-zone trust to-zone dmz policy block-kiosk match source-address kiosk destination-address any-ipv4 application any
+set security policies from-zone trust to-zone dmz policy block-kiosk then deny
 set security policies from-zone trust to-zone guest policy block-kiosk match source-address kiosk destination-address any-ipv4 application any
 set security policies from-zone trust to-zone guest policy block-kiosk then deny
 set security policies from-zone trust to-zone vpn policy block-kiosk match source-address kiosk destination-address any-ipv4 application any
