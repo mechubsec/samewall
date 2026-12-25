@@ -76,6 +76,8 @@ function parseTree(text) {
   let sawConfig = false;
   for (const statement of statements(text)) {
     const [verb, ...rest] = statement.tokens;
+    // Real configs nest a handful deep; every line is copied into each open block.
+    if (stack.length > 64) throw new ReaderError(`Line ${statement.line}: "config" blocks are nested too deep for a FortiGate config.`);
     const top = stack.at(-1);
     for (const { node } of stack.slice(1)) node.body.push(statement.text);
     const close = () => {

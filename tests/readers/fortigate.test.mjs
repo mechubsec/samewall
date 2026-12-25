@@ -1653,3 +1653,9 @@ test('settings that can change what happens to transit packets are not passed ov
   const sdwan = (rate) => read(config({ more: 'config system sdwan\nset status enable\nend' }).replace('edit "port1"', `edit "port1"\nset estimated-upstream-bandwidth ${rate}`)).steersTraffic.key;
   assert.notEqual(sdwan(10), sdwan(20));
 });
+
+test('H: nesting no real config has is refused', () => {
+  const started = Date.now();
+  assert.throws(() => read(`config x\n`.repeat(500000)), { name: 'ReaderError', message: /deep/ });
+  assert.ok(Date.now() - started < 5000);
+});
