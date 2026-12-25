@@ -1280,6 +1280,9 @@ function hostPolicies(statements) {
   return ({ tokens }) => (tokens[2] === 'global' ? names.has(tokens[4]) : tokens[3] === 'junos-host' || tokens[5] === 'junos-host');
 }
 
+/** Under `system`, what surely has no say in whether a peer comes up. Services count only for DHCP. */
+const SYSTEM_QUIET = words('host-name login syslog ntp time-zone name-server');
+
 /**
  * The statements that may decide which routes are learned: all of them, apart from those that surely cannot.
  */
@@ -1291,7 +1294,7 @@ function learningStatements(statements) {
   // As in keyed(), a range or a group that was applied in full says nothing more.
   const whole = !statements.some((each) => each.unexpanded || each.tokens.includes('apply-path'));
   const rest = [...statements, ...inHarmless].filter(({ tokens }) => (tokens[0] === 'chassis' || tokens[0] === 'interfaces'
-    || (tokens[0] === 'system' && tokens[1] === 'services' && tokens[2]?.startsWith('dhcp')))
+    || (tokens[0] === 'system' && !SYSTEM_QUIET.has(tokens[1]) && (tokens[1] !== 'services' || tokens[2]?.startsWith('dhcp'))))
     && !(whole && (isDirective(tokens) || tokens[1] === 'interface-range')));
   // An apply-path fills a prefix list from anywhere in the config.
   if (statements.some(({ tokens }) => tokens.includes('apply-path'))) return statements;

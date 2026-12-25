@@ -1027,3 +1027,16 @@ set security nat static rule-set s rule a then static-nat prefix shiny 10.0.1.9/
   assert.equal(fixed.snat.length, 1);
   assert.ok(fixed.dnat[0].unread.length > 0);
 });
+
+test('system settings that might decide whether a peer comes up are in the learned-route key', () => {
+  const base = 'set protocols ospf area 0.0.0.0 interface ge-0/0/1.0\n';
+  const key = (more) => small(base + more).learnsRoutes.key;
+  const first = key('');
+  for (const line of ['system default-address-selection', 'system processes routing disable', 'system internet-options no-source-quench']) {
+    assert.notEqual(key(`set ${line}\n`), first, line);
+  }
+  for (const line of ['system host-name x', 'system login user a class super-user', 'system syslog host 192.0.2.4 any any', 'system ntp server 192.0.2.5',
+    'system time-zone UTC', 'system services ssh', 'system name-server 192.0.2.53']) assert.equal(key(`set ${line}\n`), first, line);
+  // Also where it stands in a group that is otherwise harmless.
+  assert.notEqual(key('set groups m system default-address-selection\nset apply-groups m\n'), first);
+});
