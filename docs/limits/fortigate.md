@@ -18,6 +18,24 @@
 - Predefined services whose ports are not in the reader's table (NTP, SIP, LDAP and others) become a condition
   when the config does not define them. A backup normally does.
 
+## Releases and full exports
+
+- One `srcaddr-negate` / `dstaddr-negate` flag covers IPv6 in 7.0 and 7.2.0; IPv6 has its own flags in 7.2.3 and later 7.2,
+  7.4 and 7.6. In any other release it is a condition.
+- Statements at the default of the 7.4.4 CLI reference are ignored (policy, address, address6, service, VIP, interface,
+  static route, system settings, pool). A default that differs in another release would be misread. Settings the
+  reference does not list, or lists as model-dependent, stay "not understood" or unread.
+- A service with `set iprange 0.0.0.0` is read as unrestricted: the reference gives the default as empty.
+
+## Not compared, or only listed
+
+- VLAN tags and which ports carry each interface: a retagged VLAN under the same name compares the same.
+- Proxy ARP, including `arp-reply disable`.
+- The clock and time zone behind schedules.
+- Multicast: FortiOS uses multicast policies, which this reader only lists.
+- `system` settings elsewhere (DNS, FortiGuard, session helpers) are not read.
+- VRRP addresses are not added to the model; the interface is listed as not understood.
+
 ## Assumptions about FortiOS that were not confirmed on a device
 
 - **Predefined services.** The table (ALL, ALL_TCP, ALL_UDP, ALL_ICMP, PING, HTTP, HTTPS, DNS, SSH, TELNET, SMTP,
