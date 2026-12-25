@@ -1068,3 +1068,33 @@ route outside 0.0.0.0 0.0.0.0 192.0.2.254`));
   assert.ok(block(on).notCompared.some((each) => each.what.includes('name servers')));
   assert.ok(!readAsa(config(on)).notCompared.some((each) => each.what.includes('name servers')));
 });
+
+const elsewhere = (objects, ...lines) => readAsa(config(`object network LAN
+ subnet 10.0.0.0 255.255.255.0
+object network SNAT
+ subnet 10.8.0.0 255.255.255.0
+object network REMOTE
+ subnet 10.9.0.0 255.255.0.0
+${objects}${lines.join('\n')}
+access-list ALL extended permit ip any any
+access-group ALL global
+route outside 0.0.0.0 0.0.0.0 192.0.2.254`, dmz));
+const lanPat = 'nat (inside,dmz) source dynamic LAN interface';
+
+test('N3: one manual rule settles source and destination, or neither', () => {
+  const twice = 'nat (inside,dmz) source static LAN SNAT destination static REMOTE REMOTE';
+  // Only the session itself: the reverse-path check of other sessions does depend on the order.
+  for (const firewall of [elsewhere('', lanPat, twice), elsewhere('', twice, lanPat)]) {
+    assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '10.9.0.7', 80), 'dmz 10.9.0.7:80 from 10.8.0.5');
+  }
+});
+
+test('N3: a section 1 rule after an object rule translated the destination back is not settled', () => {
+  const web = 'object network WEB\n host 10.0.2.10\n nat (dmz,inside) static 10.9.0.7\n';
+  const firewall = elsewhere(web, lanPat);
+  const translationOnly = { ...firewall, stages: firewall.stages.slice(0, 1) };
+  const send = (holds) => outcomeOf(translationOnly, 'inside', '10.0.0.5', '10.9.0.7', 80, { holds });
+  assert.equal(send([]), 'dmz 10.0.2.10:80');
+  assert.equal(send(['asa:a section 1 NAT rule applies after an object rule translated the destination']), 'dmz 10.0.2.10:80 from 10.0.2.1');
+  assert.equal(compareFirewalls(firewall, elsewhere(web, lanPat)).verdict, 'same');
+});

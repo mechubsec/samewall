@@ -24,6 +24,8 @@ Read from `show running-config` of ASA 8.3 or later, routed mode, one context. A
 
 - A manual rule without a destination clause that matches a flow also stops later rules, in any section, from
   translating its destination.
+  It adds no source to a session whose destination another manual rule translated. Whether such a section 1 rule
+  applies after an object rule translated the destination is not known: "can't tell".
 - In the reverse-path check, the first rule in table order that matches the reply decides, identity rules included.
 - A tracked static route is taken to be up.
 - `lt 1024` includes port 0.

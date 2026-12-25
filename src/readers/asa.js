@@ -965,6 +965,10 @@ export function readAsa(text, { context } = {}) {
    *
    * Section 1, manual rules: first match in the order written. It settles source AND destination: nothing below in
    *   section 1, nothing in section 2 and nothing in section 3 translates either of them.
+   *   One rule settles both or neither: a rule with no destination adds no source to a session that another manual
+   *   rule has translated.
+   *   The page does not settle one case: a rule with no destination whose interfaces do not fit the route of the
+   *   destination as it arrived, but do after an object rule has translated it back. That traffic is "can't tell".
    * Section 2, object rules: source and destination may be translated by two different rules. The destination takes
    *   the first destination half that matches; the source then takes the first source half that matches and leads to
    *   the interface the session leaves by. A match of either half ends the search for section 3, for both addresses.
@@ -1032,8 +1036,8 @@ export function readAsa(text, { context } = {}) {
       match: natMatch(rule.realSource, destination ? destination.real : everything, ports?.side === 'destination' ? protocolTerm({ destinationPorts: [ports.real, ports.real] }) : sourceTerms, {
         families: rule.families,
         destinationView: 'translated',
-        // A flow whose destination an object rule already translated never reaches section 3.
-        dnat: forward ?? (rule.section === 3 ? 'none' : 'either'),
+        // A manual rule with no destination never adds its source to a session another rule untranslated.
+        dnat: forward ?? (rule.section === 2 ? 'either' : 'none'),
       }),
       to,
       unread: [],
@@ -1072,6 +1076,16 @@ export function readAsa(text, { context } = {}) {
       }
     }
     reversePath.push({ rule, forward: forward ?? [], reverse, identity: translatesNothing });
+  }
+
+  // The open case of section 1 (see the comment above): a condition, so those packets are "can't tell".
+  const byObjects = firewall.dnat.filter((each) => each.name.startsWith('object nat ')).map((each) => each.name);
+  for (const { rule } of sourceOnly) {
+    if (rule.section !== 1 || !byObjects.length) continue;
+    const at = firewall.snat.findIndex((each) => each.name === rule.name);
+    const open = condition('asa:a section 1 NAT rule applies after an object rule translated the destination',
+      'a section 1 NAT rule applies to a session whose destination an object rule translated', rule.line);
+    firewall.snat.splice(at, 0, { ...firewall.snat[at], name: `${rule.name} (after an object rule)`, match: { ...firewall.snat[at].match, dnat: byObjects, conditions: [[open]] } });
   }
 
   // Source rules of section 3 that name a destination rule come before those of section 2, so that an object rule
