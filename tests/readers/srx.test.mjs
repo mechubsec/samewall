@@ -1207,3 +1207,18 @@ test('flow settings are listed as not compared, apart from those that only time 
     assert.equal(listed(`set security flow ${line}\n`).length, 0, line);
   }
 });
+
+test('a key is the text itself, not a sum of it', () => {
+  // Two names of one length that made equal keys while keys were two 32-bit multiply-xor sums of the text.
+  const first = 'kxutuovyffrpmnptuvihpxltkxutuooacdhldijxqpihpxltkxutuovyffrpmnptuvihpxltkxutuovyffrpmnptuvihpxltkxutuooacdhldijxqp';
+  const second = 'kxutuovyffrpmnptuvihpxltojcejcvyffrpdijxqpihpxltojcejcvyffrpdijxqpyfruwdkxutuovyffrpdijxqpyfruwdojcejcvyffrpmnptuv';
+  const config = (name) => `set interfaces ge-0/0/1 encapsulation ${name}\n`;
+  const key = (name) => small(config(name)).links.find((link) => link.name === 'ge-0/0/1.0').attachment.key;
+  assert.notEqual(key(first), key(second));
+  // Which config is read first does not matter.
+  const again = [key(second), key(first)];
+  assert.deepEqual([key(second), key(first)], again);
+  const unread = `${policy('p', 'match shiny x')}set routing-options static route 10.5.0.0/16 next-hop 192.0.2.99\nset protocols ospf area 0 interface all\n`;
+  assert.deepEqual(keysOf(unread), keysOf(unread));
+  assert.deepEqual(small(unread).learnsRoutes, small(unread).learnsRoutes);
+});

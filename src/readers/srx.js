@@ -1257,15 +1257,11 @@ function checkInstances(state) {
   }
 }
 
-/** Two FNV-1a lanes: a short stand-in for a long text, and it works in a browser too. */
-function hash(text) {
-  let low = 0x811c9dc5;
-  let high = 0x01000193;
-  for (let i = 0; i < text.length; i++) {
-    low = Math.imul(low ^ text.charCodeAt(i), 0x01000193);
-    high = Math.imul(high ^ text.charCodeAt(i), 0x85ebca6b);
-  }
-  return `${(high >>> 0).toString(16)}-${(low >>> 0).toString(16)}-${text.length}`;
+// Both configs are read in one process, so a running number stands for a long text exactly: no two texts share one.
+const ids = new Map();
+function idOf(text) {
+  if (!ids.has(text)) ids.set(text, ids.size);
+  return ids.get(text);
 }
 
 const isRuleText = ({ tokens: [top, section, third, fourth] }) => top === 'security'
@@ -1360,8 +1356,8 @@ function learningStatements(statements) {
 
 /** Keys that are equal on two sides only if the statement, its rule and every definition are the same text. */
 function unreadMaker(definitionText) {
-  const definitions = hash(definitionText);
-  return ({ line, text }, place = text) => ({ line, text, shared: true, key: `srx:${hash(`${definitions}\n${place}`)}` });
+  const definitions = idOf(definitionText);
+  return ({ line, text }, place = text) => ({ line, text, shared: true, key: `srx:${definitions}:${idOf(place)}` });
 }
 
 /** Marks a condition that is true for some traffic and false for other, whatever the other conditions are. */
@@ -2004,7 +2000,7 @@ function buildAttachments(state, wiring) {
       const native = wholeNumber(found.find(({ tokens }) => tokens[2] === 'native-vlan-id')?.tokens[3]);
       if (tag !== native) vlan = tag;
     }
-    link.attachment = { key: `srx:${hash(`${link.name}\n${canonical([...new Set(found)])}`)}`, vlan, lines: linesOf(found) };
+    link.attachment = { key: `srx:${idOf(`${link.name}\n${canonical([...new Set(found)])}`)}`, vlan, lines: linesOf(found) };
   }
 }
 
@@ -2015,7 +2011,7 @@ function noteSwitching(state, wiring) {
     const statements = [...new Set(vlanStatements(wiring, vlan))];
     state.firewall.notUnderstood.push({
       line: linesOf(vlan.statements)[0], text: `VLAN ${vlan.name} switches between ports, which is not compared`,
-      shared: true, key: `srx:l2:${hash(canonical(statements))}`, scope: 'links',
+      shared: true, key: `srx:l2:${idOf(canonical(statements))}`, scope: 'links',
     });
   }
 }
@@ -2116,7 +2112,7 @@ export function readSrx(text, { context } = {}) {
   const defining = keyed(statements);
   const definitionText = canonical(defining.filter((each) => !isRuleText(each)));
   const unread = unreadMaker(definitionText);
-  const digest = (start) => hash(canonical(defining.filter((each) => each.tokens.join(' ').startsWith(start))));
+  const digest = (start) => idOf(canonical(defining.filter((each) => each.tokens.join(' ').startsWith(start))));
   const state = {
     model, firewall, unread, instance, links: [], elsewhere: new Map(), everything: canonical(defining),
     feedDefinitions: digest('security dynamic-address'),
@@ -2209,16 +2205,16 @@ export function readSrx(text, { context } = {}) {
   const sharing = statements.filter(({ tokens }) => tokens.includes('forwarding-table') || (spread && tokens[0] === 'policy-options')
     || (tokens.includes('forwarding-options') && ['hash-key', 'enhanced-hash-key', 'load-balance'].some((word) => tokens.includes(word)))
     || (tokens.includes('static') && tokens.includes('metric')));
-  firewall.tieKey = `srx:${hash(canonical(sharing))}`;
+  firewall.tieKey = `srx:${idOf(canonical(sharing))}`;
 
   const dynamic = [...new Set(model.dynamic)];
-  const learnedKey = dynamic.length ? `srx:${hash(canonical(learningStatements(statements)))}` : '';
+  const learnedKey = dynamic.length ? `srx:${idOf(canonical(learningStatements(statements)))}` : '';
   const learnedLines = [...new Set(model.dynamicLines)].sort((a, b) => a - b);
   firewall.learnsRoutes = { yes: dynamic.length > 0, why: dynamic.join(', '), key: learnedKey, lines: learnedLines, byLease: dynamic.some((why) => /^(DHCP|PPPoE)/.test(why)) };
   if (model.steering.length) {
     firewall.steersTraffic = {
       yes: true, why: 'filter-based or application-based forwarding', lines: model.steering.map((each) => each.line),
-      key: `srx:${hash(definitionText)}`,
+      key: `srx:${idOf(definitionText)}`,
     };
   }
   for (const [what, lines] of model.notCompared) firewall.notCompared.push({ what, lines: [...lines] });
