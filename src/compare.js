@@ -1061,32 +1061,37 @@ function blockersOf(context, left, right, map) {
       return false;
     });
   };
-  for (const [word, mine, theirs] of [['old', left, right], ['new', right, left]]) {
-    const alone = unmatched(mine.notUnderstood, theirs.notUnderstood);
-    for (const entry of alone) {
-      if (!theirs.notUnderstood.some((other) => other.text === entry.text && other.key !== entry.key)) {
-        blockers.push(`line ${entry.line} of the ${word} config was not understood: ${entry.text}`);
-      } else if (word === 'old') blockers.push(`${entry.text} (line ${entry.line}) is on both sides, but it or something it depends on differs`);
+  // Every entry left over gets a blocker. Two of them with one text are named as one statement that differs;
+  // the text picks the wording only, never whether something is said.
+  const blockAlone = (old, fresh, entryOf, said) => {
+    const spare = [...fresh];
+    for (const item of old) {
+      const { text, key, line } = entryOf(item);
+      const at = spare.findIndex((other) => entryOf(other).text === text && entryOf(other).key !== key);
+      if (at === -1) blockers.push(said('old', item));
+      else blockers.push(`${text} (old line ${line}, new line ${entryOf(spare.splice(at, 1)[0]).line}) is on both sides, but it or something it depends on differs`);
     }
-    if (alone.length) lonely = true;
-    if (word === 'old') matched.push(...mine.notUnderstood.filter((entry) => !alone.includes(entry)));
-  }
+    for (const item of spare) blockers.push(said('new', item));
+  };
+  const aloneOld = unmatched(left.notUnderstood, right.notUnderstood);
+  const aloneNew = unmatched(right.notUnderstood, left.notUnderstood);
+  blockAlone(aloneOld, aloneNew, (entry) => entry, (word, { line, text }) => `line ${line} of the ${word} config was not understood: ${text}`);
+  if (aloneOld.length || aloneNew.length) lonely = true;
+  matched.push(...left.notUnderstood.filter((entry) => !aloneOld.includes(entry)));
   // An unread NAT rule that does nothing would otherwise be invisible in the sets.
   for (const list of ['dnat', 'snat']) {
     const [old, fresh] = SIDES.map((side) => firewalls[side][list].filter((rule) => rule.unread.length > 0)
       .map((rule) => ({ rule, name: unreadVariable(side, 'match', rule, ids[side], firewalls[side]) })));
-    for (const [word, mine, theirs] of [['old', old, fresh], ['new', fresh, old]]) {
-      for (const { rule, name } of mine) {
-        if (theirs.some((other) => other.name === name)) {
-          if (word === 'old') matched.push(rule.unread[0]);
-          continue;
-        }
-        lonely = true;
-        const { line, text, key } = rule.unread[0];
-        if (!theirs.some((other) => other.rule.unread[0].text === text && other.rule.unread[0].key !== key)) blockers.push(`NAT rule ${rule.name} of the ${word} config was not fully understood (line ${line}: ${text})`);
-        else if (word === 'old') blockers.push(`${text} (line ${line}) is on both sides, but it or something it depends on differs`);
-      }
-    }
+    const spare = [...fresh];
+    const oldAlone = old.filter(({ rule, name }) => {
+      const at = spare.findIndex((other) => other.name === name);
+      if (at === -1) return true;
+      spare.splice(at, 1);
+      matched.push(rule.unread[0]);
+      return false;
+    });
+    blockAlone(oldAlone, spare, (item) => item.rule.unread[0], (word, { rule }) => `NAT rule ${rule.name} of the ${word} config was not fully understood (line ${rule.unread[0].line}: ${rule.unread[0].text})`);
+    if (oldAlone.length || spare.length) lonely = true;
   }
   // Equal on both sides is not enough: it may act on exactly the traffic that another change touches.
   if (!lonely && matched.length && structureOf(firewalls.left, ids.left) !== structureOf(firewalls.right, ids.right)) {

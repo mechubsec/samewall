@@ -443,7 +443,7 @@ test('"different" says in the headline how many statements were not understood',
 
 test('a statement with one text and two keys says that something behind it differs', () => {
   const lines = (key) => ({ notUnderstood: [{ line: 4, text: 'set odd thing', key, shared: true, scope: 'policy' }] });
-  assert.deepEqual(compare(lines('one'), lines('two')).blockers, ['set odd thing (line 4) is on both sides, but it or something it depends on differs']);
+  assert.deepEqual(compare(lines('one'), lines('two')).blockers, ['set odd thing (old line 4, new line 4) is on both sides, but it or something it depends on differs']);
 });
 
 test('an assumption across vendors is listed and is not a plain same', () => {
@@ -919,6 +919,47 @@ test('with unrelated egresses, a line that a condition stops names the condition
   const closed = ipv4(compare({ rules }, { rules: asking, ...steers('a') })).filter((each) => each.kind === 'closed');
   assert.ok(closed.length > 0);
   for (const each of closed) assert.deepEqual([each.exact, each.when], [true, ['application x (new config only) does not apply']]);
+});
+
+test('a statement that is new on one side blocks, although the other side has its text elsewhere', () => {
+  const entry = (line, place) => ({ line, text: 'interface: set security-mode …', key: `${place} captive-portal`, shared: true, scope: 'links' });
+  const guest = { notUnderstood: [entry(3, 'guest')] };
+  const both = { notUnderstood: [entry(3, 'guest'), entry(9, 'lan')] };
+  for (const [left, right, word] of [[guest, both, 'new'], [both, guest, 'old']]) {
+    const report = compare(left, right);
+    assert.equal(report.verdict, 'cannot-tell');
+    assert.deepEqual(report.blockers, [`line 9 of the ${word} config was not understood: interface: set security-mode …`]);
+  }
+});
+
+test('no statement without a partner ends without a blocker, on random lists', () => {
+  let state = 7;
+  const random = (limit) => (state = (state * 48271) % 2147483647) % limit;
+  for (let round = 0; round < 150; round++) {
+    let line = 0;
+    const list = () => Array.from({ length: random(4) }, () => ({ line: ++line, text: `set ${'ab'[random(2)]} …`, key: `k${random(3)}`, shared: random(5) > 0, scope: 'policy' }));
+    const sides = [list(), list()];
+    const report = compare({ notUnderstood: sides[0] }, { notUnderstood: sides[1] });
+    const named = report.blockers.join('\n');
+    let lonely = 0;
+    sides.forEach((mine, index) => {
+      const spare = sides[1 - index].filter((each) => each.shared).map((each) => each.key);
+      const open = {};
+      for (const entry of mine) {
+        const at = entry.shared ? spare.indexOf(entry.key) : -1;
+        if (at === -1) (open[entry.key] ??= []).push(entry);
+        else spare.splice(at, 1);
+      }
+      for (const entries of Object.values(open)) {
+        // Of entries with one key, which of them is left over is free.
+        const alike = mine.filter((each) => each.key === entries[0].key);
+        const hit = alike.filter((each) => new RegExp(`(^|\\n)line ${each.line} of the|line ${each.line}[,)]`).test(named));
+        assert.ok(hit.length >= entries.length, `round ${round}: ${JSON.stringify(sides)} ${named}`);
+        lonely += entries.length;
+      }
+    });
+    assert.equal(report.verdict === 'same', lonely === 0, `round ${round}`);
+  }
 });
 
 test('many repeated lines are counted in good time', () => {
