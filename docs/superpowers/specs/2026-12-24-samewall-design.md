@@ -357,7 +357,7 @@ All of these run in CI unless marked local.
 5. **Harmless rewrites.** Renamed objects, flattened groups, split rules, reordered rules that do not overlap, and curly against `display set`. All must be "same".
 6. **Unknown statements.** An invented statement is inserted at each place in each sample that affects the outcome. A second set uses real statements that widen a rule, such as FortiGate `internet-service`. The verdict must never be "same".
 7. **Oracle.** 100,000 packets per sample, random and near boundaries, with no disagreement.
-8. **Speed.** 1,000 rules on each side with ten links finishes within 20 seconds in Node on ArmyGreen (local; CI checks 200 rules).
+8. **Speed.** 1,000 rules on each side with ten links finishes within 20 seconds in Node on a desktop computer (local; CI checks 200 rules).
 9. **Cross-check (local).** Rule, object and NAT counts agree with firewallintentconverter's readers on its sample configs. For SRX, verdicts for single packets agree with packetwalk.
 10. **Known case (local).** fwdemo's FortiGate config against its converted SRX config reports the DNS over TCP loss.
 11. **Real device (local, only if the owner agrees).** At least 200 packets on a lab vSRX: `show security match-policies` must agree with samewall. Read-only commands, no config change.
