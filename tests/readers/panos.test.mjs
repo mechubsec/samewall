@@ -770,3 +770,20 @@ test('an unknown route-table value is still reported', () => {
   const routes = '<entry name="x"><destination>10.9.0.0/16</destination><interface>ethernet1/1</interface><route-table><frob/></route-table></entry>';
   assert.deepEqual(read(config({ routes })).notUnderstood.map((each) => each.scope), ['routes']);
 });
+
+const switched = ({ kind = 'virtual-wire', tags = '10', pair = ['ethernet1/5', 'ethernet1/6'], vlanPort = 'ethernet1/6', unitTag = '10' } = {}) => config({
+  eth: `<entry name="ethernet1/5"><${kind}><units><entry name="ethernet1/5.1"><tag>${unitTag}</tag></entry></units></${kind}></entry><entry name="ethernet1/6"><${kind}/></entry>`,
+  network: kind === 'layer2'
+    ? `<vlan><entry name="v10"><interface>${m('ethernet1/5', vlanPort)}</interface></entry></vlan>`
+    : `<virtual-wire><entry name="vw"><interface1>${pair[0]}</interface1><interface2>${pair[1]}</interface2><tag-allowed>${tags}</tag-allowed></entry></virtual-wire>`,
+  zones: `<entry name="v"><network><${kind}>${m('ethernet1/5', 'ethernet1/6')}</${kind}></network></entry>`,
+});
+const linkBlockers = (options) => read(switched(options)).notUnderstood.filter((each) => each.scope === 'links').map((each) => each.key).sort();
+
+test('virtual-wire and layer 2 settings are in the key of the blocker', () => {
+  assert.notDeepEqual(linkBlockers(), linkBlockers({ tags: '0-4094' }));
+  assert.notDeepEqual(linkBlockers(), linkBlockers({ pair: ['ethernet1/6', 'ethernet1/5'] }));
+  assert.notDeepEqual(linkBlockers({ kind: 'layer2' }), linkBlockers({ kind: 'layer2', vlanPort: 'ethernet1/9' }));
+  assert.notDeepEqual(linkBlockers({ kind: 'layer2' }), linkBlockers({ kind: 'layer2', unitTag: '11' }));
+  assert.deepEqual(linkBlockers(), linkBlockers());
+});

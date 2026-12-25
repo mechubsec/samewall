@@ -116,7 +116,7 @@ const WITHOUT_LEARNING = new Set(['address', 'address-group', 'service', 'servic
 // Sections that do not change what happens to a forwarded packet.
 const NO_EFFECT_SHARED = words('profiles profile-group log-settings ssl-decrypt server-profile certificate certificate-profile ssl-tls-service-profile local-user-database authentication-profile authentication-sequence admin-role response-page botnet tag content-preview override gateways reports report-group pdf-summary-report email-scheduler user-id-hub authentication-object');
 const NO_EFFECT_VSYS = words('display-name setting profiles profile-group log-settings ssl-decrypt server-profile certificate certificate-profile ssl-tls-service-profile local-user-database authentication-profile authentication-sequence authentication-object admin-role response-page tag reports report-group pdf-summary-report email-scheduler user-id-collector user-id-agent user-id-ssl-auth ts-agent group-mapping captive-portal global-protect dns-proxy vm-info-source redistribution-agent url-admin-override threats');
-const NO_EFFECT_NETWORK = words('profiles ike tunnel qos vlan dns-proxy dhcp lldp lacp sdwan-interface-profile');
+const NO_EFFECT_NETWORK = words('profiles ike tunnel qos dns-proxy dhcp lldp lacp sdwan-interface-profile');
 const NO_EFFECT_INTERFACE = words('mtu adjust-tcp-mss interface-management-profile netflow-profile lldp ndp-proxy arp neighbor-discovery bonjour untagged-sub-interface comment tag df-ignore decrypt-forward cluster-interconnect sdwan-link-settings');
 const NO_EFFECT_ZONE_NETWORK = words('zone-protection-profile log-setting enable-packet-buffer-protection net-inspection prenat-identification');
 
@@ -282,7 +282,7 @@ export function readPanos(text, { context } = {}) {
   const ipv6Firewalling = at(device, 'deviceconfig/setting/session/ipv6-firewalling');
   const ipv6Off = Boolean(ipv6Firewalling) && ipv6Firewalling.text !== 'yes';
   if (ipv6Off) lost('policy', ipv6Firewalling, 'session');
-  skip(network, new Set([...NO_EFFECT_NETWORK, 'virtual-wire']));
+  skip(network, NO_EFFECT_NETWORK);
   if (entries(child(network, 'logical-router')).length) lost('routes', child(network, 'logical-router'), 'network', 'logical router (advanced routing) is not read');
 
   const zoneOf = new Map();
@@ -295,6 +295,18 @@ export function readPanos(text, { context } = {}) {
       else if (['virtual-wire', 'layer2', 'tap', 'tunnel', 'external'].includes(each.name)) {
         if (members(see(each)).length) lost('links', each, `zone ${zone}`, `zone ${zone} is a ${each.name} zone`);
       }
+    }
+  }
+  // Traffic a virtual wire or a VLAN forwards is not read, so everything that decides where it goes is in a blocker's key.
+  const forwards = [...zoneNodes.values()].some((node) => ['virtual-wire', 'layer2'].some((kind) => members(child(child(node, 'network'), kind)).length));
+  for (const name of ['virtual-wire', 'vlan']) {
+    const section = child(network, name);
+    if (!forwards) whole(section);
+    else for (const each of section?.children ?? []) lost('links', each, `network ${name}`);
+  }
+  if (forwards) {
+    for (const port of ['ethernet', 'aggregate-ethernet'].flatMap((name) => entries(child(child(network, 'interface'), name)))) {
+      if (!child(port, 'layer3')) lost('links', port, 'switched port');
     }
   }
   for (const each of entries(at(network, 'tunnel/ipsec'))) firewall.notCompared.push({ what: `which traffic IPsec tunnel ${each.entry} encrypts`, lines: [each.line] });
