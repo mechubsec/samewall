@@ -14,11 +14,27 @@ What the reader does not judge, or judges on weaker evidence. None of it has bee
 - Firewall filters on transit interfaces. Each is an unread rule; a filter that redirects (`routing-instance`, `next-ip`) also makes the egress unknown.
 - IPv6 when `security forwarding-options family inet6 mode` is not set. The default differs between platforms.
 - `source-address-excluded` or `destination-address-excluded` with addresses of one IP version only, when IPv6 is forwarded.
-- `apply-groups` with a group that holds more than system, SNMP, chassis or management port settings. Paste the output with `| display inheritance` instead.
+- `apply-groups` or `interface-range` where the result is not certain: a second value for a setting that takes one, the other of
+  two choices, a new policy or NAT rule or a new filter term beside others (its place in the order), an unknown group,
+  `${node}` unless both node groups cannot change forwarding, patterns beyond `*` and `?`. A second value in a list such as
+  a policy's `source-address` also counts as uncertain. Export with `show configuration | display inheritance | no-more` instead.
+- A plain and a `display inheritance` export of one device give the same unread entries only where every group and range
+  was applied and nothing uses `apply-path`.
 - `next-table`, several next hops of equal preference, and a next hop that is not on a connected network.
+
+## Routing instances
+
+One instance is compared at a time. A policy, NAT rule set or route-sharing statement that joins it to another is listed as not
+understood, and counts only when it differs between the two configs. Policies wholly in other instances are listed as not compared.
 
 ## Assumptions
 
+- The order of policies with `dynamic-application` is not settled. Juniper's CLI reference says a policy without one, or with
+  `none`, ends the lookup wherever it stands; other material says policies are tried as written. It is also not said where
+  `any` stands, or whether a zone pair's policy for applications comes before a global policy without one. Where an order
+  changes what is done to some zone pair, every order is a yes/no condition. Addresses and services are not weighed for this.
+- An address by DNS name is a condition named after its text, so name servers and `static-host-mapping`, which decide what it
+  resolves to, are not compared.
 - An IPsec tunnel with a traffic selector is taken to be up, so the route to its `remote-ip` exists. A selector for
   0.0.0.0/0 or ::/0 is not understood.
 - The predefined application table is `junos-defaults` as read from Junos 23.4R2. Other releases can differ.
