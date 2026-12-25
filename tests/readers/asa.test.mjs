@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { readAsa } from '../../src/readers/asa.js';
-import { ANY4, ANY6, checkModel, ReaderError } from '../../src/model.js';
+import { ANY4, ANY6, checkModel, ReaderError, variableName } from '../../src/model.js';
 import { formatIp, formatRange, parseIp } from '../../src/ip.js';
 
 // Packet tests run once the oracle (another task) is on the branch.
@@ -10,12 +10,12 @@ const oracle = await import('../../src/oracle.js').catch(() => null);
 const packetTest = (name, body) => test(name, { skip: !oracle && 'src/oracle.js is not on this branch yet' }, body);
 
 /** What happens to one new TCP session: 'drop', or 'link destination:port[ from source]'. */
-function outcomeOf(firewall, from, source, destination, port, { sourcePort = 40000 } = {}) {
+function outcomeOf(firewall, from, source, destination, port, { sourcePort = 40000, holds = [] } = {}) {
   const ids = new Map(firewall.links.map((link, i) => [link.name, i]));
   const sent = parseIp(destination);
   const { outcome } = oracle.outcomeOf(firewall, 'left', ids, {
     ingress: ids.get(from), egress: 0, protocol: 6, family: sent.family, source: parseIp(source).value, sourcePort,
-    destination: sent.value, destinationPort: port, conditions: new Map(),
+    destination: sent.value, destinationPort: port, conditions: new Map(holds.map((key) => [variableName('left', 'rule', { key, shared: true }), true])),
   });
   if (outcome.kind !== 'forward') return outcome.kind;
   const to = formatIp({ family: sent.family, value: sent.value + outcome.destination.offset });
@@ -502,7 +502,7 @@ test('I7: passing the reverse-path check after unidirectional twice NAT is a con
 object network S
  host 10.0.0.8
 nat (outside,inside) source static any any destination static P S unidirectional`));
-  const rules = firewall.stages.at(-1).rules;
+  const rules = firewall.stages.slice(-2).toReversed().flatMap((stage) => stage.rules);
   assert.deepEqual(rules.map((rule) => [rule.action, rule.match.dnat, rule.match.conditions.flat().map((each) => [each.key, each.shared])]), [
     ['permit', ['manual nat 1 (destination)'], [['asa:unidirectional passes the reverse-path check', true]]],
     ['drop', ['manual nat 1 (destination)'], []],
@@ -525,4 +525,34 @@ test('crypto selectors are compared with the address on the wire, before NAT', (
 crypto map M 10 match address CRYPTO
 crypto map M interface outside`));
   assert.equal(rules[0].match.destinationView, 'original');
+});
+
+test('R1: a shared key follows the interfaces named in (inside,outside)', () => {
+  const key = (address) => readAsa(config(`object network L
+ host 10.0.0.5
+nat (inside,outside) source dynamic L MISSING interface`).replace('192.0.2.1 255', `${address} 255`)).notUnderstood[0].key;
+  assert.equal(key('192.0.2.1'), key('192.0.2.1'));
+  assert.notEqual(key('192.0.2.1'), key('192.0.2.2'));
+});
+
+packetTest('R2: an identity unidirectional rule counts in other sessions only under the condition', () => {
+  const firewall = readAsa(config(`object network D
+ host 10.0.2.5
+ nat (dmz,inside) static 10.0.0.77
+nat (dmz,inside) source static D D unidirectional`, dmz));
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '10.0.2.5', 80), 'drop');
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '10.0.2.5', 80, { holds: ['asa:unidirectional rules take part in the reverse-path check of other sessions'] }), 'dmz 10.0.2.5:80');
+});
+
+packetTest('R4: passing its own check does not skip the checks of later rules', () => {
+  const firewall = readAsa(config(`object network T
+ host 10.0.0.9
+ nat (inside,outside) static 192.0.2.9
+access-list A extended permit ip any any
+access-group A in interface outside
+nat (outside,inside) source static any any unidirectional`));
+  const holds = ['asa:unidirectional passes the reverse-path check'];
+  assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.9', 80, { holds }), 'drop');
+  assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.8', 80, { holds }), 'inside 10.0.0.8:80');
+  assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.8', 80), 'drop');
 });

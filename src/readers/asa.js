@@ -186,7 +186,8 @@ export function readAsa(text, { context } = {}) {
     const parts = [lines].flat();
     if (parts.some((part) => part.includes(' track '))) parts.push(...tracking);
     for (let i = 0; i < parts.length; i++) {
-      for (const word of parts[i].split(' ')) {
+      // "(inside,outside)" names two interfaces.
+      for (const word of parts[i].split(' ').flatMap((each) => [each, ...(/^\(([^,()]+),([^,()]+)\)$/.exec(each)?.slice(1) ?? [])])) {
         if (seen.has(word) || !definitions.has(word)) continue;
         seen.add(word);
         parts.push(...definitions.get(word));
@@ -1015,6 +1016,7 @@ export function readAsa(text, { context } = {}) {
   // NAT reverse-path check: a new session is dropped when the reply would hit a translating rule that the
   // session itself did not. Rules are tried in NAT table order.
   const checks = [];
+  const ownChecks = []; // a separate stage, so that passing them skips no other rule's check
   const assumed = (key, label, line) => [[condition(`asa:${key}`, label, line)]];
   reversePath.forEach(({ rule, forward, identity }, index) => {
     const check = (suffix, wanted, action) => checks.push({
@@ -1030,19 +1032,20 @@ export function readAsa(text, { context } = {}) {
         ? { ...natMatch(rule.realSource, everything, [term('any')], { families: rule.families, destinationView: 'translated' }), dnat: forward }
         : natMatch(rule.realSource, everything, [term('any')], { families: rule.families, destinationView: 'translated' });
       const where = { in: list(rule.real), out: list(rule.mapped), lines: [rule.line], snat: null, unread: [] };
-      checks.push({ name: `reverse path ${rule.name} passes`, ...where, action: 'permit', match: { ...own, conditions: assumed('unidirectional passes the reverse-path check', 'a unidirectional NAT session passes the reverse-path check', rule.line) } });
-      checks.push({ name: `reverse path ${rule.name} fails`, ...where, action: 'drop', match: own });
+      ownChecks.push({ name: `reverse path ${rule.name} passes`, ...where, action: 'permit', match: { ...own, conditions: assumed('unidirectional passes the reverse-path check', 'a unidirectional NAT session passes the reverse-path check', rule.line) } });
+      ownChecks.push({ name: `reverse path ${rule.name} fails`, ...where, action: 'drop', match: own });
     }
     for (const [suffix, dnat] of [['', 'none'], [' (after untranslation)', later]]) {
       if (dnat !== 'none' && !dnat.length) continue;
-      const guard = rule.unidirectional && !identity
+      const guard = rule.unidirectional
         ? assumed('unidirectional rules take part in the reverse-path check of other sessions', 'a unidirectional NAT rule counts in the reverse-path check', rule.line) : [];
       // An identity rule translates nothing, so it ends the search with a pass.
-      if (rule.unidirectional && identity) continue;
       check(suffix, { ...wanted, dnat, conditions: guard }, identity ? 'permit' : 'drop');
     }
   });
-  if (checks.some((check) => check.action === 'drop')) firewall.stages.push({ rules: checks, otherwise: [permit] });
+  for (const rules of [checks, ownChecks]) {
+    if (rules.some((check) => check.action === 'drop')) firewall.stages.push({ rules, otherwise: [permit] });
+  }
 
   if (cryptoLines.some((block) => block.text.startsWith('crypto map')) || all.some((info) => info.protectedTunnel)) {
     firewall.notCompared.push({ what: 'which traffic an IPsec tunnel encrypts', lines: cryptoLines.filter((block) => block.text.startsWith('crypto map')).map((block) => block.line) });
