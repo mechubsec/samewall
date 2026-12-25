@@ -672,3 +672,37 @@ access-group A in interface inside`))[0].match;
   const vpn = rulesOf(config('crypto map M interface outside\naccess-list A extended deny ip any any\naccess-group A in interface outside'));
   assert.equal(vpn[0].match.conditions[0][0].real, undefined);
 });
+
+test('a route or NAT rule with an unknown option is kept and reported', () => {
+  const route = readAsa(config('route outside 10.9.0.0 255.255.0.0 192.0.2.254 1 wobble'));
+  assert.deepEqual(route.routes.map((each) => each.nextHop), ['192.0.2.254']);
+  assert.deepEqual(route.notUnderstood.map((each) => each.scope), ['routes']);
+  for (const text of [
+    'nat (inside,outside) source static any any wobble',
+    'nat (inside,outside) after-auto source dynamic any interface wobble 7',
+    'object network S\n host 10.0.0.5\n nat (inside,outside) static 192.0.2.9 wobble',
+  ]) {
+    const firewall = readAsa(config(text));
+    assert.equal(firewall.snat.length, 1, text);
+    assert.deepEqual(firewall.notUnderstood.map((each) => each.scope), ['nat'], text);
+  }
+});
+
+test('an unknown line under an object keeps its NAT rules; access list entries that use it are unread', () => {
+  const firewall = readAsa(config(`object network S
+ wobble
+ host 10.0.0.5
+ nat (inside,outside) static 192.0.2.9
+object network M
+ host 192.0.2.8
+ wobble
+object service P
+ service tcp destination eq 80
+ wobble
+nat (inside,outside) source static any any destination static M S service P P
+access-list A extended permit ip object S any
+access-group A in interface inside`));
+  assert.deepEqual(firewall.snat.map((rule) => rule.name), ['manual nat 1', 'manual nat 1 (reverse)', 'object nat S']);
+  assert.equal(firewall.stages[0].rules[0].unread.length, 1);
+  assert.deepEqual(firewall.notUnderstood.map((each) => [each.scope, each.text]).sort(), [['nat', 'object M: wobble'], ['nat', 'object P: wobble'], ['nat', 'object S: wobble']]);
+});

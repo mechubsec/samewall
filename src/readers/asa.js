@@ -269,6 +269,7 @@ export function readAsa(text, { context } = {}) {
   };
 
   // ---- Objects ----
+  const strayLines = new Map(); // unknown line of an object that NAT uses -> object name
   const addressOf = (word, mask) => {
     const address = resolve(word);
     if (mask !== undefined) {
@@ -284,11 +285,18 @@ export function readAsa(text, { context } = {}) {
 
   const fqdn = (version4or6, host, line) => condition(`fqdn:${host.toLowerCase()}`, `FQDN ${host}`, line, { assumption: true, real: true, version: version4or6 });
 
-  const objectAddresses = (name) => {
+  /** The one line that defines an object. For NAT, lines the reader does not know are reported and passed over. */
+  const bodyOf = (name, object, kind, lenient) => {
+    const known = lenient ? object.body.filter((each) => kind.test(each.text)) : object.body;
+    if (known.length !== 1) throw new Unusable(`object ${name} has ${known.length} defining lines`);
+    for (const each of object.body) if (each !== known[0]) strayLines.set(each, name);
+    return known[0];
+  };
+
+  const objectAddresses = (name, lenient = false) => {
     const object = objects.get(name);
     if (!object || object.kind !== 'network') throw new Unusable(`undefined network object ${name}`);
-    if (object.body.length !== 1) throw new Unusable(`network object ${name} has ${object.body.length} address lines`);
-    const [{ line, text: statement }] = object.body;
+    const { line, text: statement } = bodyOf(name, object, /^(host|subnet|range|fqdn) /, lenient);
     const words = statement.split(' ');
     if (words[0] === 'host' && words.length === 2) return { ranges: [addressOf(words[1])], conditions: [] };
     if (words[0] === 'subnet' && words.length <= 3) return { ranges: [addressOf(words[1], words[2])], conditions: [] };
@@ -409,11 +417,11 @@ export function readAsa(text, { context } = {}) {
     return protocols.flatMap((protocol) => crossTerms(protocol, sourceRanges, destinationRanges));
   };
 
-  const objectTerms = (name) => {
+  const objectTerms = (name, lenient = false) => {
     const object = objects.get(name);
     if (!object || object.kind !== 'service') throw new Unusable(`undefined service object ${name}`);
-    const words = object.body[0]?.text.split(' ');
-    if (object.body.length !== 1 || words[0] !== 'service' || words[1] === 'object') throw new Unusable(`service object ${name}`);
+    const words = bodyOf(name, object, /^service /, lenient).text.split(' ');
+    if (words[0] !== 'service' || words[1] === 'object') throw new Unusable(`service object ${name}`);
     return serviceTerms(words.slice(1));
   };
 
@@ -652,13 +660,15 @@ export function readAsa(text, { context } = {}) {
     try {
       const out = name === 'Null0' ? 'drop' : linkOf(name).link.name;
       const range = addressOf(destination, mask);
-      if (range.family !== family || options.length) throw new Unusable(statement);
+      // "tunneled" is a default for decrypted VPN traffic only, so it is no ordinary route.
+      if (range.family !== family || options[0] === 'tunneled') throw new Unusable(statement);
       const length = family === 4 && mask !== undefined ? maskLength(mask) : parsePrefix(resolve(destination)).length;
       const hop = gateway === undefined ? null : parseIp(resolve(gateway));
       if (gateway !== undefined && !hop && out !== 'drop') throw new Unusable(statement);
       // A tunnel is point to point, so its gateway does not choose where the packet goes.
       const nextHop = out === 'drop' || interfaces.get(out).link.kind === 'tunnel' || !hop ? null : formatIp(hop);
       firewall.routes.push({ family, prefix: { family, value: range.low, length }, out, nextHop, preference, lines: [line] });
+      if (options.length) notUnderstood(line, statement, 'routes');
     } catch (error) {
       if (!(error instanceof Unusable)) throw error;
       notUnderstood(line, statement, 'routes');
@@ -679,7 +689,7 @@ export function readAsa(text, { context } = {}) {
       if (!found) throw new Unusable(`no address on ${interfaceName}`);
       return [found];
     }
-    const found = groups.has(word) ? groupAddresses(word) : objects.has(word) ? objectAddresses(word) : { ranges: [addressOf(word)], conditions: [] };
+    const found = groups.has(word) ? groupAddresses(word) : objects.has(word) ? objectAddresses(word, true) : { ranges: [addressOf(word)], conditions: [] };
     if (found.conditions.length || !found.ranges.length) throw new Unusable(`NAT of ${word}`);
     return found.ranges;
   };
@@ -694,7 +704,7 @@ export function readAsa(text, { context } = {}) {
   };
 
   const portService = (name) => {
-    const [only, ...more] = objectTerms(name);
+    const [only, ...more] = objectTerms(name, true);
     const side = only.destinationPorts ? 'destination' : 'source';
     const ports = only[`${side}Ports`];
     if (more.length || !ports || ports[0] !== ports[1] || (only.sourcePorts && only.destinationPorts)) throw new Unusable(`NAT service object ${name}`);
@@ -764,7 +774,7 @@ export function readAsa(text, { context } = {}) {
       } else if (word === 'unidirectional') rule.unidirectional = true;
       else if (word === 'route-lookup') rule.routeLookup = true;
       else if (word === 'description') break;
-      else if (word !== 'dns' && word !== 'no-proxy-arp') throw new Unusable(statement);
+      else if (word !== 'dns' && word !== 'no-proxy-arp') rule.unknownOption = true;
     }
     return rule;
   };
@@ -774,7 +784,7 @@ export function readAsa(text, { context } = {}) {
     const words = statement.split(' ').slice(1);
     const [real, mapped] = interfacePair(words[0], statement);
     const type = words[1];
-    const rule = { real, mapped, type, realSource: objectAddresses(name).ranges, destination: null, ports: null, unidirectional: false, routeLookup: false };
+    const rule = { real, mapped, type, realSource: objectAddresses(name, true).ranges, destination: null, ports: null, unidirectional: false, routeLookup: false };
     if (!rule.realSource.length) throw new Unusable(statement);
     let at = 2;
     if (type === 'static') {
@@ -793,7 +803,7 @@ export function readAsa(text, { context } = {}) {
         rule.ports = { side: 'source', protocol, real: portNumber(words[at + 1]), mapped: portNumber(words[at + 2]) };
         at += 3;
       } else if (word === 'route-lookup') rule.routeLookup = true;
-      else if (word !== 'dns' && word !== 'no-proxy-arp') throw new Unusable(statement);
+      else if (word !== 'dns' && word !== 'no-proxy-arp') rule.unknownOption = true;
     }
     return rule;
   };
@@ -810,6 +820,8 @@ export function readAsa(text, { context } = {}) {
     if (withoutDescription(statement).split(' ').includes('inactive')) return;
     try {
       const rule = parse();
+      // What was read is kept; the option may still change what the rule does.
+      if (rule.unknownOption) natNotUnderstood(line, statement, section);
       if (rule.type === 'static') {
         const families = (ranges) => [...new Set(ranges.map((range) => range.family))].sort().join();
         if (families(rule.realSource) !== families(rule.mappedSource)) throw new Unusable('NAT between IPv4 and IPv6');
@@ -834,7 +846,7 @@ export function readAsa(text, { context } = {}) {
   // Object NAT: static first, then fewest real addresses, lowest address, object name.
   const count = (object) => {
     try {
-      const { ranges } = objectAddresses(object.name);
+      const { ranges } = objectAddresses(object.name, true);
       return { size: ranges.reduce((sum, range) => sum + sizeOf(range) + 1n, 0n), low: ranges[0]?.low ?? 0n };
     } catch (error) {
       if (!(error instanceof Unusable)) throw error;
@@ -852,6 +864,7 @@ export function readAsa(text, { context } = {}) {
       addNat(`object nat ${object.name}`, 2, line, statement, () => objectNat(object.name, statement));
     });
   addManual(3);
+  for (const [{ line, text: stray }, name] of strayLines) natNotUnderstood(line, `object ${name}: ${stray}`, 2);
 
   // Each rule becomes destination rules (both directions), source rules and reverse-path entries.
   const list = (name) => (name === 'any' ? 'any' : [name]);

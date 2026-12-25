@@ -68,6 +68,10 @@ them is "can't tell" (`carries: null`). IPv4 on an interface without an IPv4 add
 
 ## Not read
 
+- An unknown option on a route or a NAT rule: what was read is kept and the line is reported. A `tunneled` default
+  route is left out and reported. An unknown line under an object that NAT uses is passed over and reported; access
+  list entries that use the object are unread.
+
 - Two `nat` lines for one object: Cisco's NAT guide allows one and does not say what a second does. The later one
   is read and the earlier one is reported as not understood. A second interface with the same `nameif` is skipped
   and reported.
