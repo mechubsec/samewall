@@ -66,7 +66,10 @@ test('an unread variable names the whole rule and leaves out what is only for di
 });
 
 test('learnedBase: the vendor default distance is shared, any other rank is its vendor\'s own', () => {
-  const of = (vendor, preference, extra = {}) => learnedBase({ vendor, learnsRoutes: extra }, '0 -', { length: 8, preference }).slice('0 - /8 '.length);
+  const of = (vendor, preference, extra = {}, family = 4) => learnedBase({ vendor, learnsRoutes: extra }, '0 -', { length: 8, preference, family }).slice('0 - /8 '.length);
+  assert.equal(of('fortigate', 10 * 65536 + 1024), 'fortigate 656384');
+  assert.equal(of('fortigate', 10 * 65536 + 1024, {}, 6), 'default');
+  assert.equal(of('fortigate', 10 * 65536 + 1, {}, 6), 'fortigate 655361');
   assert.equal(of('srx', 5), 'default');
   assert.equal(of('asa', 1), 'default');
   assert.equal(of('fortigate', 10 * 65536 + 1), 'default');

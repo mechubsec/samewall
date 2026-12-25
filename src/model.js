@@ -220,7 +220,8 @@ export function unreadVariable(side, what, rule, linkIds, firewall) {
 
 // Each vendor's whole `preference` for a static route that sets nothing. FortiGate and PAN-OS keep distance * 65536 +
 // priority or metric. FortiGate priority is 1 for IPv4 in current releases and 1024 for IPv6.
-const DEFAULT_STATIC = { srx: [5], asa: [1], fortigate: [10 * 65536 + 1, 10 * 65536 + 1024], panos: [10 * 65536 + 10] };
+const DEFAULT_STATIC = { srx: [5], asa: [1], fortigate: [10 * 65536 + 1], panos: [10 * 65536 + 10] };
+const DEFAULT_STATIC6 = { ...DEFAULT_STATIC, fortigate: [10 * 65536 + 1024] };
 
 /**
  * The base of a reason key where a learned route could win: what decides it is the prefix length and the rank of
@@ -228,11 +229,11 @@ const DEFAULT_STATIC = { srx: [5], asa: [1], fortigate: [10 * 65536 + 1, 10 * 65
  * default static routes beat what routing protocols deliver, so 'default' is shared between vendors. A route
  * learned by DHCP, PPPoE or router advertisement is ranked differently by each, so then nothing is shared.
  * @param {{vendor: string, learnsRoutes: {byLease?: boolean}}} firewall @param {string} base what the table says
- * @param {{length: number, preference: number}|null} best
+ * @param {{length: number, preference: number, family: 4|6}|null} best
  */
 export function learnedBase({ vendor, learnsRoutes }, base, best) {
   if (!best) return 'no route';
-  const shared = !learnsRoutes.byLease && DEFAULT_STATIC[vendor].includes(best.preference);
+  const shared = !learnsRoutes.byLease && (best.family === 6 ? DEFAULT_STATIC6 : DEFAULT_STATIC)[vendor].includes(best.preference);
   return `${base} /${best.length} ${shared ? 'default' : `${vendor} ${best.preference}`}`;
 }
 
