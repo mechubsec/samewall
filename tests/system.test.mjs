@@ -1,30 +1,15 @@
-// Whole-system checks: config text in, verdict out. The long versions run with SAMEWALL_LONG=1.
+// Whole-system checks: config text in, verdict out. The same office, planted changes and harmless rewrites.
+// The other system-*.test.mjs files run at the same time; the long versions run with SAMEWALL_LONG=1.
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { after, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
 
 import { compareFirewalls } from '../src/compare.js';
 import { parseIp } from '../src/ip.js';
 import { pairLinks, parseMap } from '../src/links.js';
-import { variableName } from '../src/model.js';
 import { outcomeOf } from '../src/oracle.js';
 import { readConfig } from '../src/readers/index.js';
-import { measure } from '../tools/speed.mjs';
-import {
-  CHANGES, KINDS, REWRITES, SAMPLES, deletions, edit, firstDifference, insertions, mapBetween, oracleDisagreements, pathTo, sampleOf,
-} from './mutate.mjs';
-
-const LONG = process.env.SAMEWALL_LONG === '1';
-const compare = (left, right, mapText = '') => compareFirewalls(readConfig(left), readConfig(right), { mapText });
-const summary = (report) => [report.verdict, ...report.blockers, ...report.differences.map((each) => each.text), ...report.unsure.map((each) => each.text)].join('\n');
-
-/** Up to `count` items spread evenly over the list; all of them in the long run. */
-const spread = (list, count) => (LONG ? list : list.filter((_, index) => index % Math.ceil(list.length / count) === 0));
+import { CHANGES, CONDITIONAL, KINDS, LEARNING, REWRITES, SAMPLES, compare, edit, mapBetween, sampleOf, summary } from './mutate.mjs';
 
 // ---- The same office in every dialect ----
 
@@ -105,45 +90,31 @@ test('harmless rewrites are the same', () => {
   }
 });
 
-// ---- Unknown and widening statements ----
+// ---- Conditions and learned routes ----
 
-// An invented statement that ends in "same" without being listed. Harmless: it names something no rule uses, or
-// sits in a part that the spec does not compare. Fault: the reader passes over it in a part that affects outcomes.
-const HARMLESS = new Map([
-  ['office.srx.set', ({ added }) => /^set (version|system|security nat proxy-arp)\b/.test(added)
-    || /^set (interfaces( \S+ unit)?|security zones security-zone|security address-book global address|applications application|security nat destination pool) x-invented-knob$/.test(added)],
-  ['office.srx.conf', ({ path }) => /^system \{|proxy-arp/.test(path)],
-  ['office.fortigate.conf', ({ path }) => /^($|config system global|config vpn ipsec phase1-interface)/.test(path)],
-  // A childless element in a rulebase holds no rule.
-  ['office.panos.xml', ({ added }) => /deviceconfig|rulebase( after (security|nat))?$/.test(added)],
-  ['office.asa.cfg', ({ path }) => /^(crypto|class-map|policy-map)/.test(path)],
-]);
-const FAULTS = new Map([
-  // panos.js passes over unknown children of these: ethernet ports, interface type containers, member lists,
-  // vsys import, routing-table/ip and ipv6, and a second next hop.
-  ['office.panos.xml', ({ added }) => /network\/(interface|virtual-router\/entry)|import/.test(added)],
-]);
-
-for (const sample of SAMPLES) {
-  test(`an invented statement is never "same": ${sample.file}`, () => {
-    const base = readConfig(sample.text);
-    const skipped = [];
-    for (const place of spread(insertions(sample), 12)) {
-      let firewall;
-      try {
-        firewall = readConfig(place.text);
-      } catch (error) {
-        assert.equal(error.name, 'ReaderError', `line ${place.at}: ${error.message}`);
-        continue;
-      }
-      if (compareFirewalls(base, firewall).verdict !== 'same') continue;
-      if (firewall.notCompared.some((each) => each.lines.includes(place.at))) continue;
-      const found = { ...place, path: pathTo(place.text, place.at) };
-      if (!HARMLESS.get(sample.file)(found) && !FAULTS.get(sample.file)?.(found)) skipped.push(`line ${place.at}: ${place.added.trim()} (${found.path})`);
+test('permit to deny for one application, user or schedule is "different, when" it applies', () => {
+  for (const [file, cases] of CONDITIONAL) {
+    for (const build of cases) {
+      const [name, old, fresh, when] = build(sampleOf(file).text);
+      const report = compare(old, fresh);
+      assert.equal(report.verdict, 'different', `${file}, ${name}: ${summary(report)}`);
+      assert.deepEqual(report.differences.map((each) => [each.kind, each.cause, each.when]), [['closed', 'policy', [when]]], `${file}, ${name}: ${summary(report)}`);
     }
-    assert.deepEqual(skipped, []);
-  });
-}
+  }
+});
+
+test('with BGP on both sides, another neighbor is "Same, if" and another static preference is not', () => {
+  for (const [file, build] of LEARNING) {
+    const [base, neighbor, preference] = build(sampleOf(file).text);
+    assert.equal(compare(base, base).verdict, 'same', file);
+    const moved = compare(base, neighbor);
+    assert.deepEqual([moved.verdict, moved.headline], ['cannot-tell', 'Same, if these assumptions hold.'], `${file}: ${summary(moved)}`);
+    assert.match(moved.assumptions.join(), /both firewalls learn the same routes/, file);
+    const ranked = compare(base, preference);
+    assert.notEqual(ranked.verdict, 'same', `${file}: ${summary(ranked)}`);
+    assert.doesNotMatch(ranked.headline, /^Same/, file);
+  }
+});
 
 test('real statements that widen a rule are never "same"', () => {
   const cases = [
@@ -161,115 +132,4 @@ test('real statements that widen a rule are never "same"', () => {
 test('a Panorama-managed config without pushed rules is never "same", not even as itself', () => {
   const text = edit(sampleOf('office.panos.xml').text, [['<hostname>office-fw</hostname>', '<hostname>office-fw</hostname><panorama><local-panorama><panorama-server>10.1.1.1</panorama-server></local-panorama></panorama>']]);
   assert.notEqual(compare(text, text).verdict, 'same');
-});
-
-// ---- Deleted lines ----
-
-for (const sample of SAMPLES) {
-  test(`no deleted line hides a difference behind "same": ${sample.file}`, () => {
-    const base = readConfig(sample.text);
-    for (const { at, removed, text } of spread(deletions(sample), 12)) {
-      let firewall;
-      try {
-        firewall = readConfig(text);
-      } catch (error) {
-        // The ASA reader has one known crash, see the todo test below.
-        if (sample.format !== 'asa') assert.equal(error.name, 'ReaderError', `line ${at}: ${error.message}`);
-        continue;
-      }
-      if (compareFirewalls(base, firewall).verdict !== 'same') continue;
-      assert.equal(firstDifference(base, firewall, '', LONG ? 20_000 : 2000), null, `without line ${at}: ${removed}`);
-    }
-  });
-}
-
-// ---- Known faults, outside the files of this task. They run and are reported, without failing the suite. ----
-
-test('IPv6 arriving on an SRX interface without family inet6 is not forwarded', { todo: 'the model has no per-link IP version' }, () => {
-  const config = (family) => `set security forwarding-options family inet6 mode flow-based
-set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:ffff::2/64
-set interfaces ge-0/0/1 unit 0 family inet address 10.1.10.1/24
-${family}
-set routing-options rib inet6.0 static route ::/0 next-hop 2001:db8:ffff::1
-set security zones security-zone untrust interfaces ge-0/0/0.0
-set security zones security-zone trust interfaces ge-0/0/1.0
-set security policies global policy all match source-address any destination-address any application any
-set security policies global policy all then permit`;
-  assert.notEqual(compare(config('set interfaces ge-0/0/1 unit 0 family inet6'), config('')).verdict, 'same');
-});
-
-test('PAN-OS: a second next hop is listed', { todo: 'panos.js reads only the first child of nexthop' }, () => {
-  const { text } = sampleOf('office.panos.xml');
-  const changed = edit(text, [['<ip-address>203.0.113.1</ip-address>', '<ip-address>203.0.113.1</ip-address><x-invented-knob>yes</x-invented-knob>']]);
-  assert.notEqual(compare(text, changed).verdict, 'same');
-});
-
-test('ASA: two nat lines under one object are a ReaderError or unread, not a crash', { todo: 'asa.js builds two rules with one name' }, () => {
-  const { text } = sampleOf('office.asa.cfg');
-  assert.doesNotThrow(() => readConfig(edit(text, [['object network FILE-SERVER\n nat', ' nat']])));
-});
-
-// ---- The oracle and the sets ----
-
-test('the oracle and the sets agree on every packet', () => {
-  for (const sample of SAMPLES) {
-    const { wrong, kinds } = oracleDisagreements(sample.text, LONG ? 100_000 : 10_000);
-    assert.equal(wrong.length, 0, `${sample.file}: ${JSON.stringify(wrong[0], (_, value) => (typeof value === 'bigint' ? String(value) : value))}`);
-    assert.ok(kinds.has('forward') && kinds.has('drop'), `${sample.file} reached only ${[...kinds]}`);
-  }
-});
-
-test('200 rules a side finish quickly', () => {
-  const { milliseconds, report } = measure(200);
-  assert.equal(report.verdict, 'different');
-  assert.ok(milliseconds < 20_000, `${milliseconds} ms`);
-});
-
-// ---- End to end ----
-
-const root = mkdtempSync(join(tmpdir(), 'samewall-system-'));
-after(() => rmSync(root, { recursive: true, force: true }));
-const file = (name, content) => {
-  writeFileSync(join(root, name), content);
-  return join(root, name);
-};
-const bin = fileURLToPath(new URL('../bin/samewall.js', import.meta.url));
-const run = (...args) => spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8' });
-
-test('command line: Windows line endings, byte order mark, the same file twice, a different file', () => {
-  for (const { file: name, text } of SAMPLES) {
-    const clean = file(name, text);
-    const windows = file(`windows-${name}`, `\uFEFF${text.replaceAll('\n', '\r\n')}`);
-    for (const pair of [[clean, clean], [clean, windows]]) {
-      const { status, stdout, stderr } = run(...pair);
-      assert.deepEqual([status, stderr], [0, ''], `${name}: ${stdout}${stderr}`);
-      assert.match(stdout, /^SAME\n/);
-    }
-  }
-  const { file: name, text } = sampleOf('office.srx.set');
-  const { status, stdout } = run(join(root, name), file('changed.set', edit(text, [['policy hq-app then permit', 'policy hq-app then deny']])));
-  assert.equal(status, 1);
-  assert.match(stdout, /^DIFFERENT\n/);
-});
-
-test('command line: wrong input is an error with one clear line, never "same"', () => {
-  const srx = sampleOf('office.srx.set').text;
-  const cases = [
-    ['empty', '', /is empty/],
-    ['blank', '\r\n\r\n', /is empty/],
-    ['binary', Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0, 1, 2, 3, 0xff, 0xfe, 0, 0, 10, 0x90]), /does not look like a config/],
-    ['log', 'Dec 25 00:00:01 fw sshd[1]: Accepted publickey\nDec 25 00:00:02 fw kernel: link up\n', /does not look like a config/],
-    // Each sample cut in the middle of a line.
-    ...SAMPLES.filter((sample) => sample.format !== 'set').map((sample) => [`cut-${sample.file}`, sample.text.slice(0, Math.floor(sample.text.length * 0.6)), /./]),
-  ];
-  const good = file('good.set', srx);
-  for (const [name, content, message] of cases) {
-    const bad = file(name, content);
-    for (const pair of [[bad, good], [bad, bad]]) {
-      const { status, stdout, stderr } = run(...pair);
-      assert.deepEqual([status, stdout], [3, ''], `${name}: ${stdout}`);
-      assert.match(stderr, /^samewall: [^\n]+\n$/);
-      assert.match(stderr, message, name);
-    }
-  }
 });
