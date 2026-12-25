@@ -1518,3 +1518,15 @@ end`, `${base}\nset logtraffic all`), before);
   const local = (address) => key(`config firewall address\nedit "H"\nset subnet ${address} 255.255.255.255\nnext\nend\nconfig firewall local-in-policy\nedit 1\nset srcaddr "H"\nnext\nend`);
   assert.notEqual(local('10.0.2.9'), local('10.0.2.8'));
 });
+
+// ---- wave 2 ----
+
+test('A: what an interface without IPv6 does with IPv6 is not settled', () => {
+  assert.deepEqual(read(sample).links.map((link) => [link.name, link.carries]),
+    [['wan1', undefined], ['internal1', undefined], ['internal2', { 6: null }], ['internal3', { 6: null }], ['hq-vpn', { 6: null }]]);
+  const carries = (ipv6) => read(config().replace('edit "port1"', `edit "port1"\nconfig ipv6\n${ipv6}\nend`)).links[1].carries;
+  assert.equal(carries('set ip6-mode dhcp'), undefined);
+  assert.equal(carries('set autoconf enable'), undefined);
+  assert.equal(carries('config ip6-extra-addr\nedit 2001:db8::1/64\nnext\nend'), undefined);
+  assert.deepEqual(carries('set ip6-address ::/0'), { 6: null });
+});

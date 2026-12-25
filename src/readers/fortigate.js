@@ -613,7 +613,7 @@ export function readFortigate(text, { context } = {}) {
       if (ipv6.props.has('ip6-address')) address(values(ipv6, 'ip6-address'), ipv6.props.get('ip6-address'));
       for (const prefix of ipv6.children.get('ip6-extra-addr')?.entries.keys() ?? []) address([prefix], { line: ipv6.line, text: prefix });
       dynamic6 = value(ipv6, 'ip6-mode', 'static') !== 'static' || value(ipv6, 'autoconf', 'disable') === 'enable';
-      if (dynamic6) link.dynamicAddress = true;
+      if (dynamic6) Object.assign(link, { dynamicAddress: true, dynamic6 });
       for (const each of strangers(ipv6, IPV6_KEYS, ['ip6-extra-addr', 'ip6-prefix-list', 'ip6-delegated-prefix-list'])) notUnderstood(each, 'links', `interface ${name}`, node);
     }
     if (link.enabled && (dynamic6 || (mode !== 'static' && value(node, 'defaultgw', 'enable') === 'enable'))) {
@@ -641,6 +641,11 @@ export function readFortigate(text, { context } = {}) {
     for (const [name, node] of entries(path)) notUnderstood({ line: node.line, text: `${path} ${name}` }, 'links', path, node);
   }
 
+  // Whether IPv6 arriving on an interface with no IPv6 set up is forwarded is not documented.
+  for (const link of links.values()) {
+    if (!link.dynamic6 && !link.addresses.some((each) => each.family === 6)) link.carries = { 6: null };
+    delete link.dynamic6;
+  }
   firewall.links = [...links.values()];
   const tagged = [...links.keys()].map((name) => entries('system interface').get(name)).filter((node) => node?.props.has('vlanid') || node?.props.has('member'));
   if (tagged.length) notCompared('VLAN tags and which ports carry each interface', tagged.flatMap(span));

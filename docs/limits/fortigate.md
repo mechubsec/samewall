@@ -33,6 +33,11 @@
 - UDP-Lite (protocol 136): a service has a separate `udplite-portrange`, so TCP and UDP ports do not match it. A service
   that sets `udplite-portrange` is unread, because the model has no ports for protocol 136.
 
+- IPv6 arriving on an interface with no IPv6 address, DHCPv6 or SLAAC: no Fortinet page found says whether it is
+  forwarded (interfaces can have a link-local address without any of these;
+  [community search](https://community.fortinet.com/t5/FortiGate/Technical-Tip-How-to-ensure-that-the-firewall-will-not-respond/ta-p/305987)
+  covers only traffic to the firewall). The link says "not settled" (`carries: { 6: null }`).
+
 ## Not compared, or only listed
 
 - VLAN tags and which ports carry each interface: a retagged VLAN under the same name compares the same.
