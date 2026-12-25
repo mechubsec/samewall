@@ -117,6 +117,9 @@ function claim(taken, base) {
   return name;
 }
 
+/** A static route kept out of the unicast table: multicast only, or not installed. */
+const notForUnicast = (route) => ['multicast', 'no-install'].includes(child(route, 'route-table')?.children[0]?.name);
+
 const PREDEFINED_SERVICES = new Map([['service-http', [[6, 80], [6, 8080]]], ['service-https', [[6, 443]]]]);
 // Applications that are a protocol and nothing else, so no App-ID condition is needed.
 const PROTOCOL_APPS = new Map([['ping', { protocol: 1, type: 8 }], ['ping6', { protocol: 58, type: 128 }]]);
@@ -345,8 +348,7 @@ export function readPanos(text, { context } = {}) {
     onlyKnown(at(router, `routing-table/${table}/static-route`), words('entry'), 'routes', 'static-route');
     for (const each of entries(at(router, `routing-table/${table}/static-route`))) {
       const place = `route ${each.entry}`;
-      const installed = child(each, 'route-table')?.children[0]?.name;
-      if (installed === 'multicast' || installed === 'no-install' || at(each, 'nexthop/next-vr')) continue;
+      if (notForUnicast(each) || at(each, 'nexthop/next-vr')) continue;
       onlyKnown(each, words('destination interface nexthop metric admin-dist route-table path-monitor bfd'), 'routes', place);
       if (at(each, 'path-monitor/enable')?.text === 'yes') firewall.notCompared.push({ what: `path monitoring of route ${each.entry}`, lines: [each.line] });
       const prefix = parsePrefix(addressText(child(each, 'destination')?.text));
@@ -874,6 +876,15 @@ export function readPanos(text, { context } = {}) {
     inside: names_.some((each) => linkNames.has(each)),
     away: otherRouters.filter((each) => members(child(each, 'interface')).some((each_) => names_.includes(each_))).map((each) => `virtual router ${each.entry}`),
   });
+  const interfaceElsewhere = (name) => !linkNames.has(name) && otherRouters.some((each) => members(child(each, 'interface')).includes(name));
+  const zoneElsewhere = (zone) => !zoneLinks.get(zone)?.length && Boolean(zoneAway.get(zone)?.length);
+  const allElsewhere = (names_, elsewhereTest) => names_.length > 0 && names_.every(elsewhereTest);
+  const reportUndefined = (entry, kind, missing) => {
+    for (const what of missing) {
+      const found = unreadEntry(entry.line, `${kind} rule ${entry.entry}: ${what} is not defined`, `${kind} names`, entry, false);
+      firewall.notUnderstood.push({ ...found, scope: 'policy' });
+    }
+  };
   const steering = [];
   for (const scope of [vsys, pushedVsys, pushed, shared, pushedShared].filter(Boolean)) {
     for (const book of RULEBASES) {
@@ -889,7 +900,13 @@ export function readPanos(text, { context } = {}) {
         else if (read) onlyKnown(each, words('rules'), 'policy', each.name);
         else if (!each.children.length || (!active.length && child(each, 'rules'))) continue;
         else if (each.name === 'sdwan') {
-          for (const entry of active) if (place(entry, 'SD-WAN', 'policy', [[reach(members(child(entry, 'from'))), reach(members(child(entry, 'to')))]])) steering.push(entry);
+          for (const entry of active) {
+            const from = members(child(entry, 'from'));
+            const to = members(child(entry, 'to'));
+            place(entry, 'SD-WAN', 'policy', [[reach(from), reach(to)]]);
+            reportUndefined(entry, 'SD-WAN', [...from, ...to].filter((zone) => zone !== 'any' && !zoneNodes.has(zone)).map((zone) => `zone ${zone}`));
+            if (!allElsewhere(from, zoneElsewhere)) steering.push(entry);
+          }
         } else if (each.name === 'pbf') {
           for (const entry of active) {
             const zones = members(at(entry, 'from/zone'));
@@ -900,8 +917,13 @@ export function readPanos(text, { context } = {}) {
             if (at(entry, 'action/forward-to-vsys')) to = { inside: false, away: [`vsys ${at(entry, 'action/forward-to-vsys').text}`] };
             for (const name of to.away) if (!awayLines.has(name)) awayLines.set(name, []);
             place(entry, 'PBF', 'policy', [[from, to]]);
-            // It steers traffic here only if it can take traffic that arrives here.
-            if (from.inside) steering.push(entry);
+            reportUndefined(entry, 'PBF', [
+              ...zones.filter((zone) => zone !== 'any' && !zoneNodes.has(zone)).map((zone) => `zone ${zone}`),
+              ...[...interfaces, ...(egress ? [egress] : [])].filter((name) => !linkNames.has(name) && !interfaceElsewhere(name)).map((name) => `interface ${name}`),
+            ]);
+            // Left out only when everything it takes traffic from is known to be in another router.
+            const elsewhereOnly = interfaces.length ? allElsewhere(interfaces, interfaceElsewhere) : allElsewhere(zones, zoneElsewhere);
+            if (!elsewhereOnly) steering.push(entry);
           }
         }
         else if (each.name === 'dos') firewall.notCompared.push(...active.map((entry) => ({ what: `DoS rule ${entry.entry}`, lines: [entry.line, entry.end] })));
@@ -927,7 +949,7 @@ export function readPanos(text, { context } = {}) {
   for (const each of routers) {
     for (const route of ['ip', 'ipv6'].flatMap((table) => entries(at(each, `routing-table/${table}/static-route`)))) {
       const target = at(route, 'nexthop/next-vr')?.text;
-      if (target === undefined || (each !== router && target !== router?.entry)) continue;
+      if (target === undefined || notForUnicast(route) || (each !== router && target !== router?.entry)) continue;
       const found = unreadEntry(route.line, `static route ${route.entry} of ${each.entry} to virtual router ${target}`, 'next-vr', route);
       const other = routers.find((one) => one.entry === (each === router ? target : each.entry));
       firewall.notUnderstood.push({ ...found, key: found.key + (other ? deep(other) : ''), scope: 'routes' });

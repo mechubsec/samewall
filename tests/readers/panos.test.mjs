@@ -584,3 +584,27 @@ test('external zones are another place too', () => {
   assert.equal(keys(only, 'policy').length, keys(base, 'policy').length);
   assert.equal(only.notCompared.find((each) => each.what === what).lines.length, 2);
 });
+
+test('a name that resolves to nothing never makes a PBF or SD-WAN rule vanish', () => {
+  const book = (type, body) => here(split({ rulebase: `<${type}><rules><entry name="p">${body}</entry></rules></${type}>` }));
+  const pbf = (from) => book('pbf', `<from>${from}</from><action><discard/></action>`);
+  const reported = (firewall) => firewall.notUnderstood.filter((each) => each.text.includes('is not defined')).map((each) => each.shared);
+  for (const from of [`<zone>${m('nozone')}</zone>`, `<interface>${m('ethernet1/9')}</interface>`, `<zone>${m('b', 'nozone')}</zone>`]) {
+    assert.deepEqual([pbf(from).steersTraffic.yes, reported(pbf(from))], [true, [false]], from);
+  }
+  assert.equal(pbf(`<zone>${m('b')}</zone>`).steersTraffic.yes, false);
+  assert.equal(pbf(`<interface>${m('ethernet1/2')}</interface>`).steersTraffic.yes, false);
+  const sdwan = book('sdwan', `<from>${m('nozone')}</from><to>${m('b')}</to>`);
+  assert.deepEqual([sdwan.steersTraffic.yes, reported(sdwan)], [true, [false]]);
+  const lost = here(split({ rules: rule('r', { from: m('nozone'), to: m('b') }), nat: natRule('n', '', { from: m('nozone'), to: m('b') }) }));
+  assert.equal(lost.stages[0].rules[0].unread.length, 1);
+  assert.equal(lost.dnat[0].unread.length, 1);
+});
+
+test('a next-vr route that is not installed for unicast is not reported', () => {
+  const hop = (table) => `<entry name="n"><destination>10.9.0.0/16</destination><nexthop><next-vr>other</next-vr></nexthop><route-table><${table}/></route-table></entry>`;
+  for (const [table, count] of [['unicast', 1], ['both', 1], ['multicast', 0], ['no-install', 0]]) {
+    assert.equal(keys(here(split({ routes: hop(table) })), 'routes').length, count, table);
+    assert.equal(keys(here(split({}, hop(table).replace('>other<', '>default<'))), 'routes').length, count, table);
+  }
+});
