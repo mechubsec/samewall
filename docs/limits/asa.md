@@ -18,12 +18,35 @@ Read from `show running-config` of ASA 8.3 or later, routed mode, one context. A
 
 ## Assumed, not verified
 
-- A session that a `unidirectional` static twice NAT rule translates passes the reverse-path check, and that rule
-  plays no part in the check for other sessions.
 - A source-only manual NAT rule that matches a flow also stops later rules from translating its destination.
 - In the reverse-path check, the first rule in table order that matches the reply decides, identity rules included.
 - A tracked static route is taken to be up.
 - `lt 1024` includes port 0.
+
+## `unidirectional` twice NAT: not known
+
+Cisco says only that the destination side cannot start sessions. Two questions are left open, and each is a
+condition, so the answer for those packets is "can't tell":
+
+- Whether a session that such a rule translates passes the reverse-path check
+  (`asa:unidirectional passes the reverse-path check`).
+- Whether such a rule counts in the check of other sessions.
+
+On a device this settles the first, with the session's own addresses and ports (here a rule that translates
+203.0.113.3 on outside to a server):
+
+```
+packet-tracer input outside tcp 192.0.2.9 40000 203.0.113.3 443 detailed
+```
+
+The `Phase: NAT` / `Subtype: rpf-check` entry shows `ALLOW` or `DROP`.
+
+## Lines that can affect forwarding and are not compared
+
+- `logging host … tcp/…` without `logging permit-hostdown` refuses new sessions while the server is down.
+- `ip audit … action drop` and `threat-detection … shun` drop by traffic behavior.
+- `crypto map … set reverse-route` adds routes that are not read.
+- `ip verify reverse-path` drops by source address.
 
 ## VPN (`sysopt connection permit-vpn`)
 
@@ -31,7 +54,7 @@ On by default. Decrypted traffic then skips interface access lists, in and out. 
 it came through a tunnel, so the reader adds a permit that rests on a condition: packets the list would drop are
 "can't tell".
 
-- Site-to-site crypto maps: limited to the addresses in the crypto access lists, mirrored.
+- Site-to-site crypto maps: limited to the addresses in the crypto access lists, mirrored, as they are on the wire.
 - Dynamic crypto maps, IKEv2 client services, WebVPN: any address.
 - Route-based tunnels (VTI): Cisco's documents disagree on whether the bypass applies, so it is conditional too.
 - A `vpn-filter` is not read; its presence is reported as not understood.
@@ -40,7 +63,7 @@ it came through a tunnel, so the reader adds a permit that rests on a condition:
 ## Not read
 
 - Multiple-context system configs, transparent mode, versions before 8.3.
-- VRFs: one routing table is read at a time; routes between VRFs are not followed.
+- VRFs: one routing table is read at a time, and every VRF route or interface line is reported as not understood.
 - NAT between IPv4 and IPv6, static NAT between address sets of different shapes, pools with interface fallback,
   NAT to an interface address that comes from DHCP: listed as not understood.
 - `established`, `aaa` on through traffic, traffic zones, `per-user-override`: listed as not understood.
@@ -53,6 +76,5 @@ it came through a tunnel, so the reader adds a permit that rests on a condition:
 
 ## The sample office
 
-Rules 11 and 12 use `unidirectional` twice NAT so that sessions the server itself starts from port 443 or 22 keep
-the outside interface's address. `arp outside 203.0.113.3 … alias` stands for the proxy ARP a real device would
-need. The tunnel interface has no address, which the office table asks for; a real VTI needs one.
+Rules 11 and 12 are static object NAT with `service`. Such a rule also translates sessions the server itself starts
+from port 443 or 22, so rule 9 has the source 10.1.20.16/28, which leaves the server out. The tunnel interface has no address, which the office table asks for; a real VTI needs one.
