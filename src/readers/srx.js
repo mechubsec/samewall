@@ -366,6 +366,7 @@ function addInterface(context, tokens) {
   const [key, ...args] = unit === null ? rest : rest.slice(2);
   if (key === 'disable') { model.disabled.add(name); return; }
   if (unit === null) {
+    if (key === 'mtu') note(context, 'interface MTU');
     if (key !== undefined && !INTERFACE_IGNORED.has(key)) lost(context, 'links');
     return;
   }
@@ -384,6 +385,7 @@ function addInterface(context, tokens) {
     return;
   }
   port.families.add(family);
+  if (option === 'mtu') note(context, 'interface MTU');
   if (option === undefined || FAMILY_IGNORED.has(option)) return;
   if (option === 'targeted-broadcast') return lost(context, 'links');
   if (NEGOTIATED.has(option)) { port.dynamic = true; learns(context, 'DHCP or a negotiated address'); return; }
@@ -1980,6 +1982,44 @@ const KNOWN_VLAN = words('vlan-id l3-interface description interface forwarding-
 const KNOWN_PORT = words('description disable native-vlan-id mtu speed link-mode hold-time traps no-traps vlan-tagging flexible-vlan-tagging encapsulation gigether-options ether-options redundant-ether-options aggregated-ether-options');
 const KNOWN_SWITCHING = words('interface-mode port-mode vlan filter native-vlan-id');
 
+// What cannot change which wire or VLAN a link is on. MTU is listed as not compared instead.
+const OFF_WIRE = words('description traps no-traps speed link-mode duplex mtu auto-negotiation no-auto-negotiation hold-time');
+
+/** The word of an interface statement that says what it sets. */
+function settingOf(tokens) {
+  if (tokens[2] === 'unit') return tokens[4] === 'family' ? tokens[6] : tokens[4];
+  return tokens[2]?.endsWith('-options') ? tokens[3] : tokens[2];
+}
+
+/**
+ * The statements as facts about the wire: what has no effect on it is left out, a VLAN goes by its ID where it has
+ * one, and the default mode and VLAN are written out, so that two ways of saying the same give the same text.
+ */
+function wireFacts(wiring, statements) {
+  const vlanName = (word) => wiring.vlans.get(word)?.id ?? word;
+  const facts = new Set();
+  const modes = new Map();
+  for (const { tokens } of statements) {
+    if (tokens[0] === 'interfaces' && OFF_WIRE.has(settingOf(tokens))) continue;
+    // How fast spanning tree opens a port does not change what the port is on.
+    if (tokens[0] === 'protocols' && /stp$/.test(tokens[1]) && (tokens.at(-1) === 'edge' || tokens.at(-2) === 'mode')) continue;
+    let words = tokens.map((word, i) => (['members', 'guest-vlan', 'vlan-name', 'vlan'].includes(tokens[i - 1]) || (i === 1 && tokens[0] === 'vlans') ? vlanName(word) : word));
+    if (words[0] === 'interfaces' && words[5] === 'ethernet-switching') {
+      const port = words.slice(0, 6).join(' ');
+      const unit = entry(modes, port, () => ({ mode: 'access', named: false }));
+      if (words[6] === 'interface-mode' || words[6] === 'port-mode') { unit.mode = words[7]; continue; }
+      if (words[6] === 'vlan' && words[7] === 'members') unit.named = true;
+      if (words.length === 6) continue;
+    }
+    facts.add(words.join(' '));
+  }
+  for (const [port, { mode, named }] of modes) {
+    facts.add(`${port} interface-mode ${mode}`);
+    if (!named) facts.add(`${port} vlan members 1`);
+  }
+  return canonical([...facts].map((fact) => ({ tokens: fact.split(' ') })));
+}
+
 /** Whether a statement might put a port into a VLAN in a way this reader does not follow. */
 function mightSupply({ tokens }, switchingPorts) {
   const [top, second, third] = tokens;
@@ -2015,12 +2055,13 @@ function buildAttachments(state, wiring) {
       const vpns = wiring.statements.filter(({ tokens }) => tokens[1] === 'ipsec' && tokens[2] === 'vpn' && tunnels.includes(tokens[3]));
       const gateways = new Set(vpns.filter(({ tokens }) => tokens[4] === 'ike' && tokens[5] === 'gateway').map(({ tokens }) => tokens[6]));
       found = [...found, ...vpns, ...wiring.statements.filter(({ tokens }) => tokens[1] === 'ike' && tokens[2] === 'gateway' && gateways.has(tokens[3]))];
-    } else {
+    }
+    if (port !== 'irb' && port !== 'vlan' && port !== 'st0') {
       const tag = wholeNumber(found.find(({ tokens }) => tokens[2] === 'unit' && tokens[4] === 'vlan-id')?.tokens[5]);
       const native = wholeNumber(found.find(({ tokens }) => tokens[2] === 'native-vlan-id')?.tokens[3]);
       if (tag !== native) vlan = tag;
     }
-    link.attachment = { key: `srx:${idOf(`${link.name}\n${canonical([...new Set(found)])}`)}`, vlan, lines: linesOf(found) };
+    link.attachment = { key: `srx:${idOf(`${link.name}\n${wireFacts(wiring, found)}`)}`, vlan, lines: linesOf(found) };
   }
 }
 
@@ -2031,7 +2072,7 @@ function noteSwitching(state, wiring) {
     const statements = [...new Set(vlanStatements(wiring, vlan))];
     state.firewall.notUnderstood.push({
       line: linesOf(vlan.statements)[0], text: `VLAN ${vlan.name} switches between ports, which is not compared`,
-      shared: true, key: `srx:l2:${idOf(canonical(statements))}`, scope: 'links',
+      shared: true, key: `srx:l2:${idOf(wireFacts(wiring, statements))}`, scope: 'links',
     });
   }
 }

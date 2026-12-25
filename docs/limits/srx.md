@@ -34,14 +34,16 @@ understood, and counts only when it differs between the two configs. Policies wh
 
 ## Not compared
 
+- Interface MTU.
 - `security flow` settings, apart from `aging`, `tcp-initial-timeout` and `time-wait-state`: some decide whether a packet passes,
   such as `allow-dns-reply` and `tcp-session no-syn-check`. They are listed, and `drop-matching-*` is not understood.
 - `security alg` settings.
 
 ## Assumptions
 
-- The port and VLAN a link hangs on are compared as text (for an `irb`, its VLAN, that VLAN's ports and their layer 2
-  filters; for `st0`, its VPN and IKE gateway). A difference is an assumption that both are the same network.
+- The port and VLAN a link hangs on are compared (for an `irb`, its VLAN, that VLAN's ports and their layer 2
+  filters; for `st0`, its VPN and IKE gateway; for `reth`, the chassis cluster). Descriptions, speed, duplex, traps and MTU are
+  left out, and a VLAN goes by its ID. A difference is an assumption that both are the same network.
 - An `irb` that no VLAN names, or whose VLAN has no port that is configured and not disabled, is down. Whether a port has a
   signal is not in a config. Anything else that has to do with switching and is not known to this reader, such as 802.1X, a voice
   VLAN, VXLAN, a bridge domain or an unexpanded group, leaves it up.

@@ -1244,3 +1244,21 @@ test('a forwarding-table export policy that does more than share load is not und
   assert.equal(found('set routing-options forwarding-table export missing\n').length, 1);
   assert.equal(found('set routing-options forwarding-table export [ q p ]\n' + policyOf('accept')).length, 1);
 });
+
+test('what has no effect on which wire and VLAN a link is on stays out of the attachment key', () => {
+  const same = (from, to, name = 'irb.10') => assert.equal(attached(changed(from, to), name), attached(SWITCHED, name), to);
+  // A renamed VLAN.
+  const renamed = SWITCHED.replaceAll('vlans users ', 'vlans staff ').replace('members users', 'members staff');
+  assert.equal(attached(renamed, 'irb.10'), attached(SWITCHED, 'irb.10'));
+  same('members users', 'members 10');
+  same('members users\n', 'members users\nset interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode access\n');
+  for (const line of ['ge-0/0/1 traps', 'ge-0/0/1 speed 1g', 'ge-0/0/1 link-mode full-duplex', 'ge-0/0/1 mtu 9014', 'ge-0/0/1 ether-options speed 1g',
+    'ge-0/0/1 unit 0 traps']) same('members users\n', `members users\nset interfaces ${line}\n`);
+  same('members users\n', 'members users\nset protocols rstp interface ge-0/0/1 edge\n');
+  same('set interfaces ge-0/0/0 unit 0', 'set interfaces ge-0/0/0 unit 0 family inet mtu 1400\nset interfaces ge-0/0/0 unit 0', 'ge-0/0/0.0');
+  // A mode that is not the default stays in.
+  assert.notEqual(attached(changed('members users\n', 'members users\nset interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode trunk\n'), 'irb.10'), attached(SWITCHED, 'irb.10'));
+  for (const line of ['ge-0/0/1 mtu 9014', 'ge-0/0/0 unit 0 family inet mtu 1400']) {
+    assert.ok(read(`${SWITCHED}set interfaces ${line}\n`).notCompared.some((each) => each.what === 'interface MTU'), line);
+  }
+});
