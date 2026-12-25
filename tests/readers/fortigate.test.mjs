@@ -1477,7 +1477,12 @@ end`;
     assert.notEqual(learns(text.replace(from, to)).key, base.key, to);
   }
   assert.equal(learns(text.replace('set remote-as 65001', 'set remote-as 65001\nset description "the provider"')).key, base.key);
-  assert.notEqual(learns(text.replace('ENC abc', 'ENC xyz')).key, base.key);
+  // An export may write the same secret anew; a plain one does not change by itself.
+  assert.equal(learns(text.replace('ENC abc', 'ENC xyz')).key, base.key);
+  assert.notEqual(learns(text.replace('ENC abc', '"other"')).key, base.key);
+  const notCompared = (more) => read(config({ more })).notCompared.map((each) => each.what);
+  assert.ok(notCompared(text).includes('passwords and keys of routing protocols'));
+  assert.ok(!notCompared(text.replace('set password ENC abc', '')).includes('passwords and keys of routing protocols'));
   assert.equal(read(config()).learnsRoutes.key, '');
   const dhcp = (distance) => learns(`config system interface\nedit "wan9"\nset mode dhcp\nset distance ${distance}\nnext\nend`).key;
   assert.notEqual(dhcp(5), dhcp(200));

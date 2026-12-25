@@ -689,11 +689,13 @@ export function readFortigate(text, { context } = {}) {
   }
   firewall.learnsRoutes = { yes: dynamicWhy.length > 0, why: dynamicWhy.join('; '), key: '', lines: [], byLease };
   if (dynamicWhy.length) {
+    const protocols = [...sections].filter(([path]) => /^router (?!static|policy)/.test(path));
     // Far too many things can change what is learned to list them: the key is the whole config but what surely cannot.
     const without = /^(firewall (policy6?|central-snat-map|ippool6?|vip6?|vipgrp6?|address6?|address6-template|addrgrp6?|multicast-address6?|internet-service[\w-]*|service (custom|group|category)|schedule (onetime|recurring|group)|ssl-ssh-profile|profile-protocol-options|profile-group|shaper [\w-]+|shaping-policy|shaping-profile)$|(antivirus|ips|webfilter|application|dnsfilter|emailfilter|file-filter|videofilter|waf|voip|dlp|log|user) |system (admin|accprofile|api-user|sso-admin)$)/;
     const decides = (path) => (line) => !/^set (description|comments?|alias) /.test(line) && !(path === 'system global' && line.startsWith('set hostname '));
     const kept = [...sections].filter(([path]) => !without.test(path)).sort(([one], [other]) => (one < other ? -1 : 1))
-      .map(([path, node]) => [path, node.body.filter(decides(path))])
+      // An export may write an encrypted value anew, so its text says nothing.
+      .map(([path, node]) => [path, node.body.filter(decides(path)).map((line) => line.replace(/\bENC \S+/g, 'ENC'))])
       .filter(([, body]) => body.some((line) => line !== 'end' && line !== 'next'));
     // An object that a remaining line names, such as an address in a static route, comes back.
     const named = new Set();
@@ -709,8 +711,10 @@ export function readFortigate(text, { context } = {}) {
         queue.push(...namesIn(back.at(-1)[2]));
       }
     }
+    const secret = protocols.filter(([, node]) => node.body.some((line) => UNKEYED.test(line)));
+    if (secret.length) notCompared('passwords and keys of routing protocols', secret.flatMap(([, node]) => span(node)));
     firewall.learnsRoutes.key = `fortigate:${JSON.stringify([kept, back.map((each) => JSON.stringify(each)).sort()])}`;
-    const all = [...[...sections].filter(([path]) => /^router (?!static|policy)/.test(path)).map(([, node]) => ({ lines: span(node) })), ...learnedFrom];
+    const all = [...protocols.map(([, node]) => ({ lines: span(node) })), ...learnedFrom];
     firewall.learnsRoutes.lines = [...new Set(all.flatMap((each) => each.lines))].sort((a, b) => a - b);
   }
 
