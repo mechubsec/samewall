@@ -927,7 +927,7 @@ test('minor: names with quotes, several ports, gateways from DHCP, proxy ARP, VL
   const quiet = read(config({ more: VIP.replace('set extintf', 'set arp-reply disable\nset extintf'), policy: policy(toVip) }));
   assert.equal(quiet.notCompared[0].what, 'proxy ARP, which is off for virtual IP v1');
   const vlan = read(config().replace('edit "port1"', 'edit "port1"\nset vlanid 5\nset interface "port2"'));
-  assert.equal(vlan.notCompared[0].what, 'VLAN tags and which ports carry each interface');
+  assert.deepEqual(vlan.notCompared, []);
   const timed = small('set schedule "r"', { more: object('firewall schedule recurring', 'r', 'set day monday\nset start 09:00\nset end 17:00') });
   assert.equal(timed.notCompared[0].what, 'the clock and time zone, which decide when schedules apply');
 });

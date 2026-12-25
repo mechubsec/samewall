@@ -701,8 +701,6 @@ export function readFortigate(text, { context } = {}) {
   };
   for (const link of links.values()) link.attachment = attachment(link.name);
   firewall.links = [...links.values()];
-  const tagged = [...links.keys()].map((name) => entries('system interface').get(name)).filter((node) => node?.props.has('vlanid') || node?.props.has('member'));
-  if (tagged.length) notCompared('VLAN tags and which ports carry each interface', tagged.flatMap(span));
 
   // ---- zones and SD-WAN ----
 
