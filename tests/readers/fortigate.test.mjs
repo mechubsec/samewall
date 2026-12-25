@@ -5,6 +5,8 @@ import { ReaderError, checkModel } from '../../src/model.js';
 import { formatRange, parseIp } from '../../src/ip.js';
 import { pairLinks } from '../../src/links.js';
 import { outcomeOf } from '../../src/oracle.js';
+import { compareFirewalls } from '../../src/compare.js';
+import { toJson, toMarkdown, toText } from '../../src/report.js';
 import { readFortigate } from '../../src/readers/fortigate.js';
 
 const read = (text, options) => checkModel(readFortigate(text, options));
@@ -1652,6 +1654,42 @@ test('settings that can change what happens to transit packets are not passed ov
   assert.deepEqual([pool('overload'), pool('one-to-one')], [0, 1]);
   const sdwan = (rate) => read(config({ more: 'config system sdwan\nset status enable\nend' }).replace('edit "port1"', `edit "port1"\nset estimated-upstream-bandwidth ${rate}`)).steersTraffic.key;
   assert.notEqual(sdwan(10), sdwan(20));
+});
+
+test('G: no config value reaches the report or an error message', () => {
+  const marker = 'S3CRETMARKER';
+  const names = ['wifi-passphrase', 'pptp-password', 'eap-password', 'wifi-key', 'password', 'passwd', 'secret', 'psksecret', 'ppk-secret', 'x-invented'];
+  // Everything a report can quote: texts, what is not compared, and condition labels. Keys are never shown.
+  const shows = (text) => {
+    try {
+      const firewall = read(text);
+      return JSON.stringify(firewall, (key, each) => (key === 'key' || key === 'tieKey' ? undefined : typeof each === 'bigint' ? String(each) : each));
+    } catch (error) {
+      if (error.name !== 'ReaderError') throw error;
+      return error.message;
+    }
+  };
+  const rows = sample.split('\n');
+  // After every block opener: all the secret names, in each way a value is written.
+  for (const written of [`ENC ${marker}`, `"first\n${marker}\nlast"`, marker]) {
+    const added = names.map((name) => `set ${name} ${written}`);
+    assert.ok(!shows(rows.flatMap((row) => (/^\s*(edit |config )/.test(row) ? [row, ...added] : [row])).join('\n')).includes(marker), written);
+  }
+  // Next to every line, and as other kinds of line.
+  for (const statement of [(i) => `set x-invented-${i} ${marker}`, () => `frobnicate ${marker}`]) {
+    assert.ok(!shows(rows.flatMap((row, i) => (/^(\s|config )/.test(row) ? [row, statement(i)] : [row])).join('\n')).includes(marker), statement(0));
+  }
+  for (const statement of [`delete ${marker}`, `move ${marker} before ${marker}`]) {
+    assert.ok(!shows(sample.replace('config firewall policy', `config firewall policy\n${statement}`)).includes(marker), statement);
+  }
+  // And through the three report formats, once.
+  const marked = sample.replace('set name "hq-rdp"', `set name "hq-rdp"\nset wifi-key ENC ${marker}`);
+  assert.notEqual(marked, sample);
+  const report = compareFirewalls(read(sample), read(marked));
+  for (const written of [toText(report), toMarkdown(report), toJson(report)]) {
+    assert.ok(written.includes('wifi-key') && !written.includes(marker), written);
+  }
+  assert.ok(!shows(sample.replace('edit "kiosk"', `edit "kiosk"\nset type wildcard\nset wildcard ${marker}`)).includes(marker));
 });
 
 test('H: nesting no real config has is refused', () => {
