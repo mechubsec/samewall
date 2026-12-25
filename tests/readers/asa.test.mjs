@@ -757,7 +757,7 @@ route dmz 10.8.0.0 255.255.255.0 10.0.2.254`, dmz));
 // ---- The NAT rule set, as a second model written from the comment in asa.js, against the reader ----
 
 /** Small deterministic random numbers, so a failure repeats. */
-const randomizer = (seed) => () => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 65536); };
+const randomizer = (seed) => () => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return Math.floor(seed / 65536); };
 const PORTS_OF = { inside: '10.1.0.1', outside: '192.0.2.1', dmz: '10.2.0.1' };
 const NETS = ['10.1.0.8', '10.2.0.8', '10.7.0.0', '10.8.0.0', '198.51.100.0', '203.0.113.0', '10.1.0.12', '10.2.0.12'];
 const number = (text) => parseIp(text).value;
@@ -775,17 +775,22 @@ function randomRules(random) {
   const pick = (list) => list[random() % list.length];
   const block = (size = pick([4, 4, 8])) => ({ base: pick(size === 8 ? ['10.1.0.8', '10.2.0.8', '10.7.0.0', '10.8.0.0'] : NETS), size });
   const rule = (section, index) => {
-    const real = pick(Object.keys(PORTS_OF));
-    const mapped = pick(Object.keys(PORTS_OF).filter((each) => each !== real));
-    const from = block();
+    // Half the rules share one interface pair, so that two of them often claim one session.
+    const real = random() % 2 ? 'inside' : pick(Object.keys(PORTS_OF));
+    const mapped = random() % 2 && real !== 'dmz' ? 'dmz' : pick(Object.keys(PORTS_OF).filter((each) => each !== real));
+    // Sources mostly lie behind the real interface, and destinations are few, so that rules meet each other.
+    const behind = { inside: ['10.1.0.8', '10.1.0.12'], dmz: ['10.2.0.8', '10.2.0.12'], outside: ['198.51.100.0', '203.0.113.0'] };
+    const from = random() % 4 ? { base: pick(behind[real]), size: 4 } : block();
+    const far = () => (random() % 3 ? { base: pick(['198.51.100.0', '10.7.0.0']), size: 4 } : block());
     const type = random() % 3 ? 'static' : 'dynamic';
     const to = type === 'static' ? (random() % 3 ? block(from.size) : from) : null;
-    const size = pick([4, 8]);
-    const seen = section === 2 || random() % 2 ? null : block(size);
-    const destination = seen && { mapped: seen, real: random() % 2 ? seen : block(size) };
+    const seen = section === 2 || random() % 2 ? null : far();
+    const destination = seen && { mapped: seen, real: random() % 2 ? seen : block(seen.size) };
     const identity = to === from && (!destination || destination.real === destination.mapped);
+    // `service tcp REAL MAPPED` on the source side.
+    const service = type === 'static' && random() % 3 === 0 ? { real: pick([443, 1234]), mapped: pick([443, 8443]) } : null;
     return {
-      section, index, real, mapped, type, from, to, destination,
+      section, index, real, mapped, type, from, to, destination, service,
       routeLookup: identity && random() % 2 === 0,
       unidirectional: section !== 2 && type === 'static' && random() % 6 === 0,
     };
@@ -797,34 +802,40 @@ function randomRules(random) {
 function natConfig(rules) {
   const blocks = new Map();
   const use = (block) => { blocks.set(nameOf(block), block); return nameOf(block); };
+  const ports = new Set();
+  const port = (number) => { ports.add(number); return `P${number}`; };
   const manual = rules.filter((rule) => rule.section !== 2).map((rule) => {
     const source = rule.type === 'static' ? `static ${use(rule.from)} ${use(rule.to)}` : `dynamic ${use(rule.from)} interface`;
     const destination = rule.destination ? ` destination static ${use(rule.destination.mapped)} ${use(rule.destination.real)}` : '';
-    return `nat (${rule.real},${rule.mapped})${rule.section === 3 ? ' after-auto' : ''} source ${source}${destination}${rule.unidirectional ? ' unidirectional' : ''}${rule.routeLookup ? ' route-lookup' : ''}`;
+    return `nat (${rule.real},${rule.mapped})${rule.section === 3 ? ' after-auto' : ''} source ${source}${destination}${rule.service ? ` service ${port(rule.service.real)} ${port(rule.service.mapped)}` : ''}${rule.unidirectional ? ' unidirectional' : ''}${rule.routeLookup ? ' route-lookup' : ''}`;
   });
   const object = rules.filter((rule) => rule.section === 2).map((rule) => {
     const target = rule.type === 'static' ? `static ${use(rule.to)}` : 'dynamic interface';
-    return `object network O${rule.index}\n subnet ${rule.from.base} ${rule.from.size === 8 ? '255.255.255.248' : '255.255.255.252'}\n nat (${rule.real},${rule.mapped}) ${target}${rule.routeLookup ? ' route-lookup' : ''}`;
+    return `object network O${rule.index}\n subnet ${rule.from.base} ${rule.from.size === 8 ? '255.255.255.248' : '255.255.255.252'}\n nat (${rule.real},${rule.mapped}) ${target}${rule.service ? ` service tcp ${rule.service.real} ${rule.service.mapped}` : ''}${rule.routeLookup ? ' route-lookup' : ''}`;
   });
   const definitions = [...blocks].map(([name, block]) => `object network ${name}\n subnet ${block.base} ${block.size === 8 ? '255.255.255.248' : '255.255.255.252'}`);
-  return config([...definitions, ...object, ...manual, 'route outside 0.0.0.0 0.0.0.0 192.0.2.254', 'route dmz 10.8.0.0 255.255.0.0 10.2.0.254',
+  const services = [...ports].map((number) => `object service P${number}\n service tcp source eq ${number}`);
+  return config([...definitions, ...services, ...object, ...manual, 'route outside 0.0.0.0 0.0.0.0 192.0.2.254', 'route dmz 10.8.0.0 255.255.0.0 10.2.0.254',
     'route inside 10.7.0.0 255.255.0.0 10.1.0.254', 'access-list ALL extended permit ip any any', 'access-group ALL global'].join('\n'), dmz)
     .replace('10.0.0.1 255', '10.1.0.1 255').replace('10.0.2.1 255', '10.2.0.1 255');
 }
 
 /** The rule set as the comment states it. Returns the expected result in outcomeOf's words. */
-function expected(rules, ingress, source, destination) {
+function expected(rules, ingress, source, destination, sourcePort, port) {
+  const sends = (rule) => !rule.service || sourcePort === rule.service.real;
+  const receives = (rule) => !rule.service || port === rule.service.mapped;
+  const back = (rule) => rule.service?.real ?? port;
   const translated = (rule) => (rule.type === 'dynamic' ? number(PORTS_OF[rule.mapped]) : moved(rule.from, rule.to, source));
   const manual = (section) => {
     for (const rule of rules.filter((each) => each.section === section)) {
       const far = rule.destination;
-      if (ingress === rule.real && inBlock(rule.from, source) && (!far || inBlock(far.mapped, destination))
+      if (ingress === rule.real && inBlock(rule.from, source) && sends(rule) && (!far || inBlock(far.mapped, destination))
         && ((far && !rule.routeLookup) || routeOf(destination) === rule.mapped)) {
-        return { egress: rule.mapped, destination: far ? moved(far.mapped, far.real, destination) : destination, source: translated(rule), untranslated: Boolean(far) };
+        return { egress: rule.mapped, destination: far ? moved(far.mapped, far.real, destination) : destination, port, source: translated(rule), untranslated: Boolean(far) };
       }
-      if (rule.type === 'static' && !rule.unidirectional && ingress === rule.mapped && inBlock(rule.to, destination) && (!far || inBlock(far.real, source))
+      if (rule.type === 'static' && !rule.unidirectional && ingress === rule.mapped && inBlock(rule.to, destination) && receives(rule) && (!far || inBlock(far.real, source))
         && (!rule.routeLookup || routeOf(destination) === rule.real)) {
-        return { egress: rule.real, destination: moved(rule.to, rule.from, destination), source: far ? moved(far.real, far.mapped, source) : source, untranslated: true };
+        return { egress: rule.real, destination: moved(rule.to, rule.from, destination), port: back(rule), source: far ? moved(far.real, far.mapped, source) : source, untranslated: true };
       }
     }
     return null;
@@ -833,17 +844,20 @@ function expected(rules, ingress, source, destination) {
     const size = (rule) => rule.from.size;
     const ordered = rules.filter((each) => each.section === 2).sort((a, b) => (a.type === 'dynamic') - (b.type === 'dynamic')
       || size(a) - size(b) || Number(number(a.from.base) - number(b.from.base)) || String(a.index).localeCompare(String(b.index)));
-    const back = ordered.find((rule) => rule.type === 'static' && ingress === rule.mapped && inBlock(rule.to, destination)
+    const reversed = ordered.find((rule) => rule.type === 'static' && ingress === rule.mapped && inBlock(rule.to, destination) && receives(rule)
       && (!rule.routeLookup || routeOf(destination) === rule.real));
-    const egress = back ? back.real : routeOf(destination);
-    const out = ordered.find((rule) => ingress === rule.real && inBlock(rule.from, source) && egress === rule.mapped);
-    if (!back && !out) return null;
-    return { egress, destination: back ? moved(back.to, back.from, destination) : destination, source: out ? translated(out) : source, untranslated: Boolean(back) };
+    const egress = reversed ? reversed.real : routeOf(destination);
+    const out = ordered.find((rule) => ingress === rule.real && inBlock(rule.from, source) && sends(rule) && egress === rule.mapped);
+    if (!reversed && !out) return null;
+    return {
+      egress, destination: reversed ? moved(reversed.to, reversed.from, destination) : destination,
+      port: reversed ? back(reversed) : port, source: out ? translated(out) : source, untranslated: Boolean(reversed),
+    };
   };
-  const found = manual(1) ?? objects() ?? manual(3) ?? { egress: routeOf(destination), destination, source, untranslated: false };
+  const found = manual(1) ?? objects() ?? manual(3) ?? { egress: routeOf(destination), destination, port, source, untranslated: false };
   if (!found.untranslated && Object.values(PORTS_OF).includes(dotted(destination))) return 'self';
   if (found.egress === ingress) return 'same-link';
-  return `${found.egress} ${dotted(found.destination)}:80${found.source === source ? '' : ` from ${dotted(found.source)}`}`;
+  return `${found.egress} ${dotted(found.destination)}:${found.port}${found.source === source ? '' : ` from ${dotted(found.source)}`}`;
 }
 
 packetTest('random NAT tables over all three sections agree with the stated rule set', () => {
@@ -861,17 +875,19 @@ packetTest('random NAT tables over all three sections agree with the stated rule
     const ends = rules.flatMap((rule) => [rule.real, rule.mapped]);
     for (let i = 0; i < 300; i++) {
       const ingress = ends.length && random() % 4 ? pick(ends) : pick(Object.keys(PORTS_OF));
-      const address = () => {
+      const address = (mostly) => {
         if (used.length && random() % 5) {
-          const block = pick(used);
+          const block = mostly.length && random() % 3 ? pick(mostly) : pick(used);
           return dotted(number(block.base) + BigInt(random() % block.size));
         }
         return random() % 3 ? dotted(number(pick(NETS)) + BigInt(random() % 4)) : pick(Object.values(PORTS_OF));
       };
-      const [source, destination] = [address(), address()];
-      const want = expected(rules, ingress, number(source), number(destination));
-      const got = outcomeOf(translationOnly, ingress, source, destination, 80);
-      assert.equal(got, want, `table ${table}: ${ingress} ${source} -> ${destination}\n${text}`);
+      const source = address(rules.map((rule) => rule.from));
+      const destination = address(rules.flatMap((rule) => [rule.destination?.mapped, rule.to].filter(Boolean)));
+      const [sourcePort, port] = [pick([40000, 443, 1234]), pick([80, 443, 8443])];
+      const want = expected(rules, ingress, number(source), number(destination), sourcePort, port);
+      const got = outcomeOf(translationOnly, ingress, source, destination, port, { sourcePort });
+      assert.equal(got, want, `table ${table}: ${ingress} ${source}:${sourcePort} -> ${destination}:${port}\n${text}`);
     }
   }
 });
