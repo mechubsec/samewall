@@ -1,0 +1,40 @@
+# FortiGate reader: limits
+
+## Refused
+
+- Transparent mode and policy-based NGFW mode.
+- A config without `config system interface` and `config firewall policy`, or with an unclosed `config` or `edit` block.
+  A config cut exactly between two top-level blocks cannot be detected.
+
+## Read as "can't tell" (unread, a condition, or not understood)
+
+- IPv6 virtual IPs (`vip6`, `vip46`, `vip64`), NAT46 and NAT64, `firewall policy6` and other old separate policy tables.
+- Load-balancing, DNS-translation and FQDN virtual IPs, several mapped ranges, external address 0.0.0.0.
+- Virtual IPs that overlap on address, interface and port.
+- ICMP (IPv4) services in a rule that also covers IPv6: releases differ on whether they match ICMPv6.
+- IP pools with `source-startip` or `nat64`; a pool policy that covers an IP version without a pool.
+- Internet service groups and custom internet services, `internet-service6`, reputation, ZTNA, disclaimers, `tos`.
+- Policy-based IPsec (`action ipsec`), VRFs other than 0, virtual wire pairs, captive portal on an interface.
+- Predefined services whose ports are not in the reader's table (NTP, SIP, LDAP and others) become a condition
+  when the config does not define them. A backup normally does.
+
+## Assumptions about FortiOS that were not confirmed on a device
+
+- **Predefined services.** The table (ALL, ALL_TCP, ALL_UDP, ALL_ICMP, PING, HTTP, HTTPS, DNS, SSH, TELNET, SMTP,
+  SMB, RDP) is not checked against a published factory listing. A definition in the config always wins.
+- **Virtual IP traffic matches only policies that name the VIP**, or deny policies with `match-vip`
+  ([Fortinet tip](https://community.fortinet.com/t5/FortiGate/Technical-Tip-DENY-Policy-for-Virtual-IP-Firewall-Policy/ta-p/192456)).
+- **`match-vip` default:** off in 6.4, 7.0 and 7.2.0 to 7.2.3, on in 7.2.4, 7.4 and 7.6
+  ([best practices](https://docs2.fortinet.com/document/fortigate/7.4.0/best-practices/862226)). Other releases: a condition.
+  The sources do not say whether any late 7.0 release changed it.
+- **A VIP translates only when an enabled policy uses it** (without central NAT), on its `extintf`; `any` means every
+  interface.
+- **A one-to-one VIP sets the server's outgoing source** when the policy does NAT out of `extintf`; with an IP pool only
+  with `nat-source-vip`
+  ([Fortinet tip](https://community.fortinet.com/t5/FortiGate/Technical-Tip-How-to-use-VIP-s-External-IP-Address-for-Source/ta-p/189947)).
+  With port forwarding and `nat-source-vip`, and in several other combinations, the rule is unread.
+- **Central NAT:** the policy's `nat` setting is skipped, and traffic that matches no `central-snat-map` entry is not
+  translated ([Central SNAT](https://docs.fortinet.com/document/fortigate/7.4.4/administration-guide/421028/central-snat);
+  the second point is inferred). A one-to-one VIP without `nat-source-vip` is left uncertain.
+- **Route preference** is distance, then priority (defaults 10 and 1).
+- **SD-WAN** is on only with `set status enable`.
