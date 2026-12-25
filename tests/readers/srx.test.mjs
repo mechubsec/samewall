@@ -1268,3 +1268,58 @@ test('a redundant interface hangs on the chassis cluster too', () => {
   assert.notEqual(reth('set chassis cluster reth-count 2\n'), reth('set chassis cluster reth-count 1\n'));
   assert.notEqual(reth('set chassis cluster reth-count 2\n'), reth(''));
 });
+
+const NAMES = ['disable', 'interface', 'vlan', 'reject', 'members', 'description', 'l3-interface', 'filter', 'vxlan', 'then', '802.3ad'];
+// SWITCHED with a port filter and an applied group, so that there is one of every kind of name to choose.
+const NAMED_SWITCHED = `${SWITCHED}set interfaces ge-0/0/1 unit 0 family ethernet-switching filter input FF
+set firewall family ethernet-switching filter FF term t then accept
+set groups GG interfaces ge-0/0/0 description uplink
+set apply-groups GG
+set security policies from-zone trust to-zone untrust policy PP match source-address any
+set security policies from-zone trust to-zone untrust policy PP match destination-address any
+set security policies from-zone trust to-zone untrust policy PP match application any
+set security policies from-zone trust to-zone untrust policy PP then permit
+`;
+const renamedTo = (names) => Object.entries(names).reduce((text, [from, to]) => text.replace(new RegExp(`(?<![\\w-])${from}(?![\\w-])`, 'g'), to), NAMED_SWITCHED);
+const withoutKeys = (model) => JSON.stringify(model, (name, value) => (name === 'key' || name === 'tieKey' ? undefined : typeof value === 'bigint' ? String(value) : value));
+
+test('VLANs named like keywords are read like any other', () => {
+  for (const [at, users] of NAMES.entries()) {
+    const guest = NAMES[(at + 1) % NAMES.length];
+    // Only the VLAN names change, at the places where a name stands.
+    const text = NAMED_SWITCHED.replace(/^(set vlans |.*vlan members )(users|guest)\b/gm, (all, head, name) => head + (name === 'users' ? users : guest));
+    assert.deepEqual(read(text), read(NAMED_SWITCHED), `${users}, ${guest}`);
+  }
+});
+
+test('filters, groups and policies named like keywords change only the names', () => {
+  for (const name of NAMES) {
+    for (const [placeholder, label] of [['FF', 'filter'], ['GG', 'group'], ['PP', 'policy']]) {
+      const expected = withoutKeys(read(NAMED_SWITCHED)).replaceAll(placeholder, name);
+      assert.equal(withoutKeys(read(renamedTo({ [placeholder]: name }))), expected, `${label} ${name}`);
+    }
+  }
+});
+
+test('a group that nothing applies says nothing', () => {
+  const leased = `${SWITCHED}set interfaces ge-0/0/4 unit 0 family inet dhcp\n`;
+  const unused = `set groups unused routing-options forwarding-table export NOPE
+set groups unused routing-options static route 0.0.0.0/0 metric 7
+set groups unused system services dhcp-local-server group g interface ge-0/0/1.0
+set policy-options policy-statement NOPE then reject
+`;
+  const plain = read(`${leased}set policy-options policy-statement NOPE then reject\n`);
+  const grouped = read(leased + unused);
+  assert.deepEqual(grouped.notUnderstood, plain.notUnderstood);
+  assert.equal(grouped.tieKey, plain.tieKey);
+  assert.equal(grouped.learnsRoutes.key, plain.learnsRoutes.key);
+  assert.deepEqual(grouped.links.map((link) => link.attachment), plain.links.map((link) => link.attachment));
+});
+
+test('only the forwarding table of the main table and of the chosen instance counts', () => {
+  const other = `${SWITCHED}set routing-instances other instance-type virtual-router
+set routing-instances other routing-options forwarding-table export NOPE
+set policy-options policy-statement NOPE then reject
+`;
+  assert.deepEqual(read(other).notUnderstood.filter((each) => each.scope === 'routes'), []);
+});
