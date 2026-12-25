@@ -103,6 +103,8 @@ function unnoticed(node, report) {
 const words = (text) => new Set(text.split(' '));
 /** Canonical text of an element: the identity of a statement. */
 const canon = (node) => `<${node.name}${node.entry === null ? '' : ` ${JSON.stringify(node.entry)}`}>${JSON.stringify(node.text)}${node.children.map(canon).join('')}>`;
+/** An element as text for a key, without what people wrote about it. */
+const wire = (node) => `<${node.name}${node.entry === null ? '' : ` ${JSON.stringify(node.entry)}`}>${JSON.stringify(node.text)}${node.children.filter((each) => each.name !== 'description' && each.name !== 'comment').map(wire).join('')}>`;
 /** How an element is shown: its name and the name of its entry, never what is in it. */
 const short = (node) => `${node.name}${node.entry === null ? '' : ` ${node.entry}`}${node.text || node.children.length ? ' …' : ''}`;
 
@@ -229,7 +231,7 @@ export function readPanos(text, { context } = {}) {
   for (const port of sections(child(network, 'interface'))) refer([port]);
   for (const type of child(network, 'interface')?.children ?? []) {
     refer(entries(child(type, 'units')));
-    for (const port of entries(type)) refer(entries(at(port, 'layer3/units')));
+    for (const port of entries(type)) for (const mode of ['layer3', 'layer2', 'virtual-wire']) refer(entries(at(port, `${mode}/units`)));
   }
 
   const taggedBy = (filter) => [...objects.get('address').values()].filter((each) => members(child(each, 'tag')).some((tag) => filter.includes(tag)));
@@ -331,7 +333,27 @@ export function readPanos(text, { context } = {}) {
   const learnedFrom = []; // the elements that decide what is learned
   const addressText = (name) => at(objects.get('address').get(name), 'ip-netmask')?.text ?? name;
 
-  function addLink(node, layer3, kind, down) {
+  const interfaces = child(network, 'interface');
+  const find = (node, name) => node?.children.find((each) => each.name === name);
+  const tagOf = (node) => Number(find(node, 'tag')?.text) || null;
+  /** Which wire and VLAN an interface hangs on. port: the physical or aggregate port; null for one that has no port. */
+  function attachment(node, port) {
+    const ethernet = find(interfaces, 'ethernet')?.children ?? [];
+    const made = (parts, vlan, nodes) => ({ key: `panos:${parts}`, vlan, lines: [...new Set(nodes.map((each) => each.line))].sort((a, b) => a - b) });
+    if (port) {
+      const members_ = ethernet.filter((each) => find(each, 'aggregate-group')?.text === port.entry);
+      const untagged = [find(port, 'layer3'), node].map((each) => find(each, 'untagged-sub-interface')).filter(Boolean);
+      const own = node === port ? '' : `${node.entry} tag ${find(node, 'tag')?.text ?? ''}`;
+      return made(`port ${port.entry} ${own} ${untagged.map(wire).join('')}${members_.map(wire).sort().join('')}`, node === port ? null : tagOf(node), [node, port, ...members_]);
+    }
+    const vlans = (find(network, 'vlan')?.children ?? []).filter((each) => find(find(each, 'virtual-interface'), 'interface')?.text === node.entry);
+    if (!vlans.length) return null;
+    const ports = vlans.flatMap((each) => find(each, 'interface')?.children.map((member) => member.text) ?? []).flatMap((name) => referable.get(name) ?? []);
+    const tags = new Set(ports.map(tagOf));
+    return made(`vlan ${vlans.map(wire).sort().join('')}${ports.map(wire).sort().join('')}`, tags.size === 1 ? [...tags][0] : null, [node, ...vlans, ...ports]);
+  }
+
+  function addLink(node, layer3, kind, down, port = null) {
     const name = node.entry;
     // An interface of another virtual router is read when that router is compared.
     if (elsewhere.has(name)) return unused(layer3);
@@ -339,6 +361,8 @@ export function readPanos(text, { context } = {}) {
     const link = { name, zone: zoneOf.get(name) ?? null, kind, addresses: [], dynamicAddress: false, enabled: !down, lines: [node.line] };
     // PAN-OS drops IPv6 that arrives where it is not enabled. With IPv6 firewalling off globally, the docs do not say.
     link.carries = { 6: at(layer3, 'ipv6/enabled')?.text === 'yes' && (ipv6Off ? null : true) };
+    const hung = attachment(node, port);
+    if (hung) link.attachment = hung;
     firewall.links.push(link);
     const place = `interface ${name}`;
     const tag = child(node, 'tag')?.text;
@@ -375,17 +399,16 @@ export function readPanos(text, { context } = {}) {
   const unused = (port) => {
     for (const each of port?.children ?? []) if (each.name !== 'units') whole(each);
   };
-  const interfaces = child(network, 'interface');
   for (const name of ['ethernet', 'aggregate-ethernet']) {
     for (const port of entries(child(interfaces, name))) {
       const layer3 = child(port, 'layer3');
       const down = child(port, 'link-state')?.text === 'down';
       const units = entries(child(layer3, 'units'));
       for (const unit of units) {
-        if (imported.has(unit.entry)) addLink(unit, unit, 'port', down);
+        if (imported.has(unit.entry)) addLink(unit, unit, 'port', down, port);
         else whole(unit);
       }
-      if (layer3 && imported.has(port.entry)) addLink(port, layer3, 'port', down);
+      if (layer3 && imported.has(port.entry)) addLink(port, layer3, 'port', down, port);
       else if (layer3) unused(layer3);
       else if (imported.has(port.entry)) lost('links', port, 'interface', `interface ${port.entry} is not a layer 3 interface`);
       else whole(port);
@@ -482,6 +505,9 @@ export function readPanos(text, { context } = {}) {
       routeEntry.set(firewall.routes.at(-1), each.entry);
     }
   }
+
+  const sharing = router?.children.find((each) => each.name === 'ecmp');
+  firewall.tieKey = `panos:${sharing?.children.some((each) => each.name === 'enable' && each.text === 'yes') ? wire(sharing) : 'off'}`;
 
   // With ECMP on, a tie is shared between the routes; off, one of them is used. Without a tie it changes nothing.
   const ecmp = child(router, 'ecmp');

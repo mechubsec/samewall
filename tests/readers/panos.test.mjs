@@ -792,11 +792,14 @@ test('virtual-wire and layer 2 settings are in the key of the blocker', () => {
 });
 
 const MARK = 'zzSECRETzz';
-/** Everything a person can be shown about a config compared with the office. */
+/** Everything a person can be shown about one config: what the report prints from a reader. */
 function shown(text) {
   try {
-    const report = compareFirewalls(readConfig(office), readConfig(text), { texts: { left: office, right: text } });
-    return [toText(report), toMarkdown(report), toJson(report)].join('\n');
+    const firewall = readPanos(text);
+    const rules = [...firewall.stages.flatMap((stage) => stage.rules), ...firewall.dnat, ...firewall.snat];
+    return JSON.stringify([firewall.notUnderstood.map((each) => each.text), rules.flatMap((each) => each.unread.map((u) => u.text)), firewall.notCompared,
+      rules.flatMap((each) => [each.match.source, each.match.destination, each.match.services].flatMap((part) => part.conditions.map((c) => c.label))),
+      rules.flatMap((each) => each.match.conditions.flat().map((c) => c.label)), firewall.learnsRoutes.why, firewall.links.map((link) => link.name)]);
   } catch (error) {
     return error.message;
   }
@@ -824,4 +827,37 @@ test('no config value is ever shown', () => {
       assert.ok(!output.includes(MARK), `line ${at} ${broken}\n${output.split('\n').find((each) => each.includes(MARK))}`);
     }
   }
+  // Through the report itself, for a value in an unknown statement of a rule.
+  const changed = office.replace('<action>allow</action>', `<action>allow</action><frob-key>${MARK}</frob-key>`);
+  const report = compareFirewalls(readConfig(office), readConfig(changed), { texts: { left: office, right: changed } });
+  assert.ok(![toText(report), toMarkdown(report), toJson(report)].join('').includes(MARK));
+});
+
+const attached = ({ tag = '10', member = 'ethernet1/7', vlanPort = 'ethernet1/5', description = '' } = {}) => read(config({
+  eth: `<entry name="ethernet1/3"><layer3><units><entry name="ethernet1/3.5"><tag>${tag}</tag><comment>${description}</comment></entry></units></layer3></entry>
+<entry name="ethernet1/5"><layer2><units><entry name="ethernet1/5.1"><tag>30</tag></entry></units></layer2></entry><entry name="ethernet1/6"><layer2/></entry>
+<entry name="${member}"><aggregate-group>ae1</aggregate-group></entry>`,
+  network: `<vlan><entry name="v30"><interface>${m(vlanPort === 'ethernet1/5' ? 'ethernet1/5.1' : vlanPort)}</interface><virtual-interface><interface>vlan.3</interface></virtual-interface></entry></vlan>`,
+  zones: `<entry name="c"><network><layer3>${m('ethernet1/3.5', 'ae1', 'vlan.3')}</layer3></network></entry>`,
+}).replace('</ethernet>', '</ethernet><aggregate-ethernet><entry name="ae1"><layer3/></entry></aggregate-ethernet><vlan><units><entry name="vlan.3"/></units></vlan>'));
+const attachment = (options, name) => attached(options).links.find((link) => link.name === name).attachment;
+
+test('a link says which wire and VLAN it hangs on', () => {
+  assert.equal(attachment({}, 'ethernet1/3.5').vlan, 10);
+  assert.notEqual(attachment({}, 'ethernet1/3.5').key, attachment({ tag: '11' }, 'ethernet1/3.5').key);
+  assert.equal(attachment({}, 'ethernet1/3.5').key, attachment({ description: 'other words' }, 'ethernet1/3.5').key);
+  assert.equal(attachment({}, 'ethernet1/1').vlan, null);
+  assert.notEqual(attachment({}, 'ae1').key, attachment({ member: 'ethernet1/8' }, 'ae1').key);
+  assert.equal(attachment({}, 'vlan.3').vlan, 30);
+  assert.notEqual(attachment({}, 'vlan.3').key, attachment({ vlanPort: 'ethernet1/6' }, 'vlan.3').key);
+  assert.ok(attachment({}, 'ethernet1/1').lines.length > 0);
+});
+
+test('how equal routes share traffic is in tieKey', () => {
+  const key = (ecmp) => read(config().replace('<routing-table>', `${ecmp}<routing-table>`)).tieKey;
+  const weighted = (weight) => `<ecmp><enable>yes</enable><algorithm><weighted-round-robin><interface><entry name="ethernet1/1"><weight>${weight}</weight></entry></interface></weighted-round-robin></algorithm></ecmp>`;
+  assert.notEqual(key(weighted(10)), key(weighted(20)));
+  assert.notEqual(key(weighted(10)), key(''));
+  assert.equal(key(''), key('<ecmp><enable>no</enable></ecmp>'));
+  assert.ok(key('').startsWith('panos:'));
 });
