@@ -726,3 +726,47 @@ test('wave 2 C: an unknown option keeps what was read of a route or NAT rule', (
   const port = read(config({ nat: natRule('n', '<destination-translation><translated-address>10.0.0.9</translated-address><translated-port>abc</translated-port></destination-translation>', { destination: m('192.0.2.9') }) }));
   assert.deepEqual(port.dnat[0].ports, []);
 });
+
+/** Ordinary settings of the sections the reader reads, default values written out, and two virtual routers. */
+function ordinary() {
+  const l3 = (address) => `<ip><entry name="${address}"/></ip><ipv6><enabled>no</enabled><interface-id>EUI-64</interface-id><neighbor-discovery><enable-dad>no</enable-dad></neighbor-discovery><address><entry name="2001:db8::1/64"><enable-on-interface>yes</enable-on-interface><advertise><enable>no</enable></advertise></entry></address></ipv6><mtu>1500</mtu><adjust-tcp-mss><enable>no</enable></adjust-tcp-mss><interface-management-profile>ping</interface-management-profile><lldp><enable>no</enable></lldp><ndp-proxy><enabled>no</enabled></ndp-proxy><arp><entry name="192.0.2.77"><hw-address>00:00:5e:00:53:01</hw-address></entry></arp><untagged-sub-interface>no</untagged-sub-interface><sdwan-link-settings><enable>no</enable></sdwan-link-settings><dhcp-client><enable>no</enable><create-default-route>yes</create-default-route></dhcp-client>`;
+  const port = (name, address, units = '') => `<entry name="${name}"><link-state>auto</link-state><comment>c</comment><layer3>${l3(address)}${units}</layer3></entry>`;
+  const unit = (name, address) => `<units><entry name="${name}"><tag>5</tag><comment>c</comment>${l3(address)}</entry></units>`;
+  const route = (name, to, table) => `<entry name="${name}"><destination>${to}</destination><interface>ethernet1/1</interface><nexthop><ip-address>192.0.2.254</ip-address></nexthop><metric>10</metric><admin-dist>10</admin-dist><route-table><${table}/></route-table><bfd><profile>None</profile></bfd><path-monitor><enable>no</enable><failure-condition>any</failure-condition></path-monitor></entry>`;
+  const router = (name, names, routes) => `<entry name="${name}"><interface>${m(...names)}</interface><ecmp><enable>no</enable><max-path>2</max-path></ecmp><multicast><enable>no</enable></multicast><admin-dists><static>10</static><static-ipv6>10</static-ipv6><ebgp>20</ebgp></admin-dists><protocol><bgp><enable>no</enable></bgp><ospf><enable>no</enable></ospf><ospfv3><enable>no</enable></ospfv3><rip><enable>no</enable></rip></protocol><routing-table><ip><static-route>${routes}</static-route></ip><ipv6><static-route/></ipv6></routing-table></entry>`;
+  const zone = (name, member) => `<entry name="${name}"><network><layer3>${m(member)}</layer3><zone-protection-profile>z</zone-protection-profile><log-setting>l</log-setting><enable-packet-buffer-protection>yes</enable-packet-buffer-protection></network><enable-user-identification>no</enable-user-identification><enable-device-identification>no</enable-device-identification><user-acl><include-list/><exclude-list/></user-acl><device-acl><include-list/></device-acl></entry>`;
+  const all = ['ethernet1/1', 'ethernet1/2', 'ethernet1/3', 'ethernet1/1.5', 'ethernet1/2.5', 'tunnel.1', 'tunnel.2'];
+  const logging = '<log-start>no</log-start><log-end>yes</log-end>';
+  return `<config><mgt-config/><shared><application/><certificate/></shared><devices><entry name="localhost.localdomain">
+<deviceconfig><system><hostname>fw</hostname><timezone>UTC</timezone></system><setting><session><ipv6-firewalling>yes</ipv6-firewalling></session></setting></deviceconfig>
+<network><interface><ethernet>${port('ethernet1/1', '192.0.2.1/24', unit('ethernet1/1.5', '10.5.0.1/24'))}${port('ethernet1/2', '10.0.0.1/24', unit('ethernet1/2.5', '10.6.0.1/24'))}${port('ethernet1/3', '10.3.0.1/24')}${port('ethernet1/4', '10.4.0.1/24')}</ethernet>
+<loopback><units/></loopback><vlan><units/></vlan><tunnel><units><entry name="tunnel.1"><comment>c</comment><mtu>1400</mtu></entry><entry name="tunnel.2"><mtu>1400</mtu><ip><entry name="10.7.0.1/30"/></ip></entry></units></tunnel></interface>
+<profiles/><ike/><tunnel><ipsec><entry name="t"><tunnel-interface>tunnel.1</tunnel-interface></entry></ipsec></tunnel><virtual-wire/><dns-proxy/>
+<virtual-router>${router('default', ['ethernet1/1', 'ethernet1/3', 'ethernet1/1.5', 'tunnel.1'], route('u', '10.9.0.0/16', 'unicast') + route('b', '10.10.0.0/16', 'both'))}${router('other', ['ethernet1/2', 'ethernet1/2.5', 'tunnel.2'], route('o', '10.11.0.0/16', 'unicast'))}</virtual-router></network>
+<vsys><entry name="vsys1"><display-name>one</display-name><setting/><import><network><interface>${m(...all)}</interface></network></import>
+<zone>${zone('a', 'ethernet1/1')}${zone('c', 'ethernet1/3')}${zone('b', 'ethernet1/2')}</zone>
+<address><entry name="h"><ip-netmask>10.3.0.9</ip-netmask><description>d</description><tag>${m('t')}</tag></entry></address>
+<address-group><entry name="g"><static>${m('h')}</static><description>d</description></entry></address-group>
+<service><entry name="s"><protocol><tcp><port>443</port><override><no/></override></tcp></protocol><description>d</description></entry></service>
+<service-group><entry name="sg"><members>${m('s')}</members></entry></service-group>
+<schedule><entry name="w"><schedule-type><recurring><daily>${m('09:00-17:00')}</daily></recurring></schedule-type></entry></schedule>
+<rulebase><security><rules>${rule('r', { from: m('c'), to: m('a'), source: m('g'), service: m('sg'), 'source-user': m('any'), category: m('any') }, `<schedule>w</schedule><rule-type>universal</rule-type><negate-source>no</negate-source><negate-destination>no</negate-destination><disabled>no</disabled><source-hip>${m('any')}</source-hip><destination-hip>${m('any')}</destination-hip><option><disable-server-response-inspection>no</disable-server-response-inspection></option>${logging}`)}</rules></security>
+<nat><rules>${natRule('n', '<to-interface>any</to-interface><active-active-device-binding>0</active-active-device-binding><nat-type>ipv4</nat-type><disabled>no</disabled>', { from: m('c'), to: m('a') })}</rules></nat>
+<default-security-rules><rules><entry name="interzone-default"><action>deny</action>${logging}</entry></rules></default-security-rules><application-override><rules/></application-override><pbf><rules/></pbf></rulebase>
+</entry></vsys></entry></devices></config>`;
+}
+
+test('ordinary optional settings are all understood', () => {
+  const firewall = read(ordinary(), { context: 'vsys1/default' });
+  // Two routers always bring the entry for the default rules between them.
+  assert.deepEqual(firewall.notUnderstood.filter((each) => !each.key.startsWith('panos:defaults between routers')).map((each) => `${each.line} ${each.scope} ${each.text}`), []);
+  assert.deepEqual(firewall.stages[0].rules.flatMap((each) => each.unread.map((u) => u.text)), []);
+  assert.deepEqual(firewall.dnat.flatMap((each) => each.unread.map((u) => u.text)), []);
+  assert.equal(firewall.routes.length, 2);
+  assert.equal(firewall.notCompared.filter((each) => each.what.includes('IPsec tunnel t ')).length, 1);
+});
+
+test('an unknown route-table value is still reported', () => {
+  const routes = '<entry name="x"><destination>10.9.0.0/16</destination><interface>ethernet1/1</interface><route-table><frob/></route-table></entry>';
+  assert.deepEqual(read(config({ routes })).notUnderstood.map((each) => each.scope), ['routes']);
+});

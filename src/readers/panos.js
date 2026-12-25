@@ -145,7 +145,11 @@ function claim(taken, base) {
 }
 
 /** A static route kept out of the unicast table: multicast only, or not installed. */
-const notForUnicast = (route) => ['multicast', 'no-install'].includes(child(route, 'route-table')?.children[0]?.name);
+const notForUnicast = (route) => {
+  const table = child(route, 'route-table')?.children[0];
+  if (['unicast', 'multicast', 'both', 'no-install'].includes(table?.name)) whole(table);
+  return ['multicast', 'no-install'].includes(table?.name);
+};
 
 const OTHER_RULEBASES = words('pbf sdwan dos qos decryption application-override authentication tunnel-inspect network-packet-broker');
 const USER_KEYWORDS = words('unknown known-user pre-logon');
@@ -281,9 +285,6 @@ export function readPanos(text, { context } = {}) {
   skip(network, new Set([...NO_EFFECT_NETWORK, 'virtual-wire']));
   if (entries(child(network, 'logical-router')).length) lost('routes', child(network, 'logical-router'), 'network', 'logical router (advanced routing) is not read');
 
-  for (const each of entries(at(network, 'tunnel/ipsec'))) firewall.notCompared.push({ what: `which traffic IPsec tunnel ${each.entry} encrypts`, lines: [each.line] });
-
-  // ---- interfaces of this vsys
   const zoneOf = new Map();
   for (const [zone, node] of zoneNodes) {
     skip(node, ZONE_IDENTIFICATION);
@@ -318,7 +319,9 @@ export function readPanos(text, { context } = {}) {
 
   function addLink(node, layer3, kind, down) {
     const name = node.entry;
-    if (elsewhere.has(name) || firewall.links.some((link) => link.name === name)) return;
+    // An interface of another virtual router is read when that router is compared.
+    if (elsewhere.has(name)) return unused(layer3);
+    if (firewall.links.some((link) => link.name === name)) return;
     const link = { name, zone: zoneOf.get(name) ?? null, kind, addresses: [], dynamicAddress: false, enabled: !down, lines: [node.line] };
     // PAN-OS drops IPv6 that arrives where it is not enabled. With IPv6 firewalling off globally, the docs do not say.
     link.carries = { 6: at(layer3, 'ipv6/enabled')?.text === 'yes' && (ipv6Off ? null : true) };
