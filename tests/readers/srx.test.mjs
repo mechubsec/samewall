@@ -966,3 +966,13 @@ test('policy order: what is not settled has both outcomes, and policies of one k
   const effect = small(route + rule('a', 'permit', any) + rule('t', 'permit destination-address drop-untranslated', 'application any'));
   assert.ok(rulesOf(effect).some((each) => each.match.conditions.flat().some((one) => one.key === 'srx:policy order 1')));
 });
+
+test('a link says which IP versions it takes', () => {
+  const carries = (more, name = 'ge-0/0/1.0') => small(more).links.find((link) => link.name === name).carries;
+  assert.deepEqual(carries(''), { 4: true, 6: false });
+  assert.deepEqual(carries('set interfaces ge-0/0/1 unit 0 family inet6\n'), { 4: true, 6: true });
+  assert.deepEqual(carries('set interfaces ge-0/0/1 unit 0 family inet6\nset security forwarding-options family inet6 mode drop\n'), { 4: true, 6: false });
+  assert.deepEqual(carries('set security zones security-zone trust interfaces st0.0\n', 'st0.0'), { 4: false, 6: false });
+  // A group that was not applied could have given the family.
+  assert.deepEqual(carries('set apply-groups nowhere\n'), { 4: true, 6: null });
+});

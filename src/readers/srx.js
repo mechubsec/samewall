@@ -330,7 +330,7 @@ function addInterface(context, tokens) {
     if (key !== undefined && !INTERFACE_IGNORED.has(key)) lost(context, 'links');
     return;
   }
-  const port = entry(model.interfaces, name, () => ({ addresses: [], filters: [], dynamic: false, bridged: false, lines: [] }));
+  const port = entry(model.interfaces, name, () => ({ addresses: [], families: new Set(), filters: [], dynamic: false, bridged: false, lines: [] }));
   port.lines.push(line);
   if (key === undefined) return;
   if (key === 'pppoe-options') { port.dynamic = true; model.dynamic.push('PPPoE'); return; }
@@ -344,6 +344,7 @@ function addInterface(context, tokens) {
     if (!['mpls', 'iso', 'ccc', 'tcc', 'vpls'].includes(family)) lost(context, 'links');
     return;
   }
+  port.families.add(family);
   if (option === undefined || FAMILY_IGNORED.has(option)) return;
   if (option === 'targeted-broadcast') return lost(context, 'links');
   if (NEGOTIATED.has(option)) { port.dynamic = true; model.dynamic.push('DHCP or a negotiated address'); return; }
@@ -1773,8 +1774,10 @@ function noteProxyArp(state) {
 /** Junos takes the address marked primary, otherwise the numerically lowest one. */
 const primaryFirst = (a, b) => Number(Boolean(a.virtual)) - Number(Boolean(b.virtual)) || Number(b.primary) - Number(a.primary) || (a.value < b.value ? -1 : a.value > b.value ? 1 : 0);
 
-function buildLinks(state) {
+function buildLinks(state, unexpanded) {
   const { model, firewall } = state;
+  // A missing family may be in a group that was not applied: then it cannot be told.
+  const takes = (port, family) => port?.families.has(family) || (unexpanded ? null : false);
   const zoneOf = new Map();
   const zoneLines = new Map();
   for (const [zone, { interfaces }] of model.zones) {
@@ -1794,6 +1797,7 @@ function buildLinks(state) {
       addresses: [...(port?.addresses ?? [])].filter((each) => !(each.family === 6 && each.value >> 118n === 0x3fan))
         .sort(primaryFirst).map(({ family, value, length }) => ({ family, value, length })),
       dynamicAddress: port?.dynamic ?? false,
+      carries: { 4: takes(port, 'inet'), 6: model.inet6 === 'drop' ? false : takes(port, 'inet6') },
       enabled: !model.disabled.has(name) && !model.disabled.has(name.split('.')[0]),
       lines,
     });
@@ -1937,7 +1941,7 @@ export function readSrx(text, { context } = {}) {
   // A deactivate that removes nothing means we did not understand what it switches off.
   for (const each of parsed.unmatched) firewall.notUnderstood.push({ ...unread(each, each.tokens.join(' ')), scope: 'policy' });
 
-  buildLinks(state);
+  buildLinks(state, statements.some((each) => each.unexpanded));
   buildRoutes(state);
   buildSelectorRoutes(state);
   checkInstances(state);
