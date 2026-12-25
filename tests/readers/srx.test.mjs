@@ -1040,3 +1040,300 @@ test('system settings that might decide whether a peer comes up are in the learn
   // Also where it stands in a group that is otherwise harmless.
   assert.notEqual(key('set groups m system default-address-selection\nset apply-groups m\n'), first);
 });
+
+// ---------------------------------------------------------------- switching
+
+const SWITCHED = `set vlans users vlan-id 10
+set vlans users l3-interface irb.10
+set vlans guest vlan-id 20
+set vlans guest l3-interface irb.20
+set interfaces irb unit 10 family inet address 10.0.10.1/24
+set interfaces irb unit 20 family inet address 10.0.20.1/24
+set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members users
+set interfaces ge-0/0/2 unit 0 family ethernet-switching vlan members guest
+set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.2/29
+set interfaces ge-0/0/3 unit 30 vlan-id 30
+set interfaces ge-0/0/3 unit 30 family inet address 10.0.30.1/24
+set security zones security-zone untrust interfaces ge-0/0/0.0
+set security zones security-zone trust interfaces irb.10
+set security zones security-zone trust interfaces irb.20
+set security zones security-zone trust interfaces ge-0/0/3.30
+`;
+const linkOf = (text, name) => read(text).links.find((link) => link.name === name);
+const changed = (from, to) => {
+  const text = SWITCHED.replace(from, to);
+  assert.notEqual(text, SWITCHED, to);
+  return text;
+};
+const attached = (text, name) => linkOf(text, name).attachment.key;
+
+test('a link says which wire and VLAN it hangs on', () => {
+  const base = (name) => linkOf(SWITCHED, name).attachment;
+  assert.deepEqual([base('irb.10').vlan, base('irb.20').vlan, base('ge-0/0/3.30').vlan, base('ge-0/0/0.0').vlan], [10, 20, 30, null]);
+  assert.ok(base('irb.10').lines.includes(2) && base('irb.10').lines.includes(7) && !base('irb.10').lines.includes(8));
+  const proofs = [
+    ['users l3-interface irb.10\nset vlans guest vlan-id 20\nset vlans guest l3-interface irb.20', 'users l3-interface irb.20\nset vlans guest vlan-id 20\nset vlans guest l3-interface irb.10', 'irb.10'],
+    ['members guest', 'members users', 'irb.10'],
+    ['members guest', 'members all', 'irb.10'],
+    ['members guest', 'members 5-15', 'irb.10'],
+    ['users vlan-id 10\n', 'users vlan-id 20\n', 'irb.10'],
+    ['unit 30 vlan-id 30', 'unit 30 vlan-id 40', 'ge-0/0/3.30'],
+    ['vlan members users\n', 'vlan members users\nset interfaces ge-0/0/1 unit 0 family ethernet-switching filter input F\nset firewall family ethernet-switching filter F term t then discard\n', 'irb.10'],
+    ['vlan members users\n', 'vlan members users\nset vlans users forwarding-options filter input F\nset firewall family ethernet-switching filter F term t then discard\n', 'irb.10'],
+    ['vlan members users\n', 'vlan members users\nset interfaces ge-0/0/1 native-vlan-id 10\n', 'irb.10'],
+    ['set interfaces ge-0/0/0 unit 0', 'set interfaces ge-0/0/0 gigether-options redundant-parent reth0\nset interfaces ge-0/0/0 unit 0', 'ge-0/0/0.0'],
+  ];
+  for (const [from, to, name] of proofs) assert.notEqual(attached(changed(from, to), name), attached(SWITCHED, name), to);
+  assert.equal(attached(changed('set vlans guest', 'set vlans users description x\nset vlans guest'), 'irb.10'), attached(SWITCHED, 'irb.10'));
+});
+
+test('an irb with no VLAN or no port that is up is down', () => {
+  const up = (text) => linkOf(text, 'irb.10').enabled;
+  assert.equal(up(SWITCHED), true);
+  assert.equal(up(changed('set vlans users l3-interface irb.10\n', '')), false);
+  assert.equal(up(changed('set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members users\n', '')), false);
+  assert.equal(up(`${SWITCHED}set interfaces ge-0/0/1 disable\n`), false);
+  assert.equal(up(`${SWITCHED}set interfaces ge-0/0/1 unit 0 disable\n`), false);
+  // Where a group was not applied it may hold the port.
+  assert.equal(up(`${changed('set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members users\n', '')}set apply-groups nowhere\n`), true);
+  // A tunnel's peer is its wire.
+  const tunnel = (peer) => `${SWITCHED}set interfaces st0 unit 0 family inet\nset security zones security-zone trust interfaces st0.0\nset security ike gateway g address ${peer}\nset security ipsec vpn v bind-interface st0.0\nset security ipsec vpn v ike gateway g\n`;
+  assert.notEqual(attached(tunnel('192.0.2.1'), 'st0.0'), attached(tunnel('192.0.2.2'), 'st0.0'));
+});
+
+test('switching between ports without a routed interface blocks "same" when it changes', () => {
+  const l2 = (text) => read(text).notUnderstood.filter((each) => /switches between ports/.test(each.text));
+  const lan = `${SWITCHED}set vlans lab vlan-id 50
+set interfaces ge-0/0/4 unit 0 family ethernet-switching vlan members lab
+`;
+  assert.equal(l2(lan).length, 0);
+  const two = `${lan}set interfaces ge-0/0/5 unit 0 family ethernet-switching vlan members lab\n`;
+  assert.deepEqual(l2(two).map((each) => each.scope), ['links']);
+  assert.notEqual(l2(two)[0].key, l2(two.replace('ge-0/0/5 unit', 'ge-0/0/6 unit'))[0].key);
+  // What has nothing to do with switching leaves the key alone.
+  assert.equal(l2(two)[0].key, l2(`${two}set security address-book global address other 10.0.7.0/24\n`)[0].key);
+});
+
+test('what decides how equal routes share traffic is in the tie key', () => {
+  const tie = (more) => small(more).tieKey;
+  assert.ok(tie('').startsWith('srx:'));
+  const spread = 'set routing-options forwarding-table export lb\nset policy-options policy-statement lb then load-balance per-packet\n';
+  assert.notEqual(tie(spread), tie(''));
+  assert.notEqual(tie(spread), tie(spread.replace('per-packet', 'consistent-hash')));
+  assert.notEqual(tie('set forwarding-options hash-key family inet layer-3\n'), tie(''));
+  assert.notEqual(tie('set forwarding-options enhanced-hash-key family inet incoming-interface-index\n'), tie(''));
+  assert.equal(tie('set security address-book global address other 10.0.7.0/24\n'), tie(''));
+});
+
+test('statements that change what happens to transit traffic are not passed over', () => {
+  const scopes = (more) => small(`${more}\n`).notUnderstood.map((each) => each.scope);
+  assert.deepEqual(scopes('set security group-vpn member ipsec vpn g ike-gateway x'), ['policy']);
+  assert.deepEqual(scopes('set security zones security-zone trust enable-reverse-reroute'), ['links']);
+  assert.deepEqual(scopes('set protocols mpls label-switched-path p to 192.0.2.1 install 10.9.0.0/16'), ['routes']);
+  assert.deepEqual(scopes('set event-options policy p then event-script x.slax'), ['policy']);
+  assert.deepEqual(scopes('set dynamic-profiles d interfaces pp0 unit 0 family inet'), ['policy']);
+  const pool = `set security nat source pool p address 192.0.2.1/32
+set security nat source pool p overflow-pool interface
+set security nat source rule-set r from zone trust
+set security nat source rule-set r to zone untrust
+set security nat source rule-set r rule a match source-address 10.0.1.0/24
+set security nat source rule-set r rule a then source-nat pool p`;
+  assert.ok(small(`${pool}\n`).snat[0].unread.length > 0);
+  const noted = small('set security nat proxy-ndp interface ge-0/0/0.0 address 2001:db8::5/128\nset applications application x protocol tcp destination-port 21 application-protocol ftp\n')
+    .notCompared.map((each) => each.what).sort();
+  assert.deepEqual(noted, ['ALG settings', 'proxy NDP']);
+});
+
+// ---------------------------------------------------------------- no config text is shown
+
+const MARK = 'Zz9MARKER';
+const printed = (text) => {
+  try {
+    return JSON.stringify(read(text), (key, value) => (key === 'key' ? undefined : typeof value === 'bigint' ? String(value) : value));
+  } catch (error) {
+    return error.message;
+  }
+};
+
+test('no secret and no unknown value reaches anything that is shown', () => {
+  const secrets = [
+    `set interfaces pp0 unit 0 ppp-options chap default-chap-secret "${MARK}"`,
+    `set interfaces pp0 unit 0 ppp-options pap local-name me local-password "${MARK}"`,
+    `set interfaces pp0 unit 0 ppp-options pap local-password "${MARK}\n${MARK}"`,
+    `set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24 shiny ${MARK}`,
+    `set security ike policy p pre-shared-key ascii-text "${MARK}"`,
+    `set security forwarding-options family inet6 mode ${MARK}`,
+    `set routing-options static route 10.5.0.0/16 next-hop 203.0.113.1 shiny ${MARK}`,
+    `set shiny thing secret ${MARK}`,
+    `set security policies from-zone trust to-zone untrust policy m match source-address any destination-address any application any shiny ${MARK}`,
+    `deactivate interfaces pp0 unit 0 ppp-options pap local-password ${MARK}`,
+    `interfaces pp0 { unit 0 { ppp-options { pap { local-password "${MARK};\n} ${MARK}"; } } } }`,
+    `set interfaces pp0 unit 0 ppp-options pap local-password "${MARK}`,
+    `${MARK}" is the end of it`,
+  ];
+  for (const line of secrets) {
+    const curly = line.startsWith('interfaces');
+    const base = curly ? 'interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } }\nsecurity { zones { security-zone trust { interfaces { ge-0/0/1.0; } } } }\n' : BASE;
+    assert.equal(printed(`${base}${line}\n`).includes(MARK), false, line);
+  }
+  assert.ok(small(`${secrets[0]}\n`).notUnderstood.some((each) => each.text === 'interfaces pp0 unit 0 ppp-options …'));
+  // What is not shown still tells two configs apart.
+  assert.notDeepEqual(keysOf(`${secrets[0]}\n`), keysOf(`${secrets[0].replace(MARK, 'other')}\n`));
+});
+
+test('an invented statement beside any line of the sample shows no value', () => {
+  for (const file of ['office.srx.set', 'office.srx.conf']) {
+    const lines = sample(file).split('\n');
+    lines.forEach((line, at) => {
+      const words = line.trim().split(' ');
+      // After every word of a set line, and as a line of its own in the curly form.
+      const added = line.startsWith('set ') ? words.slice(1).map((_, n) => `${words.slice(0, n + 1).join(' ')} invented-word ${MARK}`) : [`invented-word ${MARK};`];
+      for (const each of new Set(added)) {
+        const text = [...lines.slice(0, at + 1), each, ...lines.slice(at + 1)].join('\n');
+        assert.equal(printed(text).includes(MARK), false, `${file} ${at + 1}: ${each}`);
+      }
+    });
+  }
+});
+
+test('flow settings are listed as not compared, apart from those that only time sessions out', () => {
+  const listed = (more) => small(more).notCompared.filter((each) => each.what === 'flow settings, such as SYN checks and unrequested DNS replies');
+  for (const line of ['allow-dns-reply', 'tcp-session no-syn-check', 'tcp-session rst-invalidate-session', 'allow-embedded-icmp', 'shiny', 'tcp-mss all-tcp mss 1300']) {
+    assert.equal(listed(`set security flow ${line}\n`).length, 1, line);
+  }
+  const both = listed('set security flow allow-dns-reply\nset security flow tcp-session no-syn-check\n');
+  assert.deepEqual([both.length, both[0].lines.length], [1, 2]);
+  for (const line of ['aging early-ageout 10', 'tcp-session tcp-initial-timeout 30', 'tcp-session time-wait-state session-timeout 60']) {
+    assert.equal(listed(`set security flow ${line}\n`).length, 0, line);
+  }
+});
+
+test('a key is the text itself, not a sum of it', () => {
+  // Two names of one length that made equal keys while keys were two 32-bit multiply-xor sums of the text.
+  const first = 'kxutuovyffrpmnptuvihpxltkxutuooacdhldijxqpihpxltkxutuovyffrpmnptuvihpxltkxutuovyffrpmnptuvihpxltkxutuooacdhldijxqp';
+  const second = 'kxutuovyffrpmnptuvihpxltojcejcvyffrpdijxqpihpxltojcejcvyffrpdijxqpyfruwdkxutuovyffrpdijxqpyfruwdojcejcvyffrpmnptuv';
+  const config = (name) => `set interfaces ge-0/0/1 encapsulation ${name}\n`;
+  const key = (name) => small(config(name)).links.find((link) => link.name === 'ge-0/0/1.0').attachment.key;
+  assert.notEqual(key(first), key(second));
+  // Which config is read first does not matter.
+  const again = [key(second), key(first)];
+  assert.deepEqual([key(second), key(first)], again);
+  const unread = `${policy('p', 'match shiny x')}set routing-options static route 10.5.0.0/16 next-hop 192.0.2.99\nset protocols ospf area 0 interface all\n`;
+  assert.deepEqual(keysOf(unread), keysOf(unread));
+  assert.deepEqual(small(unread).learnsRoutes, small(unread).learnsRoutes);
+});
+
+test('an irb stays up when anything this reader does not know could put a port into its VLAN', () => {
+  const empty = SWITCHED.replace('set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members users\n', 'set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members guest\n');
+  const up = (more) => linkOf(empty + more, 'irb.10').enabled;
+  assert.equal(up(''), false);
+  for (const line of ['protocols dot1x authenticator interface ge-0/0/1.0 guest-vlan users', 'protocols dot1x authenticator interface ge-0/0/1.0 server-fail vlan-name users',
+    'protocols dot1x authenticator interface ge-0/0/1.0 supplicant multiple', 'switch-options voip interface ge-0/0/1.0 vlan users',
+    'ethernet-switching-options voip interface ge-0/0/1.0 vlan users', 'protocols mvrp interface all', 'vlans users shiny',
+    'interfaces ge-0/0/1 unit 0 family ethernet-switching shiny']) assert.equal(up(`set ${line}\n`), true, line);
+  for (const line of ['protocols rstp interface all', 'protocols ospf area 0 interface irb.20', 'protocols l2-learning global-mode switching',
+    'interfaces ge-0/0/1 description x', 'interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode access']) assert.equal(up(`set ${line}\n`), false, line);
+});
+
+test('a forwarding-table export policy that does more than share load is not understood', () => {
+  const policyOf = (then) => `set routing-options forwarding-table export p\nset policy-options policy-statement p term a from route-filter 0.0.0.0/0 exact\nset policy-options policy-statement p term a then ${then}\n`;
+  const found = (text) => small(text).notUnderstood.filter((each) => each.scope === 'routes');
+  for (const then of ['load-balance per-packet', 'load-balance consistent-hash', 'accept']) assert.equal(found(policyOf(then)).length, 0, then);
+  for (const then of ['reject', 'next policy', 'next-hop discard']) assert.equal(found(policyOf(then)).length, 1, then);
+  assert.notEqual(found(policyOf('reject'))[0].key, found(policyOf('reject').replace('0.0.0.0/0', '10.0.0.0/8'))[0].key);
+  assert.equal(found('set routing-options forwarding-table export missing\n').length, 1);
+  assert.equal(found('set routing-options forwarding-table export [ q p ]\n' + policyOf('accept')).length, 1);
+});
+
+test('what has no effect on which wire and VLAN a link is on stays out of the attachment key', () => {
+  const same = (from, to, name = 'irb.10') => assert.equal(attached(changed(from, to), name), attached(SWITCHED, name), to);
+  // A renamed VLAN.
+  const renamed = SWITCHED.replaceAll('vlans users ', 'vlans staff ').replace('members users', 'members staff');
+  assert.equal(attached(renamed, 'irb.10'), attached(SWITCHED, 'irb.10'));
+  same('members users', 'members 10');
+  same('members users\n', 'members users\nset interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode access\n');
+  for (const line of ['ge-0/0/1 traps', 'ge-0/0/1 speed 1g', 'ge-0/0/1 link-mode full-duplex', 'ge-0/0/1 mtu 9014', 'ge-0/0/1 ether-options speed 1g',
+    'ge-0/0/1 unit 0 traps']) same('members users\n', `members users\nset interfaces ${line}\n`);
+  same('members users\n', 'members users\nset protocols rstp interface ge-0/0/1 edge\n');
+  same('set interfaces ge-0/0/0 unit 0', 'set interfaces ge-0/0/0 unit 0 family inet mtu 1400\nset interfaces ge-0/0/0 unit 0', 'ge-0/0/0.0');
+  // A mode that is not the default stays in.
+  assert.notEqual(attached(changed('members users\n', 'members users\nset interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode trunk\n'), 'irb.10'), attached(SWITCHED, 'irb.10'));
+  for (const line of ['ge-0/0/1 mtu 9014', 'ge-0/0/0 unit 0 family inet mtu 1400']) {
+    assert.ok(read(`${SWITCHED}set interfaces ${line}\n`).notCompared.some((each) => each.what === 'interface MTU'), line);
+  }
+});
+
+test('a redundant interface hangs on the chassis cluster too', () => {
+  const reth = (more) => attached(`${SWITCHED}set interfaces reth0 unit 0 family inet address 192.0.2.1/24\nset security zones security-zone trust interfaces reth0.0\n${more}`, 'reth0.0');
+  assert.notEqual(reth('set chassis cluster reth-count 2\n'), reth('set chassis cluster reth-count 1\n'));
+  assert.notEqual(reth('set chassis cluster reth-count 2\n'), reth(''));
+});
+
+const NAMES = ['disable', 'interface', 'vlan', 'reject', 'members', 'description', 'l3-interface', 'filter', 'vxlan', 'then', '802.3ad'];
+// SWITCHED with a port filter and an applied group, so that there is one of every kind of name to choose.
+const NAMED_SWITCHED = `${SWITCHED}set interfaces ge-0/0/1 unit 0 family ethernet-switching filter input FF
+set firewall family ethernet-switching filter FF term t then accept
+set groups GG interfaces ge-0/0/0 description uplink
+set apply-groups GG
+set security policies from-zone trust to-zone untrust policy PP match source-address any
+set security policies from-zone trust to-zone untrust policy PP match destination-address any
+set security policies from-zone trust to-zone untrust policy PP match application any
+set security policies from-zone trust to-zone untrust policy PP then permit
+`;
+const renamedTo = (names) => Object.entries(names).reduce((text, [from, to]) => text.replace(new RegExp(`(?<![\\w-])${from}(?![\\w-])`, 'g'), to), NAMED_SWITCHED);
+const withoutKeys = (model) => JSON.stringify(model, (name, value) => (name === 'key' || name === 'tieKey' ? undefined : typeof value === 'bigint' ? String(value) : value));
+
+test('VLANs named like keywords are read like any other', () => {
+  for (const [at, users] of NAMES.entries()) {
+    const guest = NAMES[(at + 1) % NAMES.length];
+    // Only the VLAN names change, at the places where a name stands.
+    const text = NAMED_SWITCHED.replace(/^(set vlans |.*vlan members )(users|guest)\b/gm, (all, head, name) => head + (name === 'users' ? users : guest));
+    assert.deepEqual(read(text), read(NAMED_SWITCHED), `${users}, ${guest}`);
+  }
+});
+
+test('filters, groups and policies named like keywords change only the names', () => {
+  for (const name of NAMES) {
+    for (const [placeholder, label] of [['FF', 'filter'], ['GG', 'group'], ['PP', 'policy']]) {
+      const expected = withoutKeys(read(NAMED_SWITCHED)).replaceAll(placeholder, name);
+      assert.equal(withoutKeys(read(renamedTo({ [placeholder]: name }))), expected, `${label} ${name}`);
+    }
+  }
+});
+
+test('a group that nothing applies says nothing', () => {
+  const leased = `${SWITCHED}set interfaces ge-0/0/4 unit 0 family inet dhcp\n`;
+  const unused = `set groups unused routing-options forwarding-table export NOPE
+set groups unused routing-options static route 0.0.0.0/0 metric 7
+set groups unused system services dhcp-local-server group g interface ge-0/0/1.0
+set policy-options policy-statement NOPE then reject
+`;
+  const plain = read(`${leased}set policy-options policy-statement NOPE then reject\n`);
+  const grouped = read(leased + unused);
+  assert.deepEqual(grouped.notUnderstood, plain.notUnderstood);
+  assert.equal(grouped.tieKey, plain.tieKey);
+  assert.equal(grouped.learnsRoutes.key, plain.learnsRoutes.key);
+  assert.deepEqual(grouped.links.map((link) => link.attachment), plain.links.map((link) => link.attachment));
+});
+
+test('only the forwarding table of the main table and of the chosen instance counts', () => {
+  const other = `${SWITCHED}set routing-instances other instance-type virtual-router
+set routing-instances other routing-options forwarding-table export NOPE
+set policy-options policy-statement NOPE then reject
+`;
+  assert.deepEqual(read(other).notUnderstood.filter((each) => each.scope === 'routes'), []);
+});
+
+test('an unknown word at the top level is not shown', () => {
+  const SECRET = 'markersecret';
+  const curly = 'interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } }\nsecurity { zones { security-zone trust { interfaces { ge-0/0/1.0; } } } }\n';
+  for (const [base, added] of [[BASE, `set ${SECRET} foo`], [BASE, `deactivate ${SECRET} foo`], [curly, `${SECRET};`], [curly, `${SECRET} { foo; }`]]) {
+    const firewall = read(`${base}${added}\n`);
+    const line = base.split('\n').length;
+    assert.equal(printed(`${base}${added}\n`).includes(SECRET), false, added);
+    assert.ok(firewall.notUnderstood.some((each) => each.line === line && /^(deactivate )?a top-level statement that is not known$/.test(each.text)), added);
+  }
+  for (const text of [`set ${SECRET} foo\n`, `${SECRET};\n`, `${SECRET} {\n`, `${SECRET}\n`, `set ${SECRET} "foo\n`, `delete ${SECRET}\n`]) {
+    assert.throws(() => read(text), (error) => !error.message.includes(SECRET), text);
+  }
+});
