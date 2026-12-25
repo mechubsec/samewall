@@ -313,7 +313,7 @@ set interfaces ge-0/0/2 unit 0 family inet dhcp
 set protocols ospf area 0 interface ge-0/0/1.0
 `);
   assert.deepEqual(firewall.routes.map((route) => [route.out, route.nextHop, route.preference]), [['drop', null, 5], ['ge-0/0/0.0', '203.0.113.1', 7]]);
-  assert.deepEqual(firewall.learnsRoutes, { yes: true, why: 'DHCP or a negotiated address, OSPF' });
+  assert.deepEqual({ yes: firewall.learnsRoutes.yes, why: firewall.learnsRoutes.why }, { yes: true, why: 'DHCP or a negotiated address, OSPF' });
   assert.equal(firewall.links.find((link) => link.name === 'ge-0/0/2.0').dynamicAddress, true);
 });
 
@@ -855,4 +855,34 @@ ${policy('n', 'match source-address any destination-address web application any'
   assert.equal(listed('set groups g system name-server 192.0.2.53\nset apply-groups g\n'), true);
   assert.equal(listed(''), false);
   assert.equal(small('set system name-server 192.0.2.53\n').notCompared.some((each) => each.what.startsWith('name resolution')), false);
+});
+
+test('learned routes have a key over everything that decides what is learned', () => {
+  const base = `set protocols bgp group g type external
+set protocols bgp group g import in
+set protocols bgp group g neighbor 203.0.113.1 peer-as 65001
+set protocols ospf area 0.0.0.0 interface ge-0/0/1.0
+set policy-options policy-statement in term a from prefix-list p
+set policy-options policy-statement in term a then accept
+set policy-options prefix-list p 10.9.0.0/16
+set routing-options autonomous-system 65000
+`;
+  const key = (text) => small(text).learnsRoutes.key;
+  const first = key(base);
+  assert.ok(first.startsWith('srx:'));
+  for (const [from, to] of [['then accept', 'then reject'], ['10.9.0.0/16', '10.8.0.0/16'], ['neighbor 203.0.113.1', 'neighbor 203.0.113.3'],
+    ['area 0.0.0.0', 'area 0.0.0.1'], ['autonomous-system 65000', 'autonomous-system 65009']]) {
+    assert.notEqual(key(base.replace(from, to)), first, to);
+  }
+  const irrelevant = `set protocols bgp group g description upstream
+set protocols bgp traceoptions flag all
+set routing-options static route 10.5.0.0/16 next-hop 203.0.113.1
+set security address-book global address other 10.0.7.0/24
+`;
+  assert.equal(key(base + irrelevant), first);
+  const grouped = base.replace('set protocols bgp group g import in\n', 'set groups x protocols bgp group g import in\nset apply-groups x\n');
+  assert.equal(key(grouped), first);
+  const lan = 'set interfaces ge-0/0/2 unit 0 family inet dhcp';
+  assert.notEqual(key(`${lan}\n`), key(`${lan} metric 5\n`));
+  assert.deepEqual(small('set routing-options static route 10.5.0.0/16 next-hop 203.0.113.1\n').learnsRoutes, { yes: false, why: '', key: '' });
 });

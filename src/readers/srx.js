@@ -1251,6 +1251,29 @@ function keyed(statements) {
   return statements.filter((each) => each.tokens[0] !== 'version' && each.tokens[1] !== 'host-name' && !(whole && isBookkeeping(each)));
 }
 
+/**
+ * The statements that decide which routes are learned in an instance. Where routes pass between instances, every
+ * instance counts. A group that was not applied in full could hold any of them, so then all groups count too.
+ */
+function learningStatements(defining, instance) {
+  const shared = defining.some(({ tokens }) => tokens.some((word) => LEAKS.has(word) || word === 'vrf-import' || word === 'vrf-target'));
+  // An apply-path fills a prefix list from anywhere in the config.
+  if (defining.some(({ tokens }) => tokens[0] === 'policy-options' && tokens.includes('apply-path'))) return defining;
+  return defining.filter(({ tokens }) => {
+    if (tokens[0] === 'groups' || isDirective(tokens)) return true;
+    if (tokens.includes('description') || tokens.includes('traceoptions')) return false;
+    const [top, name] = tokens;
+    const own = top === 'routing-instances' ? tokens.slice(2) : tokens;
+    if (own[0] === 'routing-options' && (own[1] === 'static' || (own[1] === 'rib' && own[3] === 'static'))) return false;
+    if (top === 'routing-instances') return (shared || name === instance) && own[0] !== 'interface';
+    if (top === 'interfaces') return tokens.some((word) => NEGOTIATED.has(word) || word === 'pppoe-options');
+    // Without these an interface takes no part in a protocol.
+    if (top === 'security') return tokens.includes('host-inbound-traffic');
+    if (top === 'protocols') return shared || instance === 'default';
+    return top === 'routing-options' || top === 'policy-options';
+  });
+}
+
 /** Keys that are equal on two sides only if the statement, its rule and every definition are the same text. */
 function unreadMaker(definitionText) {
   const definitions = hash(definitionText);
@@ -1897,7 +1920,8 @@ export function readSrx(text, { context } = {}) {
   }
 
   const dynamic = [...new Set(model.dynamic)];
-  if (dynamic.length) firewall.learnsRoutes = { yes: true, why: dynamic.join(', ') };
+  const learnedKey = dynamic.length ? `srx:${hash(canonical(learningStatements(defining, instance)))}` : '';
+  firewall.learnsRoutes = { yes: dynamic.length > 0, why: dynamic.join(', '), key: learnedKey };
   if (model.steering.length) {
     firewall.steersTraffic = {
       yes: true, why: 'filter-based or application-based forwarding', lines: model.steering.map((each) => each.line),
