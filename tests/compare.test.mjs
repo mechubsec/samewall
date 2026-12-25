@@ -565,3 +565,35 @@ test('routes learned on both sides are one assumption unless the keys are equal,
   assert.deepEqual(compare(none, none).assumptions, ['both firewalls learn the same routes']);
   assert.ok(!compare(learns('srx:a'), {}).assumptions.length);
 });
+
+test('a NAT rule that maps a range one to one says the range it maps to, not one address', () => {
+  const rules = [rule('in', { in: ['wan'] })];
+  const mapped = (to) => ({ rules, dnat: [dnatRule('pub', to, {
+    match: match({ destinationView: 'original', destination: addresses('198.51.100.0/24') }),
+    map: [{ low: ip('198.51.100.0'), high: ip('198.51.100.255'), toLow: ip(to) }],
+  })] });
+  const [line] = ipv4(compare(mapped('10.1.10.0'), mapped('10.1.20.0'))).filter((each) => each.cause === 'destination-nat');
+  assert.match(line.left.result, /destination becomes 10\.1\.10\.0\/24, one for one$/);
+  assert.match(line.right.result, /destination becomes 10\.1\.20\.0\/24, one for one$/);
+  assert.match(line.text, /before, .*10\.1\.10\.0\/24, one for one; now, /);
+});
+
+test('an unsure item names each side\'s deciding rules, also those the traffic falls through to', () => {
+  const app = web({ destination: { ranges: [], conditions: [condition('app:crm')], negated: false } }, { name: 'app' });
+  const report = compare({ rules: [web()] }, { rules: [app, web({}, { name: 'rest', action: 'drop' })] });
+  const [line] = report.unsure.filter((each) => each.ipVersion === 4);
+  assert.deepEqual(line.right.ruleIndexes, [0, 1]);
+  assert.equal(line.right.rule, 'app');
+});
+
+test('a cut list says so for the list that was cut, and truncated is only about shortened values', () => {
+  const rules = Array.from({ length: 600 }, (_, i) => rule(`c${i}`, {
+    in: ['lan'], out: ['wan'], match: match({ services: tcp(1000 + 2 * i), destination: { ranges: [], conditions: [condition(`app:x${i}`)], negated: false } }),
+  }));
+  const report = compare({ rules: [web(), ...rules] }, { rules: [] });
+  assert.equal(report.cut, true);
+  assert.ok(report.unsure.length >= 500);
+  assert.match(report.headline, /: 1 difference, and at least \d+ things the configs cannot settle\.$/);
+  assert.deepEqual(report.unsure.filter((each) => each.truncated), []);
+  assert.equal(compare({}, {}).cut, false);
+});
