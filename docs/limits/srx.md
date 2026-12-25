@@ -10,6 +10,7 @@ What the reader does not judge, or judges on weaker evidence. None of it has bee
 - Policy-based VPN (`then permit tunnel`), firewall authentication, `uac-policy` and any application service that is not an inspection profile.
 - Destination NAT to a pool of several addresses, NAT64 and NPTv6, static NAT that does not map one to one, and a pool in another routing instance.
 - A packet that a more specific NAT rule set covers but none of its rules match: whether a less specific rule set is then tried is a condition.
+- Forwarding table filters (`forwarding-options family ... filter`), and APBR in any form: the egress is unknown.
 - Firewall filters on transit interfaces. Each is an unread rule; a filter that redirects (`routing-instance`, `next-ip`) also makes the egress unknown.
 - IPv6 when `security forwarding-options family inet6 mode` is not set. The default differs between platforms.
 - `source-address-excluded` or `destination-address-excluded` with addresses of one IP version only, when IPv6 is forwarded.
@@ -18,6 +19,8 @@ What the reader does not judge, or judges on weaker evidence. None of it has bee
 
 ## Assumptions
 
+- An IPsec tunnel with a traffic selector is taken to be up, so the route to its `remote-ip` exists. A selector for
+  0.0.0.0/0 or ::/0 is not understood.
 - The predefined application table is `junos-defaults` as read from Junos 23.4R2. Other releases can differ.
 - An ALG (`application-protocol`) does not change which first packets match. The sessions it opens later (FTP data, SIP media)
   belong to the first one and are not compared, and a custom application with a different ALG setting is not told apart.

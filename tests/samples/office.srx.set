@@ -19,7 +19,7 @@ set security zones security-zone vpn interfaces st0.0
 set security address-book global address kiosk 10.1.10.200/32
 set security address-book global address users 10.1.10.0/24
 set security address-book global address users-v6 2001:db8:1:10::/64
-set security address-book global address servers 10.1.20.0/24
+set security address-book global address servers 10.1.20.16/28
 set security address-book global address guests 10.1.30.0/24
 set security address-book global address app 10.1.20.10/32
 set security address-book global address files 10.1.20.20/32

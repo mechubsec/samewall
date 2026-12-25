@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import { readSrx } from '../../src/readers/srx.js';
 import { sharedAppName } from '../../src/app-names.js';
 import { ANY4, ANY6, ReaderError, checkModel } from '../../src/model.js';
-import { formatRange } from '../../src/ip.js';
+import { formatRange, parseIp } from '../../src/ip.js';
+import { outcomeOf } from '../../src/oracle.js';
 
 const sample = (name) => fs.readFileSync(new URL(`../samples/${name}`, import.meta.url), 'utf8');
 const read = (text, options) => checkModel(readSrx(text, options));
@@ -43,7 +44,7 @@ const OFFICE = [
   ['trust to guest/block-kiosk', '10.1.10.200', 'any4', 'any', 'drop'],
   ['trust to vpn/block-kiosk', '10.1.10.200', 'any4', 'any', 'drop'],
   ['trust to vpn/users-hq', '10.1.10.0/24', '10.9.0.0/16', 'any', 'permit'],
-  ['dmz to untrust/servers-updates', '10.1.20.0/24', '198.51.100.0/24', '6/443-443', 'permit'],
+  ['dmz to untrust/servers-updates', '10.1.20.16/28', '198.51.100.0/24', '6/443-443', 'permit'],
   ['guest to untrust/guest-web', '10.1.30.0/24', 'any4', '6/80-80 6/443-443 6/53-53 17/53-53', 'permit'],
   ['untrust to dmz/web-in', 'any4', '10.1.20.10', '6/443-443', 'permit'],
   ['untrust to dmz/admin-in', '198.51.100.128/26', '10.1.20.10', '6/22-22', 'permit'],
@@ -262,7 +263,7 @@ set security nat source rule-set by-port rule skip then source-nat off
 `);
   assert.deepEqual(firewall.snat.map((rule) => [rule.name, rule.to.kind, rule.to.ranges.map(formatRange).join(), rule.match.destinationView]), [
     ['by-port/skip', 'none', '', 'translated'], ['by-zone/all', 'pool', '203.0.113.4/31', 'translated']]);
-  assert.deepEqual(firewall.snat[1].match.conditions.map(([each]) => each.key), ['srx:nat-fallthrough:by-zone']);
+  assert.match(firewall.snat[1].match.conditions[0][0].key, /^srx:nat-fallthrough:srx:/);
   assert.deepEqual(firewall.notCompared.map((each) => each.what.slice(0, 31)), ['proxy ARP: NAT uses 203.0.113.4']);
 });
 
@@ -343,4 +344,163 @@ test('what is not compared is named', () => {
   const firewall = small(`set security zones security-zone trust host-inbound-traffic system-services ssh
 ${policy('p', 'then permit application-services idp-policy strict')}${policy('q', 'then log session-init')}`);
   assert.deepEqual(firewall.notCompared.map((each) => each.what).sort(), ['inspection profiles on rule trust to untrust/p', 'logging', 'traffic to the firewall itself (host-inbound-traffic)']);
+});
+
+// ---------------------------------------------------------------- packets
+
+const office = read(sample('office.srx.set'));
+const ids = new Map(office.links.map((link, id) => [link.name, id]));
+const PORTS = { outside: 'ge-0/0/0.0', users: 'ge-0/0/1.0', servers: 'ge-0/0/2.0', guest: 'ge-0/0/3.0', vpn: 'st0.0' };
+const send = (from, source, destination, protocol, destinationPort) => outcomeOf(office, 'left', ids, {
+  ingress: ids.get(PORTS[from]), egress: 0, family: parseIp(source).family, protocol, source: parseIp(source).value, sourcePort: protocol === 1 ? 0 : 40000,
+  destination: parseIp(destination).value, destinationPort, conditions: new Map(),
+});
+const verdict = (...packet) => {
+  const { outcome, rule } = send(...packet);
+  return [outcome.kind, rule?.split('/')[1] ?? null];
+};
+
+// Per rule: a packet it decides, and a near miss that must not be decided the same way.
+const PACKETS = [
+  ['block-kiosk', ['users', '10.1.10.200', '198.51.100.7', 6, 80], ['drop', 'block-kiosk'], ['users', '10.1.10.201', '198.51.100.7', 6, 80], ['forward', 'users-web']],
+  ['users-web', ['users', '10.1.10.5', '192.0.2.9', 17, 443], ['forward', 'users-web'], ['users', '10.1.10.5', '192.0.2.9', 17, 80], ['drop', null]],
+  ['users-dns-ntp', ['users', '10.1.10.5', '192.0.2.9', 6, 53], ['forward', 'users-dns-ntp'], ['users', '10.1.10.5', '192.0.2.9', 6, 123], ['drop', null]],
+  ['users-ping', ['users', '10.1.10.5', '192.0.2.9', 1, 8 * 256], ['forward', 'users-ping'], ['users', '10.1.10.5', '192.0.2.9', 1, 13 * 256], ['drop', null]],
+  ['users-app', ['users', '10.1.10.5', '10.1.20.10', 6, 22], ['forward', 'users-app'], ['users', '10.1.10.5', '10.1.20.11', 6, 22], ['drop', null]],
+  ['users-files', ['users', '10.1.10.5', '10.1.20.20', 6, 445], ['forward', 'users-files'], ['users', '10.1.10.5', '10.1.20.20', 6, 139], ['drop', null]],
+  ['users-hq', ['users', '10.1.10.5', '10.9.1.1', 17, 9999], ['forward', 'users-hq'], ['users', '10.1.11.5', '10.9.1.1', 17, 9999], ['drop', null]],
+  ['users-v6-web', ['users', '2001:db8:1:10::5', '2001:db8:99::1', 6, 443], ['forward', 'users-v6-web'], ['users', '2001:db8:1:10::5', '2001:db8:99::1', 6, 80], ['drop', null]],
+  ['servers-updates', ['servers', '10.1.20.20', '198.51.100.7', 6, 443], ['forward', 'servers-updates'], ['servers', '10.1.20.10', '198.51.100.7', 6, 443], ['drop', null]],
+  ['guest-web', ['guest', '10.1.30.5', '192.0.2.9', 17, 53], ['forward', 'guest-web'], ['guest', '10.1.30.5', '10.1.10.5', 17, 53], ['drop', null]],
+  ['web-in', ['outside', '192.0.2.9', '203.0.113.3', 6, 443], ['forward', 'web-in'], ['outside', '192.0.2.9', '203.0.113.3', 6, 80], ['same-link', null]],
+  ['admin-in', ['outside', '198.51.100.130', '203.0.113.3', 6, 8443], ['forward', 'admin-in'], ['outside', '198.51.100.1', '203.0.113.3', 6, 8443], ['drop', null]],
+  ['partner-ssh', ['outside', '198.51.100.130', '203.0.113.4', 6, 22], ['forward', 'partner-ssh'], ['outside', '198.51.100.130', '203.0.113.4', 6, 23], ['drop', null]],
+  ['hq-app', ['vpn', '10.9.1.1', '10.1.20.10', 6, 443], ['forward', 'hq-app'], ['vpn', '10.9.1.1', '10.1.20.10', 6, 22], ['drop', null]],
+  ['hq-rdp', ['vpn', '10.9.5.1', '10.1.10.80', 6, 3389], ['forward', 'hq-rdp'], ['vpn', '10.9.5.1', '10.1.10.81', 6, 3389], ['drop', null]],
+];
+
+test('office packets: each rule is hit, and a near miss is not', () => {
+  assert.equal(PACKETS.length, 15);
+  for (const [name, hit, expected, miss, otherwise] of PACKETS) {
+    assert.deepEqual(verdict(...hit), expected, `${name} hit`);
+    assert.deepEqual(verdict(...miss), otherwise, `${name} miss`);
+  }
+});
+
+test('office packets: an outside packet straight to a private server address is dropped', () => {
+  assert.deepEqual(verdict('outside', '192.0.2.9', '10.1.20.10', 6, 443), ['drop', 'web-in (untranslated destination)']);
+  assert.deepEqual(verdict('outside', '198.51.100.130', '10.1.20.20', 6, 22), ['drop', 'partner-ssh (untranslated destination)']);
+});
+
+// ---------------------------------------------------------------- review, fix round 1
+
+test('source NAT rule sets rank by destination context first, then source', () => {
+  const contexts = [['interface', 'ge-0/0/1.0', 'ge-0/0/0.0'], ['zone', 'trust', 'untrust'], ['routing-instance', 'default', 'default']];
+  const sets = contexts.flatMap(([fromType, from]) => contexts.map(([toType, , to]) => ({ fromType, from, toType, to })));
+  const text = [...sets].reverse().map(({ fromType, from, toType, to }) => {
+    const set = `set security nat source rule-set ${fromType}.${toType}`;
+    return `${set} from ${fromType} ${from}\n${set} to ${toType} ${to}\n${set} rule r match source-address 0.0.0.0/0\n${set} rule r then source-nat off\n`;
+  }).join('');
+  const order = [...new Set(small(text).snat.map((rule) => rule.name.split('/')[0]))];
+  assert.deepEqual(order, [
+    'interface.interface', 'zone.interface', 'routing-instance.interface',
+    'interface.zone', 'zone.zone', 'routing-instance.zone',
+    'interface.routing-instance', 'zone.routing-instance', 'routing-instance.routing-instance']);
+});
+
+test('every form of APBR steers traffic, and its key changes with what it refers to', () => {
+  const apbr = (target) => `set security advance-policy-based-routing profile p rule r then routing-instance ${target}
+set security advance-policy-based-routing from-zone trust policy a match source-address any destination-address any application any
+set security advance-policy-based-routing from-zone trust policy a then application-services advance-policy-based-routing-profile p
+`;
+  assert.equal(small(apbr('isp2')).steersTraffic.yes, true);
+  assert.notEqual(small(apbr('isp2')).steersTraffic.key, small(apbr('isp3')).steersTraffic.key);
+  assert.equal(small(policy('p', 'then permit application-services advance-policy-based-routing-profile x')).steersTraffic.yes, true);
+});
+
+test('a forwarding table filter is not understood and steers traffic', () => {
+  for (const head of ['set forwarding-options', 'set routing-instances blue forwarding-options']) {
+    const firewall = small(`${head} family inet filter input X\nset firewall family inet filter X term a then discard\n`);
+    assert.deepEqual(firewall.notUnderstood.map((each) => each.scope), ['policy'], head);
+    assert.equal(firewall.steersTraffic.yes, true, head);
+  }
+});
+
+test('a traffic selector is a route into its tunnel', () => {
+  const vpn = (remote) => `set interfaces st0 unit 0 family inet
+set security zones security-zone vpn interfaces st0.0
+set security ipsec vpn v bind-interface st0.0
+set security ipsec vpn v traffic-selector t local-ip 10.0.1.0/24
+set security ipsec vpn v traffic-selector t remote-ip ${remote}
+`;
+  assert.deepEqual(small(vpn('10.9.0.0/16')).routes.map((route) => [formatRange({ family: 4, low: route.prefix.value, high: route.prefix.value }), route.prefix.length, route.out, route.nextHop, route.preference]),
+    [['10.9.0.0', 16, 'st0.0', null, 5]]);
+  const everything = small(vpn('0.0.0.0/0'));
+  assert.deepEqual([everything.routes, everything.notUnderstood.map((each) => each.scope)], [[], ['routes']]);
+});
+
+test('members of an address set are looked up in the set own book', () => {
+  const rule = only(`set security address-book global address web 10.9.9.10/32
+set security address-book global address-set G address web
+set security address-book B address web 10.9.9.20/32
+set security address-book B attach zone untrust
+${policy('p', '', 'source-address lan destination-address G application any')}`);
+  assert.equal(ranges(rule.match.destination), '10.9.9.10');
+});
+
+test('the same statement in another place is another question', () => {
+  const curly = (first) => {
+    const body = (name, grouped) => `policy ${name} { ${grouped ? 'apply-groups G; ' : ''}match { source-address any; destination-address any; application any; } then { permit; } }`;
+    return `interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } }
+security { zones { security-zone trust { interfaces { ge-0/0/1.0; } } }
+ policies { from-zone trust to-zone trust { ${body('a', first === 'a')} ${body('b', first === 'b')} } } }`;
+  };
+  const key = (text) => read(text).notUnderstood[0].key;
+  assert.notEqual(key(curly('a')), key(curly('b')));
+});
+
+test('NAT fall-through is a condition only where both rule sets reach, keyed by both', () => {
+  const nat = (match) => `set interfaces ge-0/0/2 unit 0 family inet address 10.0.2.1/24
+set security zones security-zone trust interfaces ge-0/0/2.0
+set security nat source rule-set wide from zone trust
+set security nat source rule-set wide to zone untrust
+set security nat source rule-set wide rule all match source-address 0.0.0.0/0
+set security nat source rule-set wide rule all then source-nat interface
+set security nat source rule-set narrow from interface ge-0/0/1.0
+set security nat source rule-set narrow to zone untrust
+set security nat source rule-set narrow rule skip match destination-address ${match}
+set security nat source rule-set narrow rule skip then source-nat off
+`;
+  const wide = (match) => small(nat(match)).snat.filter((rule) => rule.name.startsWith('wide/'));
+  assert.deepEqual(wide('192.0.2.0/24').map((rule) => [rule.in.join(), rule.match.conditions.length]), [['ge-0/0/2.0', 0], ['ge-0/0/1.0', 1]]);
+  const key = (match) => wide(match)[1].match.conditions[0][0].key;
+  assert.notEqual(key('192.0.2.0/24'), key('198.51.100.0/24'));
+});
+
+test('minor review findings', () => {
+  // junos-host next to a real zone does not remove the rule.
+  assert.deepEqual(rulesOf(small('set security policies global policy g match source-address any destination-address any application any to-zone [ junos-host untrust ]\nset security policies global policy g then deny\n')).map((rule) => rule.name), ['global/g']);
+  // Edit commands are not a config.
+  assert.throws(() => small('delete security policies\n'), ReaderError);
+  // What Junos would not commit still keeps the rule in the key.
+  const ghost = (action) => small(`set security policies from-zone ghost to-zone trust policy p match source-address any destination-address any application any\nset security policies from-zone ghost to-zone trust policy p then ${action}\n`).notUnderstood[0].key;
+  assert.notEqual(ghost('permit'), ghost('deny'));
+  const loop = only(`set security address-book global address-set A address-set B
+set security address-book global address-set B address-set A
+${policy('p', '', 'source-address A destination-address any application any')}`);
+  assert.ok(loop.unread.length > 0);
+  // A policy may be called what the drop rule would be called.
+  assert.doesNotThrow(() => small(`${policy('p', 'then permit destination-address drop-untranslated')}${policy('"p (untranslated destination)"')}`));
+  for (const text of ['set security flow advanced-options drop-matching-link-local-address', 'set security softwires map-e x confidentiality',
+    'set services web-proxy secure-proxy p', 'set event-options policy p then change-configuration commands x', 'set interfaces ge-0/0/1 unit 0 family inet targeted-broadcast forward-only']) {
+    assert.ok(small(`${text}\n`).notUnderstood.length > 0, text);
+  }
+  assert.deepEqual(small('set security alg sip disable\n').notCompared.map((each) => each.what), ['ALG settings']);
+  const category = (site) => only(`set security content-security custom-objects url-pattern L value ${site}\n${policy('p', 'match url-category C')}`).match.conditions[0][0].key;
+  assert.notEqual(category('a.example'), category('b.example'));
+});
+
+test('a schedule says that the clock is not compared', () => {
+  const firewall = small(`set system time-zone Europe/Oslo\nset schedulers scheduler s daily all-day\n${policy('p', 'scheduler-name s')}`);
+  assert.deepEqual(firewall.notCompared, [{ what: 'the clock and time zone, which decide when schedules apply', lines: [6] }]);
 });
