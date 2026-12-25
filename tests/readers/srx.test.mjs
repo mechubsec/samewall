@@ -112,7 +112,7 @@ ${policy('apps', '', 'source-address any destination-address any application any
   const settled = rulesOf(firewall).slice(-3);
   assert.deepEqual(settled.map((rule) => rule.name), ['trust to untrust/web', 'trust to untrust/apps', 'global/everyone']);
   assert.equal(rulesOf(firewall).length, 15);
-  assert.deepEqual(settled[1].match.conditions, [[{ key: 'app:https', label: 'application https', shared: true, assumption: true, lines: [8, 9] }]]);
+  assert.deepEqual(settled[1].match.conditions, [[{ key: 'app:https', label: 'application https', shared: true, assumption: true, real: true, lines: [8, 9] }]]);
   const zoned = ['ge-0/0/0.0', 'ge-0/0/1.0'];
   assert.deepEqual(settled[2].in.slice().sort(), zoned);
   assert.deepEqual(firewall.stages[0].otherwise.map((each) => [each.in === 'any' ? 'any' : each.in.slice().sort(), each.action]), [[zoned, 'permit'], ['any', 'drop']]);
@@ -975,4 +975,19 @@ test('a link says which IP versions it takes', () => {
   assert.deepEqual(carries('set security zones security-zone trust interfaces st0.0\n', 'st0.0'), { 4: false, 6: false });
   // A group that was not applied could have given the family.
   assert.deepEqual(carries('set apply-groups nowhere\n'), { 4: true, 6: null });
+});
+
+test('only conditions that split traffic independently are marked real', () => {
+  const text = `set security address-book global address web dns-name www.example.com
+set schedulers scheduler work daily start-time 08:00 stop-time 17:00
+set schedulers scheduler once start-date 2026-12-31.08:00 stop-date 2026-12-31.17:00
+${policy('d', '', 'source-address lan destination-address web application any dynamic-application junos:SSH')}${policy('g', '', 'source-address any destination-address any application any dynamic-application junos:web')}${policy('u', '', 'source-address any destination-address any application any source-identity [ alice authenticated-user ]')}${policy('w', 'scheduler-name work')}${policy('o', 'scheduler-name once')}`;
+  const found = new Map();
+  for (const rule of rulesOf(small(text))) {
+    for (const each of [...rule.match.destination.conditions, ...rule.match.conditions.flat()]) found.set(each.key.replace(/:once=.*/, ':once'), Boolean(each.real));
+  }
+  const real = [...found].filter(([, is]) => is).map(([key]) => key).sort();
+  assert.deepEqual(real, ['app:ssh', 'fqdn:www.example.com', 'schedule:daily=08:00-17:00', 'srx:user:alice']);
+  assert.deepEqual([...found].filter(([, is]) => !is).map(([key]) => key.replace(/srx:policy order \d/, 'order')).filter((key) => key !== 'order').sort(),
+    ['schedule:once', 'srx:app:junos:web', 'srx:user:authenticated-user']);
 });

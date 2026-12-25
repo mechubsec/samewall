@@ -899,7 +899,7 @@ function scheduleCondition(state, name, body, lines) {
   const form = scheduleForm(body);
   if (form === '') return null;
   // Clocks and time zones may differ between two firewalls, so sharing across vendors is an assumption.
-  if (form !== null) return condition(`schedule:${form}`, `schedule ${name}`, lines, { assumption: true });
+  if (form !== null) return condition(`schedule:${form}`, `schedule ${name}`, lines, { assumption: true, ...(!form.startsWith('once=') && REAL) });
   return condition(`srx:schedule:${state.model.timeZone} ${[...body].sort().join('; ')}`, `schedule ${name}`, lines);
 }
 
@@ -1300,6 +1300,11 @@ function unreadMaker(definitionText) {
   return ({ line, text }, place = text) => ({ line, text, shared: true, key: `srx:${hash(`${definitions}\n${place}`)}` });
 }
 
+/** Marks a condition that is true for some traffic and false for other, whatever the other conditions are. */
+const REAL = { real: true };
+// These divide all users between them, so none is independent of the others.
+const USER_CLASSES = new Set(['authenticated-user', 'unauthenticated-user', 'unknown-user']);
+
 const condition = (key, label, lines, extra) => ({ key, label, shared: true, assumption: false, lines, ...extra });
 
 /** Look a name up in the books, the nearest first, and add what it stands for to `into`. */
@@ -1307,7 +1312,7 @@ function resolveAddress(state, books, name, into, lines, seen = new Set()) {
   if (name === 'any') return void into.ranges.push(ANY4, ANY6);
   if (name === 'any-ipv4') return void into.ranges.push(ANY4);
   if (name === 'any-ipv6') return void into.ranges.push(ANY6);
-  if (state.model.feeds.has(name)) return void into.conditions.push(condition(`srx:feed:${name}:${state.feedDefinitions}`, `address feed ${name}`, lines));
+  if (state.model.feeds.has(name)) return void into.conditions.push(condition(`srx:feed:${name}:${state.feedDefinitions}`, `address feed ${name}`, lines, REAL));
   const book = books.find((each) => each.addresses.has(name) || each.sets.has(name));
   if (!book) return void into.problems.push({ line: lines[0], text: `address ${name} is not defined` });
   if (seen.has(name)) return void into.problems.push({ line: lines[0], text: `address set ${name} contains itself` });
@@ -1323,7 +1328,7 @@ function resolveAddress(state, books, name, into, lines, seen = new Set()) {
   const address = book.addresses.get(name);
   into.problems.push(...address.broken);
   if (address.type === 'range') into.ranges.push(address.range);
-  else if (address.type === 'fqdn' && (state.usesDnsNames = true)) into.conditions.push(condition(`fqdn:${address.fqdn}`, `FQDN ${address.fqdn}`, lines, { assumption: true }));
+  else if (address.type === 'fqdn' && (state.usesDnsNames = true)) into.conditions.push(condition(`fqdn:${address.fqdn}`, `FQDN ${address.fqdn}`, lines, { assumption: true, ...REAL }));
   else if (address.type === 'wildcard') into.conditions.push(condition(`srx:wildcard:${address.wildcard}`, `wildcard address ${address.wildcard}`, lines));
   else if (!address.broken.length) into.problems.push({ line: lines[0], text: `address ${name} has no value` });
 }
@@ -1349,7 +1354,7 @@ function resolveApplication(model, name, into, line, seen = new Set()) {
   const app = model.applications.get(name);
   if (!app) {
     for (const each of PREDEFINED.get(name) ?? []) {
-      if (each.rpc) into.conditions.push(condition(`srx:rpc:${each.protocol} ${each.rpc}`, `application ${name}`, [line]));
+      if (each.rpc) into.conditions.push(condition(`srx:rpc:${each.protocol} ${each.rpc}`, `application ${name}`, [line], REAL));
       else into.terms.push(each);
     }
     if (PREDEFINED.has(name)) return;
@@ -1391,9 +1396,11 @@ function checkZones(state, zones, line, scope) {
 
 function dynamicCondition(state, name, lines) {
   const shared = sharedAppName('srx', name);
-  if (shared) return condition(`app:${shared}`, `application ${shared}`, lines, { assumption: true });
+  // Junos writes applications in capitals; a lower-case name is a group, which overlaps the applications in it.
+  const real = /^junos:[A-Z0-9-]+$/.test(name) && REAL;
+  if (shared) return condition(`app:${shared}`, `application ${shared}`, lines, { assumption: true, ...real });
   // A name without "junos:" is the config's own signature, so its definition is part of what it means.
-  return condition(`srx:app:${name}${name.startsWith('junos:') ? '' : `:${state.signatureDefinitions}`}`, `application ${name}`, lines);
+  return condition(`srx:app:${name}${name.startsWith('junos:') ? '' : `:${state.signatureDefinitions}`}`, `application ${name}`, lines, real || {});
 }
 
 /** One policy as one rule, plus a drop rule in front when it refuses translated or untranslated packets. */
@@ -1434,8 +1441,8 @@ function policyRules(state, name, raw, from, to) {
     const values = [...(criteria.get(field) ?? [])];
     if (values.length && !values.includes('any')) conditions.push(values.map(make));
   };
-  listed('url-category', (each) => condition(`srx:url-category:${each}:${state.categoryDefinitions}`, `URL category ${each}`, lines));
-  listed('source-identity', (each) => condition(`srx:user:${each}`, `user ${each}`, lines));
+  listed('url-category', (each) => condition(`srx:url-category:${each}:${state.categoryDefinitions}`, `URL category ${each}`, lines, REAL));
+  listed('source-identity', (each) => condition(`srx:user:${each}`, `user ${each}`, lines, USER_CLASSES.has(each) ? {} : REAL));
   listed('source-end-user-profile', (each) => condition(`srx:device-profile:${each}:${state.profileDefinitions}`, `end user profile ${each}`, lines));
   if (raw.scheduler !== null) {
     const body = model.schedulers.get(raw.scheduler);
