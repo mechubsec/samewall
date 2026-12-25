@@ -81,7 +81,7 @@ const asa = (outbound, inbound = ['access-list IN extended permit ip any any']) 
 const OUT = ['access-list OUT extended permit tcp any any eq 80', 'access-list OUT extended permit tcp any any eq 443'];
 
 // Two routing instances, one policy each.
-const srx = (actionB, nameB = 'pb') => {
+const srx = (actionB, policiesB = ['pb']) => {
   const lines = [];
   for (const [i, address] of ['10.0.0.1/24', '10.0.1.1/24', '10.1.0.1/24', '10.1.1.1/24'].entries()) {
     lines.push(`set interfaces ge-0/0/${i} unit 0 family inet address ${address}`, `set security zones security-zone z${i} interfaces ge-0/0/${i}.0`);
@@ -89,26 +89,21 @@ const srx = (actionB, nameB = 'pb') => {
   for (const [instance, a, b] of [['A', 0, 1], ['B', 2, 3]]) {
     lines.push(`set routing-instances ${instance} instance-type virtual-router`, `set routing-instances ${instance} interface ge-0/0/${a}.0`, `set routing-instances ${instance} interface ge-0/0/${b}.0`);
   }
-  for (const [name, a, b, action] of [['pa', 0, 1, 'permit'], [nameB, 2, 3, actionB]]) {
+  for (const [name, a, b, action] of [['pa', 0, 1, 'permit'], ...policiesB.map((each) => [each, 2, 3, actionB])]) {
     const policy = `set security policies from-zone z${a} to-zone z${b} policy ${name}`;
     lines.push(`${policy} match source-address any`, `${policy} match destination-address any`, `${policy} match application any`, `${policy} then ${action}`);
   }
   return lines.join('\n');
 };
 
-// What compare.js will say about the rules of the other routing instance.
-const notCompared = (names) => (data) => {
-  if (data.type !== 'report') return;
-  for (const rule of data.report.left.rules) if (names.some((name) => rule.name.endsWith(name))) rule.compared = false;
-};
-
 for (const [label, inbound] of [['behind an inbound list', undefined], ['alone', []]]) {
-  test(`an outbound ASA list ${label}: the line that was removed is never "same"`, () => {
+  test(`an outbound ASA list ${label}: the line that was removed is "different"`, () => {
     const page = openPage();
     page.compare(asa(OUT, inbound), asa(OUT.slice(0, 1), inbound));
     const outbound = page.bricks().filter((brick) => brick.name.startsWith('OUT'));
     assert.equal(outbound.length, 2);
-    for (const brick of outbound) assert.notEqual(brick.state, 's', brick.name);
+    // Line 2 is the one removed; line 1 is in a later list, so it is not cleared either.
+    assert.deepEqual(outbound.map((brick) => brick.state), ['n', 'd']);
   });
 }
 
@@ -120,7 +115,7 @@ test('a later-stage rule is "same" when the verdict is', () => {
 
 test('a rule that was not compared is not "same", is counted apart and is not quoted', () => {
   const page = openPage();
-  page.compare(srx('permit'), srx('deny'), { context: 'A', tweak: notCompared(['pb']) });
+  page.compare(srx('permit'), srx('deny'), { context: 'A' });
   const [pa, pb] = page.bricks();
   assert.equal(pa.state, 's');
   assert.equal(pb.state, 'x');
@@ -132,13 +127,14 @@ test('a rule that was not compared is not "same", is counted apart and is not qu
 
 test('rules that were not compared fold away when they are the larger part', () => {
   const page = openPage();
-  page.compare(asa(OUT), asa(OUT), { tweak: notCompared(['line 1', 'line 2']) });
-  assert.equal(page.$('wall').children.length, 0);
+  const policies = Array.from({ length: 9 }, (_, i) => `pb${i}`);
+  page.compare(srx('permit', policies), srx('deny', policies), { context: 'A' });
+  assert.deepEqual(page.bricks().map((brick) => brick.state), ['s']);
   assert.equal(page.$('outside').hidden, true);
-  assert.equal(page.$('show-outside').textContent, 'Show 3 rules that were not compared');
+  assert.equal(page.$('show-outside').textContent, 'Show 9 rules that were not compared');
   page.$('show-outside').fire('click');
   assert.equal(page.$('outside').hidden, false);
-  assert.deepEqual(page.bricks('outside').map((brick) => brick.state), ['x', 'x', 'x']);
+  assert.deepEqual(page.bricks('outside').map((brick) => brick.state), Array(9).fill('x'));
 });
 
 test('control and direction characters from a config or report are shown as escapes; tabs and raw values stay', () => {
@@ -193,4 +189,27 @@ test('a cut list of changed lines says "at least", and each worker address is re
   assert.match(page.$('changed').textContent, /and at least 38 more/);
   page.compare(asa(OUT), asa(OUT));
   assert.equal(page.revoked.length, 3); // the example at load, then these two
+});
+
+test('conditions that hold together are joined with "and"', () => {
+  const page = openPage();
+  const tweak = (data) => { if (data.type === 'report') data.report.differences[0].when = ['user a or user b applies', 'feed c does not apply']; };
+  page.compare(asa(OUT), asa(OUT.slice(0, 1)), { tweak });
+  assert.match(page.$('detail').textContent, /user a or user b applies and feed c does not apply/);
+});
+
+test('a short row of rules that were not compared stays in sight, and no compared rule reads as such', () => {
+  const page = openPage();
+  page.compare(srx('permit'), srx('deny'), { context: 'A', tweak: (data) => { if (data.type === 'report') for (const rule of data.report.left.rules) rule.compared = false; } });
+  assert.equal(page.$('show-outside').hidden, true);
+  assert.equal(page.bricks().length, 2);
+  assert.match(page.$('tally').textContent, /^No old rule was compared: 2 not compared\./);
+});
+
+test('the rule the report names leads, and rules on one path are not called alternatives', () => {
+  const page = openPage();
+  page.compare(asa(OUT), asa(OUT.slice(0, 1)));
+  assert.match(page.$('detail').querySelector('h3').textContent, /OUT line 2: different/);
+  assert.match(page.$('blame').querySelector('button').textContent, /OUT line 2/);
+  assert.doesNotMatch(page.$('detail').textContent, /one of 2 rules/);
 });

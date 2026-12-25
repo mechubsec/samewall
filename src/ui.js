@@ -15,6 +15,7 @@ const LINE_LIMIT = 12; // changed line numbers offered per side
 const CHANGED_LIMIT = 50; // where compare.js cuts its lists of changed lines
 const LINE_CHARS = 300; // a minified config is one very long line
 const WALLS = ['wall', 'added', 'outside'];
+const FOLD_OVER = 8; // a shorter row of uncompared rules is left in sight
 const MANY = 60; // bricks get smaller and the wall scrolls past this many
 
 const state = { worker: null, map: new Map(), texts: { left: [], right: [] }, report: null, markdown: '', refocus: undefined, url: '', firstStage: 0 };
@@ -243,8 +244,8 @@ function showWall(report) {
   const all = [...old, ...added];
   const outside = old.filter((brick) => brick.state === 'x');
   const inside = old.filter((brick) => brick.state !== 'x');
-  // Rules that were never compared are folded away when they would bury the ones that were.
-  const fold = outside.length > inside.length;
+  // A long row of rules that were never compared is folded away when it would bury the ones that were.
+  const fold = outside.length > inside.length && outside.length > FOLD_OVER;
   const draw = (brick) => {
     const [sign, word] = WORDS[brick.state];
     const button = element('button', '', `brick ${brick.state}`);
@@ -266,6 +267,7 @@ function showWall(report) {
     for (const brick of bricks) brick.wall = $(id);
     if (bricks.length) tabStop($(id), bricks[0].button);
   }
+  $('wall').hidden = !$('wall').children.length;
   $('added-block').hidden = !added.length;
   $('outside').hidden = true;
   $('show-outside').hidden = !fold;
@@ -275,10 +277,12 @@ function showWall(report) {
   const unclear = count('n') ? `, ${count('n')} not cleared` : '';
   const assumed = report.assumptions.length && count('s') ? ' “Same” holds only if the assumptions below do.' : '';
   const apart = outside.length ? ` ${outside.length} more not compared.` : '';
-  $('tally').textContent = `${inside.length} old ${inside.length === 1 ? 'rule' : 'rules'}: ${count('s')} same, ${count('d')} different, ${count('q')} can’t tell${unclear}.${apart}${assumed}`;
+  $('tally').textContent = inside.length
+    ? `${inside.length} old ${inside.length === 1 ? 'rule' : 'rules'}: ${count('s')} same, ${count('d')} different, ${count('q')} can’t tell${unclear}.${apart}${assumed}`
+    : `No old rule was compared: ${outside.length} not compared.`;
   $('key-x').hidden = !outside.length;
   $('key-n').hidden = !all.some((brick) => brick.state === 'n');
-  const first = all.find((brick) => brick.state === 'd') ?? all.find((brick) => brick.state === 'q' && brick.items.length) ?? all.find((brick) => brick.state === 'n') ?? all.find((brick) => brick.state === 's') ?? all[0];
+  const first = guiltyOf(all)[0] ?? all.find((brick) => brick.state === 'n') ?? all.find((brick) => brick.state === 's') ?? all[0];
   if (first) select(first.button, first);
   else $('detail').replaceChildren();
   showBlame(report, all);
@@ -304,9 +308,17 @@ function moveInWall(wall, event) {
   next.focus();
 }
 
+// The bricks with something to show: "different" before "can't tell", and in each the rules the report names before
+// the others on the same path.
+function guiltyOf(all) {
+  const named = (brick) => brick.items.some(({ item }) => item[brick.side].rule === brick.rule?.name);
+  const rank = (brick) => (brick.state === 'd' ? 0 : 2) + (named(brick) ? 0 : 1);
+  return all.filter((brick) => brick.items.length).sort((one, other) => rank(one) - rank(other));
+}
+
 // Next to the verdict: which rules are behind it, so nobody has to search the wall.
 function showBlame(report, all) {
-  const guilty = [...all.filter((brick) => brick.state === 'd'), ...all.filter((brick) => brick.state === 'q' && brick.items.length)];
+  const guilty = guiltyOf(all);
   const links = guilty.slice(0, BLAME_LIMIT).map((brick) => {
     const [sign, word] = WORDS[brick.state];
     const button = element('button', `${sign} ${nameOf(brick)} (${brick.side === 'left' ? 'old' : 'new'})`, `blame-rule ${brick.state}`);
@@ -364,8 +376,8 @@ function quote(side, lines) {
   return block;
 }
 
-function sideBlock(title, side, decided) {
-  const among = decided.ruleIndexes.length > 1 ? `, for example (one of ${decided.ruleIndexes.length} rules)` : '';
+function sideBlock(title, side, decided, count) {
+  const among = count > 1 && decided.ruleIndexes.length > 1 ? `, for example (one of ${decided.ruleIndexes.length} rules)` : '';
   return group('div', 'side', element('h4', title), element('p', `${decided.result}${among}`, 'result-line'), quote(side, decided.lines));
 }
 
@@ -376,7 +388,7 @@ function itemBlock({ item, sure }) {
   const { example } = item;
   const rows = [
     ['Why', (item.why ?? []).join('; ')],
-    ['When', (item.when ?? []).join(' or ')],
+    ['When', (item.when ?? []).join(' and ')],
     ['From', `${item.sources.join(', ')} on ${item.from.join(', ')}`],
     ['To', `${item.destinations.join(', ')} on ${item.to.join(', ')}`],
     ['Service', item.services.join(', ')],
@@ -391,7 +403,7 @@ function itemBlock({ item, sure }) {
   ].filter(Boolean);
   return group('article', 'item', tag, element('p', item.text, 'sentence'), facts,
     ...notes.map((note) => element('p', note, 'muted')),
-    group('div', 'sides', sideBlock('Old firewall', 'left', item.left), sideBlock('New firewall', 'right', item.right)));
+    group('div', 'sides', sideBlock('Old firewall', 'left', item.left, item.count), sideBlock('New firewall', 'right', item.right, item.count)));
 }
 
 function select(button, brick) {
