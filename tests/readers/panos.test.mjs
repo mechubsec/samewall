@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { readPanos } from '../../src/readers/panos.js';
+import { readConfig } from '../../src/readers/index.js';
+import { compareFirewalls } from '../../src/compare.js';
+import { toJson, toMarkdown, toText } from '../../src/report.js';
 import { ANY4, ANY6, ReaderError, checkModel } from '../../src/model.js';
 import { formatRange, formatIp, parseIp, rangeOf } from '../../src/ip.js';
 import { outcomeOf } from '../../src/oracle.js';
@@ -421,13 +424,13 @@ test('minor findings', () => {
   assert.equal(unread({ source: m('panw-nonsense') })[0].shared, false);
   assert.ok(unread({ source: m('k') }, '', { objects: `<address-group><entry name="k"><static>${m('10.0.0.1')}</static></entry></address-group>`, root: `<shared><address>${object('k', 'ip-netmask', '10.0.0.2')}</address></shared>` }).length);
   const port = read(config({ nat: natRule('n', '<destination-translation><translated-address>10.0.0.9</translated-address><translated-port>abc</translated-port></destination-translation>', { destination: m('192.0.2.9') }) }));
-  assert.ok(port.dnat[0].unread.some((each) => each.text === 'translated-port abc'));
+  assert.ok(port.dnat[0].unread.some((each) => each.text === 'translated-port …'));
   assert.deepEqual(read(config({ routes: '<entry name="x"><destination>10.9.0.0/16</destination><interface>ethernet1/1</interface><metric>x</metric></entry>' })).notUnderstood.map((each) => each.scope), ['routes']);
   const bi = '<source-translation><static-ip><translated-address>192.0.2.10</translated-address><bi-directional>yes</bi-directional></static-ip></source-translation>';
   assert.equal(read(config({ nat: natRule('x', bi, { source: m('10.0.0.10') }) + natRule('x (reverse)', '') })).dnat.length, 3);
   assert.equal(read(config({ rules: rule('x', { from: m('a', 'b') }, '<rule-type>intrazone</rule-type>') + rule('x [a]') })).stages[0].rules.length, 3);
   assert.deepEqual(read(config({ root: `<shared><rulebase><security><rules>${rule('s')}</rules></security></rulebase></shared>` })).notUnderstood.map((each) => each.scope), ['policy']);
-  assert.ok(read(config({ eth: '<entry name="ethernet1/3"><layer3><units><entry name="ethernet1/3.5"><tag>5</tag></entry></units></layer3></entry>', zones: '<entry name="c"><network><layer3><member>ethernet1/3.5</member></layer3></network></entry>' })).notCompared.some((each) => each.what === 'VLAN tag 5 of ethernet1/3.5'));
+  assert.ok(read(config({ eth: '<entry name="ethernet1/3"><layer3><units><entry name="ethernet1/3.5"><tag>5</tag></entry></units></layer3></entry>', zones: '<entry name="c"><network><layer3><member>ethernet1/3.5</member></layer3></network></entry>' })).notCompared.some((each) => each.what === 'VLAN tag of ethernet1/3.5'));
   assert.equal(read(config({ network: '<tunnel><global-protect-satellite><entry name="s"/></global-protect-satellite></tunnel>' })).learnsRoutes.yes, true);
   const v6route = '<virtual-router><entry name="default"><interface><member>ethernet1/1</member><member>ethernet1/2</member></interface><routing-table><ipv6><static-route><entry name="v6"><destination>2001:db8::/32</destination><interface>ethernet1/1</interface></entry></static-route></ipv6></routing-table></entry></virtual-router>';
   const negated = config({ rules: rule('r', { source: m('10.0.0.1') }, '<negate-source>yes</negate-source>') }).replace(/<virtual-router>.*<\/virtual-router>/, v6route);
@@ -786,4 +789,39 @@ test('virtual-wire and layer 2 settings are in the key of the blocker', () => {
   assert.notDeepEqual(linkBlockers({ kind: 'layer2' }), linkBlockers({ kind: 'layer2', vlanPort: 'ethernet1/9' }));
   assert.notDeepEqual(linkBlockers({ kind: 'layer2' }), linkBlockers({ kind: 'layer2', unitTag: '11' }));
   assert.deepEqual(linkBlockers(), linkBlockers());
+});
+
+const MARK = 'zzSECRETzz';
+/** Everything a person can be shown about a config compared with the office. */
+function shown(text) {
+  try {
+    const report = compareFirewalls(readConfig(office), readConfig(text), { texts: { left: office, right: text } });
+    return [toText(report), toMarkdown(report), toJson(report)].join('\n');
+  } catch (error) {
+    return error.message;
+  }
+}
+
+test('no config value is ever shown', () => {
+  const secrets = [
+    `<mgt-config><users><entry name="x"><phash>${MARK}</phash></entry></users></mgt-config>`,
+    `<frob-key>${MARK}</frob-key>`,
+    `<frob-key value="${MARK}"/>`,
+    `<frob-key><inner>${MARK}</inner></frob-key>`,
+  ];
+  const lines = office.split('\n');
+  for (let at = 1; at < lines.length; at++) {
+    for (const secret of secrets) {
+      const output = shown([...lines.slice(0, at), secret, ...lines.slice(at)].join('\n'));
+      assert.ok(!output.includes(MARK), `line ${at} ${secret}\n${output.split('\n').find((each) => each.includes(MARK))}`);
+    }
+    // In place of each value, and in XML that breaks in the middle of a secret.
+    const replaced = lines[at - 1].replace(/>([^<>\s][^<>]*)<\/(action|type|rule-type|disabled|negate-source|translated-port|destination|metric|admin-dist|ip-netmask|port|enable)>/, `>${MARK}</$2>`);
+    for (const broken of [replaced, `<phash>ab<${MARK}>cd</phash>`, `<phash>ab</${MARK}>cd</phash>`, `<phash>ab&${MARK};</phash>`, `<phash>${MARK}<x/></phash>`]) {
+      const output = shown([...lines.slice(0, at - 1), broken, ...lines.slice(at)].join('\n'));
+      // A value that is a name of something (an address a rule refers to) may be shown.
+      if (broken === replaced && /<(destination|ip-netmask)>/.test(broken)) continue;
+      assert.ok(!output.includes(MARK), `line ${at} ${broken}\n${output.split('\n').find((each) => each.includes(MARK))}`);
+    }
+  }
 });

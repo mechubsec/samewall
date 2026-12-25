@@ -39,7 +39,7 @@ function parseXml(source) {
       top.children.push(node);
       if (!selfClosing) stack.push(node);
     } else if (closing) {
-      if (stack.length < 2 || top.name !== closing) throw new ReaderError(`The XML is broken at line ${line}: </${closing}> does not match.`);
+      if (stack.length < 2 || top.name !== closing) throw new ReaderError(`The XML is broken at line ${line}: a closing tag does not match.`);
       stack.pop().end = line;
     } else if (cdata !== undefined) top.text += cdata;
     else if (whole === '<') throw new ReaderError(`The XML is broken or uses a DOCTYPE at line ${line}.`);
@@ -103,7 +103,8 @@ function unnoticed(node, report) {
 const words = (text) => new Set(text.split(' '));
 /** Canonical text of an element: the identity of a statement. */
 const canon = (node) => `<${node.name}${node.entry === null ? '' : ` ${JSON.stringify(node.entry)}`}>${JSON.stringify(node.text)}${node.children.map(canon).join('')}>`;
-const short = (node) => `${node.name}${node.entry === null ? '' : ` ${node.entry}`}${node.text ? ` ${node.text}` : ''}`;
+/** How an element is shown: its name and the name of its entry, never what is in it. */
+const short = (node) => `${node.name}${node.entry === null ? '' : ` ${node.entry}`}${node.text || node.children.length ? ' …' : ''}`;
 
 // ---------------------------------------------------------------- tables
 
@@ -341,7 +342,7 @@ export function readPanos(text, { context } = {}) {
     firewall.links.push(link);
     const place = `interface ${name}`;
     const tag = child(node, 'tag')?.text;
-    if (tag) firewall.notCompared.push({ what: `VLAN tag ${tag} of ${name}`, lines: [node.line] });
+    if (tag) firewall.notCompared.push({ what: `VLAN tag of ${name}`, lines: [node.line] });
     const address = (each) => {
       const prefix = parsePrefix(addressText(each.entry));
       if (prefix) link.addresses.push(prefix);
@@ -446,6 +447,7 @@ export function readPanos(text, { context } = {}) {
     const range = rangeOf(prefix);
     return prefix.family === ip.family && ip.value >= range.low && ip.value <= range.high;
   }))?.name;
+  const routeEntry = new Map();
   for (const [table, family] of [['ip', 4], ['ipv6', 6]]) {
     for (const each of entries(at(router, `routing-table/${table}/static-route`))) {
       const place = `route ${each.entry}`;
@@ -464,7 +466,7 @@ export function readPanos(text, { context } = {}) {
       const number = (node) => {
         const value = Number(node?.text ?? 10);
         if (Number.isInteger(value)) return value;
-        lost('routes', node, place, `${node.name} ${node.text} of static route ${each.entry}`);
+        lost('routes', node, place, `${node.name} … of static route ${each.entry}`);
         return 10;
       };
       const distance = number(child(each, 'admin-dist') ?? at(router, `admin-dists/${family === 4 ? 'static' : 'static-ipv6'}`) ?? undefined);
@@ -477,6 +479,7 @@ export function readPanos(text, { context } = {}) {
         family, prefix, out, nextHop: nextHop ? formatIp(nextHop) : null,
         preference: distance * 65536 + metric, lines: [each.line, each.end],
       });
+      routeEntry.set(firewall.routes.at(-1), each.entry);
     }
   }
 
@@ -484,12 +487,16 @@ export function readPanos(text, { context } = {}) {
   const ecmp = child(router, 'ecmp');
   if (child(ecmp, 'enable')?.text === 'yes') {
     const paths = new Map();
+    const routeNames = new Map();
     for (const route of firewall.routes) {
       const id = `${route.family} ${rangeOf(route.prefix).low}/${route.prefix.length} ${route.preference}`;
       paths.set(id, (paths.get(id) ?? new Set()).add(`${route.out} ${route.nextHop}`));
+      routeNames.set(id, (routeNames.get(id) ?? new Set()).add(routeEntry.get(route)));
     }
     const tied = [...paths].filter(([, set]) => set.size > 1).map(([id, set]) => `${id}: ${[...set].sort().join(', ')}`).sort();
-    if (tied.length) lost('routes', ecmp, 'ecmp', `ECMP over equal-cost routes (${tied.join('; ')})`);
+    // The tied paths are values, so they go into the key only; the text names the routes.
+    const who = [...paths].filter(([, set]) => set.size > 1).flatMap(([id]) => [...routeNames.get(id)]).sort().join(', ');
+    if (tied.length) lost('routes', ecmp, `ecmp:${tied.join('; ')}`, `ECMP over equal-cost routes of ${who}`);
   }
 
   // ---- addresses, services, applications
@@ -676,7 +683,7 @@ export function readPanos(text, { context } = {}) {
   };
   const flag = (node, field, problems) => {
     const value = child(node, field)?.text ?? 'no';
-    if (value !== 'yes' && value !== 'no') problems.push({ why: `${field} ${value}` });
+    if (value !== 'yes' && value !== 'no') problems.push({ why: `${field} …` });
     return value === 'yes';
   };
   const unknownFields = (node, known, problems) => {
@@ -831,12 +838,12 @@ export function readPanos(text, { context } = {}) {
     match.services = { terms, conditions: [], negated: false };
 
     const actionText = child(node, 'action')?.text;
-    if (actionText !== undefined && actionText !== 'allow' && !DROPS.has(actionText)) problems.push({ why: `action ${actionText}` });
+    if (actionText !== undefined && actionText !== 'allow' && !DROPS.has(actionText)) problems.push({ why: 'action …' });
     const action = actionText === 'allow' ? 'permit' : 'drop';
     if (child(node, 'profile-setting')?.children.length) firewall.notCompared.push({ what: `security profiles on rule ${name}`, lines: [line] });
 
     const type = child(node, 'rule-type')?.text ?? 'universal';
-    if (!['universal', 'intrazone', 'interzone'].includes(type)) problems.push({ why: `rule-type ${type}` });
+    if (!['universal', 'intrazone', 'interzone'].includes(type)) problems.push({ why: 'rule-type …' });
     const fromZones = members(child(node, 'from'));
     const toZones = members(child(node, 'to'));
     let pairs;
@@ -871,7 +878,7 @@ export function readPanos(text, { context } = {}) {
       skip(node, RULE_HARMLESS);
       const value = child(node, 'action')?.text;
       if (value === undefined || action !== null) continue;
-      if (value !== 'allow' && !DROPS.has(value)) lost('policy', node, 'default-rule', `${ruleName} action ${value}`);
+      if (value !== 'allow' && !DROPS.has(value)) lost('policy', node, 'default-rule', `${ruleName} action …`);
       action = value === 'allow' ? 'permit' : 'drop';
     }
     return action ?? fallback;
@@ -907,7 +914,7 @@ export function readPanos(text, { context } = {}) {
     flag(node, 'disabled', problems);
     memberLists(node, ['from', 'to', 'source', 'destination'], problems);
     const natType = child(node, 'nat-type')?.text ?? 'ipv4';
-    if (natType !== 'ipv4') problems.push({ why: `nat-type ${natType}` });
+    if (natType !== 'ipv4') problems.push({ why: 'nat-type …' });
 
     const match = { ...anyMatch(), families: [4] };
     match.source = addressList(members(child(node, 'source')), line, problems);
@@ -949,7 +956,7 @@ export function readPanos(text, { context } = {}) {
       if (port) {
         const [given, ...more] = portList(port.text);
         const readable = Boolean(given) && given[0] === given[1] && !more.length;
-        if (!readable) problems.push({ why: `translated-port ${port.text}` });
+        if (!readable) problems.push({ why: 'translated-port …' });
         const toPort = BigInt(given?.[0] ?? 0);
         const wanted = match.services.terms.flatMap((term) => (term.destinationPorts ? [term.destinationPorts] : [[0, 65535]]));
         if (!readable) ports.length = 0;
