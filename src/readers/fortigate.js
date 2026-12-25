@@ -577,10 +577,10 @@ export function readFortigate(text, { context } = {}) {
     allowaccess device-identification device-user-identification lldp-reception lldp-transmission lldp-network-policy monitor-bandwidth
     inbandwidth outbandwidth estimated-upstream-bandwidth estimated-downstream-bandwidth measured-upstream-bandwidth
     measured-downstream-bandwidth mtu mtu-override tcp-mss speed macaddr secondary-IP fortilink fortilink-split-interface
-    lacp-mode lacp-speed min-links algorithm distance priority defaultgw dns-server-override dns-server-protocol src-check color
+    lacp-mode lacp-speed min-links algorithm distance priority defaultgw dns-server-override dns-server-protocol color
     dhcp-relay-service dhcp-relay-ip dhcp-relay-type dhcp-relay-agent-option egress-shaping-profile ingress-shaping-profile
     netflow-sampler sflow-sampler sample-rate sample-direction polling-interval ident-accept username password arpforward
-    ip-managed-by-fortiipam managed-subnetwork-size remote-ip weight spillover-threshold ingress-spillover-threshold stp stpforward mediatype dedicated-to trust-ip-1 trust-ip-2 trust-ip-3
+    managed-subnetwork-size remote-ip weight spillover-threshold ingress-spillover-threshold stp stpforward mediatype trust-ip-1 trust-ip-2 trust-ip-3
     preserve-session-route auto-auth-extension-device external fail-detect fail-alert-method vrf security-mode
     switch-controller-access-vlan switch-controller-traffic-policy switch-controller-igmp-snooping switch-controller-dhcp-snooping
     switch-controller-arp-inspection switch-controller-feature`);
@@ -718,7 +718,10 @@ export function readFortigate(text, { context } = {}) {
   for (const path of ['system sdwan', 'system virtual-wan-link']) {
     const node = section(path);
     if (value(node, 'status', 'disable') !== 'enable') continue;
-    steer('SD-WAN chooses the outgoing link', node, path);
+    // Member choice can depend on the bandwidth written on the interface.
+    const rates = [...entries('system interface')].flatMap(([name, each]) => each.body
+      .filter((line) => /^set [\w-]*bandwidth /.test(line)).map((line) => `${name} ${line}`));
+    steer('SD-WAN chooses the outgoing link', node, path, rates);
     const members = [...(node.children.get('members')?.entries.values() ?? [])];
     const zoneNames = new Set(['virtual-wan-link', ...(node.children.get('zone')?.entries.keys() ?? [])]);
     for (const zone of zoneNames) {
@@ -1003,7 +1006,7 @@ export function readFortigate(text, { context } = {}) {
 
   // ---- virtual IPs ----
 
-  const VIP_KEYS = words(`id uuid comment color type extip mappedip extintf portforward protocol extport mappedport portmapping-type
+  const VIP_KEYS = words(`id uuid comment color type extip mappedip extintf portforward protocol extport mappedport 
     nat-source-vip src-filter srcintf-filter arp-reply gratuitous-arp-interval status global-object`);
   const vips = new Map();
   for (const [name, node] of entries('firewall vip')) {
@@ -1118,6 +1121,8 @@ export function readFortigate(text, { context } = {}) {
         continue;
       }
       bad.push(...strangers(node, POOL_KEYS));
+      // Other pool types limit how many sessions each source may open.
+      if (value(node, 'type', 'overload') !== 'overload') bad.push({ line: node.line, text: `ippool ${name}: ${node.body.join('; ')}` });
       // A fixed-port-range pool serves only the listed sources.
       if (node.props.has('source-startip') || value(node, 'nat64', 'disable') === 'enable') bad.push({ line: node.line, text: `ippool ${name}: ${node.body.join('; ')}` });
       ranges.push(range);
@@ -1515,9 +1520,9 @@ export function readFortigate(text, { context } = {}) {
       : node.body.length > 1 ? [[path, node]] : [];
     for (const [text, block] of found) notUnderstood({ line: block.line, text }, scope, path, block);
   }
-  const SETTING_KEYS = words(`opmode ngfw-mode central-nat inspection-mode comments status allow-subnet-overlap v4-ecmp-mode ecmp-max-paths
-    default-voip-alg-mode sip-expectation sip-nat-trace sip-tcp-port sip-udp-port sip-ssl-port
-    bfd bfd-desired-min-tx bfd-required-min-rx bfd-detect-mult bfd-dont-enforce-src-port tcp-session-without-syn
+  const SETTING_KEYS = words(`opmode ngfw-mode central-nat inspection-mode comments allow-subnet-overlap v4-ecmp-mode ecmp-max-paths
+    sip-nat-trace 
+    bfd bfd-desired-min-tx bfd-required-min-rx bfd-detect-mult bfd-dont-enforce-src-port 
     multicast-ttl-notchange lldp-reception lldp-transmission firewall-session-dirty deny-tcp-with-icmp
     ike-session-resume ike-quick-crash-detect ike-dn-format ike-port ike-natt-port ike-policy-route location-id device
     email-portal-check-dns link-down-access prp-trailer-action`);

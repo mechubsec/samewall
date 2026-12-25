@@ -1640,3 +1640,16 @@ test('F: what decides how equal routes share traffic is in the tie key', () => {
   assert.ok(ecmp({ port: 'set weight 5' }).notUnderstood.every((each) => each.scope !== 'links'));
 });
 
+test('settings that can change what happens to transit packets are not passed over', () => {
+  const unread = (text) => read(config().replace('edit "port1"', `edit "port1"\n${text}`)).notUnderstood.length;
+  for (const line of ['set src-check disable', 'set dedicated-to management', 'set ip-managed-by-fortiipam enable']) assert.equal(unread(line), 1, line);
+  for (const line of ['set status disable', 'set tcp-session-without-syn enable', 'set default-voip-alg-mode kernel-helper-based', 'set sip-expectation enable', 'set sip-tcp-port 5070']) {
+    assert.equal(read(config({ settings: line })).notUnderstood.length, 1, line);
+  }
+  const vip = read(config({ more: VIP.replace('set extintf', 'set portforward enable\nset extport 80\nset portmapping-type m-to-n\nset extintf'), policy: policy(base.replace('"port1"', '"wan1"').replace('"wan1"\nset srcaddr', '"port2"\nset srcaddr').replace('set dstaddr "all"', 'set dstaddr "v1"')) }));
+  assert.ok(vip.dnat[0].unread.length);
+  const pool = (type) => small('set nat enable\nset ippool enable\nset poolname "pool"', { more: object('firewall ippool', 'pool', `set type ${type}\nset startip 203.0.113.5\nset endip 203.0.113.5`) }).stages[0].rules[0].unread.length;
+  assert.deepEqual([pool('overload'), pool('one-to-one')], [0, 1]);
+  const sdwan = (rate) => read(config({ more: 'config system sdwan\nset status enable\nend' }).replace('edit "port1"', `edit "port1"\nset estimated-upstream-bandwidth ${rate}`)).steersTraffic.key;
+  assert.notEqual(sdwan(10), sdwan(20));
+});
