@@ -41,7 +41,8 @@ understood, and counts only when it differs between the two configs. Policies wh
 - The port and VLAN a link hangs on are compared as text (for an `irb`, its VLAN, that VLAN's ports and their layer 2
   filters; for `st0`, its VPN and IKE gateway). A difference is an assumption that both are the same network.
 - An `irb` that no VLAN names, or whose VLAN has no port that is configured and not disabled, is down. Whether a port has a
-  signal is not in a config. VXLAN, bridge domains and unexpanded groups leave it up.
+  signal is not in a config. Anything else that has to do with switching and is not known to this reader, such as 802.1X, a voice
+  VLAN, VXLAN, a bridge domain or an unexpanded group, leaves it up.
 - Ports of one VLAN switch to each other without policy. With a routed interface this shows only in that link's assumption.
 - The order of policies with `dynamic-application` is not settled. Juniper's CLI reference says a policy without one, or with
   `none`, ends the lookup wherever it stands; other material says policies are tried as written. It is also not said where

@@ -1974,10 +1974,30 @@ function vlanStatements(wiring, vlan) {
 const linesOf = (statements) => [...new Set(statements.map((each) => each.line))].sort((a, b) => a - b);
 const wholeNumber = (text) => (/^\d+$/.test(text ?? '') ? Number(text) : null);
 
+// What is known to put no port into a VLAN that the port's own config does not name.
+const QUIET_PROTOCOLS = words('bgp ospf ospf3 isis rip ripng router-advertisement pim igmp mld bfd mpls ldp rsvp msdp lldp rstp mstp vstp stp igmp-snooping');
+const KNOWN_VLAN = words('vlan-id l3-interface description interface forwarding-options');
+const KNOWN_PORT = words('description disable native-vlan-id mtu speed link-mode hold-time traps no-traps vlan-tagging flexible-vlan-tagging encapsulation gigether-options ether-options redundant-ether-options aggregated-ether-options');
+const KNOWN_SWITCHING = words('interface-mode port-mode vlan filter native-vlan-id');
+
+/** Whether a statement might put a port into a VLAN in a way this reader does not follow. */
+function mightSupply({ tokens }, switchingPorts) {
+  const [top, second, third] = tokens;
+  if (top === 'protocols') return !QUIET_PROTOCOLS.has(second) && !(second === 'l2-learning' && third === 'global-mode');
+  if (top === 'switch-options' || top === 'ethernet-switching-options' || top === 'wlan') return true;
+  if (top === 'vlans') return third !== undefined && !KNOWN_VLAN.has(third);
+  if (top !== 'interfaces' || !switchingPorts.has(second)) return false;
+  if (third !== 'unit') return third !== undefined && !KNOWN_PORT.has(third);
+  const [, , , , part, family, option] = tokens;
+  if (part === 'family') return family === 'ethernet-switching' && option !== undefined && !KNOWN_SWITCHING.has(option);
+  return part !== undefined && !['description', 'disable', 'vlan-id', 'traps', 'no-traps'].includes(part);
+}
+
 /** What each link hangs on. An irb with no port that is up is down, where the config shows all of its ports. */
 function buildAttachments(state, wiring) {
   const { model, firewall } = state;
-  const allShown = !wiring.statements.some(({ tokens, unexpanded }) => unexpanded || tokens[0] === 'bridge-domains'
+  const switchingPorts = new Set([...wiring.ports].filter(([, list]) => list.some(({ tokens }) => tokens[5] === 'ethernet-switching')).map(([name]) => name));
+  const allShown = !wiring.statements.some((each) => mightSupply(each, switchingPorts)) && !wiring.statements.some(({ tokens, unexpanded }) => unexpanded || tokens[0] === 'bridge-domains'
     || (tokens[0] === 'vlans' && tokens.includes('vxlan')) || (tokens[0] === 'routing-instances' && (tokens[2] === 'vlans' || tokens[2] === 'bridge-domains')));
   const down = (name) => model.disabled.has(name) || model.disabled.has(name.split('.')[0]);
   for (const link of firewall.links) {

@@ -1222,3 +1222,15 @@ test('a key is the text itself, not a sum of it', () => {
   assert.deepEqual(keysOf(unread), keysOf(unread));
   assert.deepEqual(small(unread).learnsRoutes, small(unread).learnsRoutes);
 });
+
+test('an irb stays up when anything this reader does not know could put a port into its VLAN', () => {
+  const empty = SWITCHED.replace('set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members users\n', 'set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members guest\n');
+  const up = (more) => linkOf(empty + more, 'irb.10').enabled;
+  assert.equal(up(''), false);
+  for (const line of ['protocols dot1x authenticator interface ge-0/0/1.0 guest-vlan users', 'protocols dot1x authenticator interface ge-0/0/1.0 server-fail vlan-name users',
+    'protocols dot1x authenticator interface ge-0/0/1.0 supplicant multiple', 'switch-options voip interface ge-0/0/1.0 vlan users',
+    'ethernet-switching-options voip interface ge-0/0/1.0 vlan users', 'protocols mvrp interface all', 'vlans users shiny',
+    'interfaces ge-0/0/1 unit 0 family ethernet-switching shiny']) assert.equal(up(`set ${line}\n`), true, line);
+  for (const line of ['protocols rstp interface all', 'protocols ospf area 0 interface irb.20', 'protocols l2-learning global-mode switching',
+    'interfaces ge-0/0/1 description x', 'interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode access']) assert.equal(up(`set ${line}\n`), false, line);
+});
