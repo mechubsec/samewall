@@ -1337,3 +1337,27 @@ test('an unknown word at the top level is not shown', () => {
     assert.throws(() => read(text), (error) => !error.message.includes(SECRET), text);
   }
 });
+
+test('an apply-path that reads groups sees the ones that nothing applies', () => {
+  for (const path of ['groups <*> system ntp server <*>', '<*> <*> system ntp server <*>']) {
+    const config = (server) => `set groups unused system ntp server ${server}\nset policy-options prefix-list ntp apply-path "${path}"\n`
+      + 'set security policies from-zone trust to-zone untrust policy m match source-address any destination-address any application any shiny x\n';
+    assert.notDeepEqual(keysOf(config('10.9.9.1')), keysOf(config('10.9.9.2')), path);
+  }
+});
+
+test('renaming a VLAN that 802.1X or a voice VLAN names does not change an attachment', () => {
+  for (const statement of [
+    'protocols dot1x authenticator interface ge-0/0/1.0 guest-vlan guest',
+    'protocols dot1x authenticator interface ge-0/0/1.0 server-reject-vlan guest',
+    'protocols dot1x authenticator interface ge-0/0/1.0 server-fail vlan-name guest',
+    'protocols dot1x authenticator interface ge-0/0/1.0 server-fail-voip vlan-name guest',
+    'protocols dot1x authenticator static 00:00:5e:00:53:01/48 vlan-assignment guest',
+    'switch-options voip interface ge-0/0/1.0 vlan guest',
+    'ethernet-switching-options voip interface access-ports vlan guest',
+  ]) {
+    const text = `${SWITCHED}set ${statement}\n`;
+    const renamed = text.replace(/\bguest$/gm, 'visitors').replace(/^set vlans guest /gm, 'set vlans visitors ').replace(/members guest$/gm, 'members visitors');
+    assert.deepEqual(read(renamed).links.map((link) => link.attachment.key), read(text).links.map((link) => link.attachment.key), statement);
+  }
+});

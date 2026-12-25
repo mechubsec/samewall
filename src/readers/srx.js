@@ -1204,6 +1204,8 @@ function appliedOnly(statements) {
   const named = new Set(statements.filter(({ tokens }) => isDirective(tokens) && tokens.at(-2) === 'apply-groups').map(({ tokens }) => tokens.at(-1)));
   // A group named by a variable may be any of them.
   if ([...named].some((name) => name.includes('${') && name !== '${node}')) return statements;
+  // An apply-path that starts at `groups` or a wildcard reads groups whether or not anything applies them.
+  if (statements.some(({ tokens }) => tokens.at(-2) === 'apply-path' && /^\s*(groups\b|<|\*)/.test(tokens.at(-1)))) return statements;
   return statements.filter(({ tokens }) => tokens[0] !== 'groups' || named.has(tokens[1]) || (named.has('${node}') && /^node[01]$/.test(tokens[1])));
 }
 
@@ -2012,6 +2014,17 @@ function settingOf(tokens) {
   return tokens[2]?.endsWith('-options') ? tokens[3] : tokens[2];
 }
 
+/** Where a statement of 802.1X or a voice VLAN names a VLAN: the position of the name, or -1. */
+function vlanNameAt([top, second, third, fourth, fifth, sixth, seventh]) {
+  if (top === 'protocols' && second === 'dot1x' && third === 'authenticator') {
+    if (fourth === 'static') return sixth === 'vlan-assignment' ? 6 : -1;
+    if (sixth === 'guest-vlan' || sixth === 'server-reject-vlan') return 6;
+    return (sixth === 'server-fail' || sixth === 'server-fail-voip') && seventh === 'vlan-name' ? 7 : -1;
+  }
+  const voice = (top === 'switch-options' || top === 'ethernet-switching-options') && second === 'voip' && third === 'interface';
+  return voice && fifth === 'vlan' ? 5 : -1;
+}
+
 /**
  * The statements as facts about the wire: what has no effect on it is left out, a VLAN goes by its ID where it has
  * one, and the default mode and VLAN are written out, so that two ways of saying the same give the same text.
@@ -2025,8 +2038,9 @@ function wireFacts(wiring, statements) {
     // How fast spanning tree opens a port does not change what the port is on.
     if (tokens[0] === 'protocols' && /stp$/.test(tokens[1])
       && ((tokens.at(-3) === 'interface' && tokens.at(-1) === 'edge') || (tokens.at(-4) === 'interface' && tokens.at(-2) === 'mode'))) continue;
-    // A VLAN's ID goes only where its name stands: after `vlans`, and after `vlan members`.
-    let words = tokens.map((word, i) => ((i === 1 && tokens[0] === 'vlans') || (tokens[i - 2] === 'vlan' && tokens[i - 1] === 'members') ? vlanName(word) : word));
+    // A VLAN's ID goes only where its name stands.
+    const named = vlanNameAt(tokens);
+    let words = tokens.map((word, i) => (i === named || (i === 1 && tokens[0] === 'vlans') || (tokens[i - 2] === 'vlan' && tokens[i - 1] === 'members') ? vlanName(word) : word));
     if (words[0] === 'interfaces' && words[5] === 'ethernet-switching') {
       const port = words.slice(0, 6).join(' ');
       const unit = entry(modes, port, () => ({ mode: 'access', named: false }));
