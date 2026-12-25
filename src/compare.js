@@ -1183,11 +1183,10 @@ function buildReport(context, left, right, map, contexts) {
     headline = `Cannot tell whether these two firewalls are the same: ${[reason, blocked].filter(Boolean).join('; ')}.`;
   } else if (assumptions.length) headline = 'Same, if these assumptions hold.';
 
-  // compared: some pair of links of this comparison can meet the rule, and no part of it was left out as a whole.
+  // compared: some pair of links of this comparison can meet the rule. A note on a part of a rule does not take it out.
   const side = (firewall, which) => {
     const paired = new Set(table.rows.filter((row) => row.left !== null && row.right !== null).map((row) => row.id));
     const meets = (list, wanted) => list === 'any' || list.some((name) => wanted(context.ids[which].get(name)));
-    const left = new Set(firewall.notCompared.flatMap((entry) => entry.lines));
     return {
       name: firewall.name,
       vendor: firewall.vendor,
@@ -1195,7 +1194,7 @@ function buildReport(context, left, right, map, contexts) {
         name: rule.name,
         lines: rule.lines,
         action: rule.action,
-        compared: meets(rule.in, (id) => paired.has(id)) && meets(rule.out, (id) => id !== undefined) && !(rule.lines.length && rule.lines.every((line) => left.has(line))),
+        compared: meets(rule.in, (id) => paired.has(id)) && meets(rule.out, (id) => id !== undefined),
       })),
     };
   };

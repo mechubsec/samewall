@@ -969,3 +969,8 @@ test('many repeated lines are counted in good time', () => {
   assert.deepEqual(report.changedLines, { left: [], right: [200_001] });
   assert.ok(performance.now() - started < 20_000);
 });
+
+test('a rule with a note of its own is still compared: only its links decide', () => {
+  const report = compare({ notCompared: [{ what: 'the antivirus profile of rule web', lines: [5] }] }, {});
+  assert.deepEqual(report.left.rules.map((each) => each.compared), [true]);
+});
