@@ -101,6 +101,8 @@ function outline(report) {
     ['Links', report.links.map(link)],
     ['Not compared', report.notCompared.map((each) => [sides[each.side], `${each.what}${lineList(each.lines)}`])],
   ];
+  // Where samewall can't tell, what it could not read is what to look at first.
+  if (report.verdict === 'cannot-tell') sections.sort(([a], [b]) => (b === 'Not understood') - (a === 'Not understood'));
   return {
     verdict: VERDICTS[report.verdict],
     headline: report.headline,
