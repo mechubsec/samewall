@@ -791,6 +791,13 @@ export function readAsa(text, { context } = {}) {
       let word = words[at++];
       if (word === 'interface' && words[at] === 'ipv6') throw new Unusable(statement);
       rule.mappedSource = natRanges(word, mapped);
+      // An address written in the line takes the netmask of the real subnet.
+      const [only, ...more] = rule.realSource;
+      if (!more.length && word !== 'interface' && !objects.has(word) && !groups.has(word) && objects.get(name).body.some((each) => each.text.startsWith('subnet '))) {
+        const [{ family, low }] = rule.mappedSource;
+        if (low % (sizeOf(only) + 1n) !== 0n) throw new Unusable(`${word} does not start a subnet of that size`);
+        rule.mappedSource = [{ family, low, high: low + sizeOf(only) }];
+      }
     } else if (type === 'dynamic') {
       Object.assign(rule, dynamicTo(words, at, mapped));
       at = rule.next;
@@ -866,6 +873,30 @@ export function readAsa(text, { context } = {}) {
   addManual(3);
   for (const [{ line, text: stray }, name] of strayLines) natNotUnderstood(line, `object ${name}: ${stray}`, 2);
 
+  /*
+   * Which match ends which search. Source: Cisco, "NAT Basics", "NAT Rule Order":
+   * https://www.cisco.com/c/en/us/td/docs/security/asa/asa922/configuration/firewall/asa-922-firewall-config/nat-basics.html
+   *
+   * A manual (twice) rule matches a new session in one of two directions:
+   *   forward: in on the real interface, source in the real source, and destination in the mapped destination if the
+   *            rule has one (it then chooses the mapped interface), else routed to the mapped interface.
+   *   reverse: static rules that are not unidirectional. In on the mapped interface, destination in the mapped source,
+   *            source in the real destination if the rule has one. It chooses the real interface.
+   * An object rule has a source half (forward) and, if static, a destination half (reverse).
+   * With route-lookup a rule chooses no interface and applies only where the route table already agrees.
+   *
+   * Section 1, manual rules: first match in the order written. It settles source AND destination: nothing below in
+   *   section 1, nothing in section 2 and nothing in section 3 translates either of them.
+   * Section 2, object rules: source and destination may be translated by two different rules. The destination takes
+   *   the first destination half that matches; the source then takes the first source half that matches and leads to
+   *   the interface the session leaves by. A match of either half ends the search for section 3, for both addresses.
+   *   It does not end the search in section 2 for the other half.
+   * Section 3, after-auto manual rules: first match in the order written, settling both, as in section 1.
+   *
+   * In the model, a rule with no destination that matches leaves an empty destination rule ("no destination") where
+   * a later rule could otherwise still translate the destination: at its own place for sections 1 and 3, and after
+   * the last destination rule of section 2 for object rules.
+   */
   // Each rule becomes destination rules (both directions), source rules and reverse-path entries.
   const list = (name) => (name === 'any' ? 'any' : [name]);
   const match = (extra) => ({ ...anyMatch(), ...extra });
@@ -873,6 +904,7 @@ export function readAsa(text, { context } = {}) {
   const everything = [ANY4, ANY6];
   const reversePath = [];
   const sourceOnly = [];
+  let endOfObjects = null; // where the destination rules of section 3 begin
 
   const addDestination = (rule, suffix, { ingress, egress, source, map, terms, ports }) => {
     const made = [];
@@ -900,6 +932,7 @@ export function readAsa(text, { context } = {}) {
 
   for (const rule of parsedNat) {
     const { real, mapped, ports, destination } = rule;
+    if (rule.section === 3) endOfObjects ??= firewall.dnat.length;
     const protocolTerm = (extra) => [ports ? term(ports.protocol, extra) : term('any')];
     const sourceTerms = ports?.side === 'source' ? protocolTerm({ sourcePorts: [ports.real, ports.real] }) : ports ? protocolTerm({ destinationPorts: [ports.mapped, ports.mapped] }) : [term('any')];
     const identity = rule.type === 'static' && isIdentity(rule.realSource, rule.mappedSource);
@@ -910,7 +943,7 @@ export function readAsa(text, { context } = {}) {
     if (destination) {
       const portPiece = ports?.side === 'destination' ? [{ low: BigInt(ports.mapped), high: BigInt(ports.mapped), toLow: BigInt(ports.real) }] : [];
       forward = addDestination(rule, '(destination)', { ingress: real, egress: mapped, source: rule.realSource, map: rule.destinationMap, terms: sourceTerms, ports: portPiece });
-    } else if (rule.section !== 3) sourceOnly.push({ rule, position: firewall.dnat.length });
+    } else sourceOnly.push({ rule, position: rule.section === 2 ? null : firewall.dnat.length });
     firewall.snat.push({
       name: rule.name,
       lines: [rule.line],
@@ -940,7 +973,13 @@ export function readAsa(text, { context } = {}) {
       const terms = ports?.side === 'source' ? protocolTerm({ destinationPorts: [ports.mapped, ports.mapped] }) : ports ? protocolTerm({ sourcePorts: [ports.real, ports.real] }) : [term('any')];
       const portPiece = ports?.side === 'source' ? [{ low: BigInt(ports.mapped), high: BigInt(ports.mapped), toLow: BigInt(ports.real) }] : [];
       reverse = addDestination(rule, '(reverse)', { ingress: mapped, egress: real, source: far, map: back, terms, ports: portPiece });
-      if (destination && !isIdentity(destination.real, destination.mapped)) {
+      // A manual rule settles the source too, even where it leaves it as it is.
+      if (rule.section !== 2 && reverse.length && (!destination || isIdentity(destination.real, destination.mapped))) {
+        firewall.snat.push({
+          name: `${rule.name} (reverse)`, lines: [rule.line], in: list(mapped), out: list(real), outView: 'final',
+          match: match({ dnat: reverse }), to: { kind: 'none', ranges: [], map: [] }, unread: [],
+        });
+      } else if (destination && !isIdentity(destination.real, destination.mapped)) {
         firewall.snat.push({
           name: `${rule.name} (reverse)`,
           lines: [rule.line],
@@ -956,12 +995,21 @@ export function readAsa(text, { context } = {}) {
     reversePath.push({ rule, forward: forward ?? [], reverse, identity: translatesNothing });
   }
 
-  // First match wins: a manual rule with no destination clause also keeps later rules from untranslating.
-  for (const { rule, position } of sourceOnly.reverse()) {
-    const later = firewall.dnat.slice(position).some((each) => rule.real === 'any' || each.in === 'any' || each.in.includes(rule.real));
+  // Source rules of section 3 that name a destination rule come before those of section 2, so that an object rule
+  // never takes the source of a session that a section 3 rule has settled.
+  const rank = (entry) => {
+    const [, section] = /^(manual|object|after-auto) nat /.exec(entry.name);
+    return section === 'manual' ? 0 : section === 'object' ? 2 : Array.isArray(entry.match.dnat) ? 1 : 3;
+  };
+  firewall.snat.sort((a, b) => rank(a) - rank(b));
+
+  // See "no destination" above. Positions ascend, so inserting from the back keeps them valid.
+  for (const { rule, position = null } of sourceOnly.reverse()) {
+    const at = position ?? endOfObjects ?? firewall.dnat.length;
+    const later = firewall.dnat.slice(at).some((each) => rule.real === 'any' || each.in === 'any' || each.in.includes(rule.real));
     if (!later) continue;
     for (const family of rule.families) {
-      firewall.dnat.splice(position, 0, {
+      firewall.dnat.splice(at, 0, {
         name: `${rule.name} (no destination) IPv${family}`, lines: [rule.line], in: list(rule.real), originalOut: list(rule.mapped),
         match: natMatch(rule.realSource, [family === 4 ? ANY4 : ANY6], [term('any')], { families: [family] }),
         family, map: [], ports: [], forcesOut: null, unread: [],

@@ -232,7 +232,7 @@ object network FAR
 route outside 0.0.0.0 0.0.0.0 192.0.2.254
 nat (inside,outside) source static LAN LAN destination static FAR FAR no-proxy-arp route-lookup
 nat (inside,outside) after-auto source dynamic any interface`));
-  assert.deepEqual(firewall.snat.map((rule) => [rule.name, rule.to.kind]), [['manual nat 1', 'none'], ['object nat LAN', 'egress-address'], ['after-auto nat 2', 'egress-address']]);
+  assert.deepEqual(firewall.snat.map((rule) => [rule.name, rule.to.kind]), [['manual nat 1', 'none'], ['manual nat 1 (reverse)', 'none'], ['object nat LAN', 'egress-address'], ['after-auto nat 2', 'egress-address']]);
   assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '198.51.100.5', 80), 'outside 198.51.100.5:80');
   assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '203.0.113.5', 80), 'outside 203.0.113.5:80 from 192.0.2.1');
   assert.deepEqual(firewall.dnat[0].originalOut, ['outside']);
@@ -431,8 +431,8 @@ object network M
  host 192.0.2.9
 ${first}
 ${other}`)).snat.map((rule) => rule.name);
-  assert.deepEqual(names('nat (inside,outside) source static S M description replaces the inactive one'), ['manual nat 1', 'after-auto nat 2']);
-  assert.deepEqual(names('nat (inside,outside) source static S M description not after-auto anymore'), ['manual nat 1', 'after-auto nat 2']);
+  assert.deepEqual(names('nat (inside,outside) source static S M description replaces the inactive one'), ['manual nat 1', 'manual nat 1 (reverse)', 'after-auto nat 2']);
+  assert.deepEqual(names('nat (inside,outside) source static S M description not after-auto anymore'), ['manual nat 1', 'manual nat 1 (reverse)', 'after-auto nat 2']);
 });
 
 test('I1: VRF routes and VRF interfaces are reported, never dropped in silence', () => {
@@ -688,7 +688,7 @@ test('a route or NAT rule with an unknown option is kept and reported', () => {
     'object network S\n host 10.0.0.5\n nat (inside,outside) static 192.0.2.9 wobble',
   ]) {
     const firewall = readAsa(config(text));
-    assert.equal(firewall.snat.length, 1, text);
+    assert.equal(firewall.snat.filter((rule) => !rule.name.endsWith('(reverse)')).length, 1, text);
     assert.deepEqual(firewall.notUnderstood.map((each) => each.scope), ['nat'], text);
   }
 });
@@ -719,3 +719,166 @@ test('an unknown line under an object whose only NAT rule is inactive is not rep
  nat (inside,outside) static 192.0.2.9 inactive`));
   assert.deepEqual(firewall.notUnderstood, []);
 });
+
+const exemption = `object network LAN
+ subnet 10.1.1.0 255.255.255.0
+object network REMOTE
+ subnet 10.9.0.0 255.255.0.0
+access-list ALL extended permit ip any any
+access-group ALL in interface inside
+route outside 0.0.0.0 0.0.0.0 192.0.2.254
+`;
+const exempt = 'nat (inside,outside) after-auto source static LAN LAN destination static REMOTE REMOTE no-proxy-arp route-lookup';
+const pat = 'nat (inside,outside) after-auto source dynamic LAN interface';
+
+packetTest('C2: after-auto is first match in the order written, exemption or not', () => {
+  const send = (...lines) => outcomeOf(readAsa(config(exemption + lines.join('\n'))), 'inside', '10.1.1.7', '10.9.0.7', 80);
+  assert.equal(send(exempt, pat), 'outside 10.9.0.7:80');
+  assert.equal(send(pat, exempt), 'outside 10.9.0.7:80 from 192.0.2.1');
+  assert.equal(send(pat), 'outside 10.9.0.7:80 from 192.0.2.1');
+});
+
+packetTest('C3: two object rules translate source and destination of one session', () => {
+  const firewall = readAsa(config(`object network LAN
+ subnet 10.1.1.0 255.255.255.0
+ nat (inside,dmz) static 10.7.0.0
+object network SRVNET
+ subnet 10.2.0.0 255.255.255.0
+ nat (dmz,inside) static 10.8.0.0
+access-list ALL extended permit ip any any
+access-group ALL global
+route dmz 10.8.0.0 255.255.255.0 10.0.2.254`, dmz));
+  assert.equal(outcomeOf({ ...firewall, stages: firewall.stages.slice(0, 1) }, 'inside', '10.1.1.5', '10.8.0.9', 80), 'dmz 10.2.0.9:80 from 10.7.0.5');
+});
+
+// ---- The NAT rule set, as a second model written from the comment in asa.js, against the reader ----
+
+/** Small deterministic random numbers, so a failure repeats. */
+const randomizer = (seed) => () => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 65536); };
+const PORTS_OF = { inside: '10.1.0.1', outside: '192.0.2.1', dmz: '10.2.0.1' };
+const NETS = ['10.1.0.8', '10.2.0.8', '10.7.0.0', '10.8.0.0', '198.51.100.0', '203.0.113.0', '10.1.0.12', '10.2.0.12'];
+const number = (text) => parseIp(text).value;
+const dotted = (value) => formatIp({ family: 4, value });
+const routeOf = (address) => {
+  const text = dotted(address);
+  if (/^10\.(1\.0|7\.\d+)\./.test(text)) return 'inside';
+  return /^10\.(2\.0|8\.\d+)\./.test(text) ? 'dmz' : 'outside';
+};
+const inBlock = (block, address) => address >= number(block.base) && address < number(block.base) + BigInt(block.size);
+const moved = (from, to, address) => address - number(from.base) + number(to.base);
+const nameOf = (block) => `N-${block.base}-${block.size}`;
+
+function randomRules(random) {
+  const pick = (list) => list[random() % list.length];
+  const block = (size = pick([4, 4, 8])) => ({ base: pick(size === 8 ? ['10.1.0.8', '10.2.0.8', '10.7.0.0', '10.8.0.0'] : NETS), size });
+  const rule = (section, index) => {
+    const real = pick(Object.keys(PORTS_OF));
+    const mapped = pick(Object.keys(PORTS_OF).filter((each) => each !== real));
+    const from = block();
+    const type = random() % 3 ? 'static' : 'dynamic';
+    const to = type === 'static' ? (random() % 3 ? block(from.size) : from) : null;
+    const size = pick([4, 8]);
+    const seen = section === 2 || random() % 2 ? null : block(size);
+    const destination = seen && { mapped: seen, real: random() % 2 ? seen : block(size) };
+    const identity = to === from && (!destination || destination.real === destination.mapped);
+    return {
+      section, index, real, mapped, type, from, to, destination,
+      routeLookup: identity && random() % 2 === 0,
+      unidirectional: section !== 2 && type === 'static' && random() % 6 === 0,
+    };
+  };
+  const some = (section, most) => Array.from({ length: random() % (most + 1) }, (_, i) => rule(section, i));
+  return [...some(1, 2), ...some(2, 3), ...some(3, 3)];
+}
+
+function natConfig(rules) {
+  const blocks = new Map();
+  const use = (block) => { blocks.set(nameOf(block), block); return nameOf(block); };
+  const manual = rules.filter((rule) => rule.section !== 2).map((rule) => {
+    const source = rule.type === 'static' ? `static ${use(rule.from)} ${use(rule.to)}` : `dynamic ${use(rule.from)} interface`;
+    const destination = rule.destination ? ` destination static ${use(rule.destination.mapped)} ${use(rule.destination.real)}` : '';
+    return `nat (${rule.real},${rule.mapped})${rule.section === 3 ? ' after-auto' : ''} source ${source}${destination}${rule.unidirectional ? ' unidirectional' : ''}${rule.routeLookup ? ' route-lookup' : ''}`;
+  });
+  const object = rules.filter((rule) => rule.section === 2).map((rule) => {
+    const target = rule.type === 'static' ? `static ${use(rule.to)}` : 'dynamic interface';
+    return `object network O${rule.index}\n subnet ${rule.from.base} ${rule.from.size === 8 ? '255.255.255.248' : '255.255.255.252'}\n nat (${rule.real},${rule.mapped}) ${target}${rule.routeLookup ? ' route-lookup' : ''}`;
+  });
+  const definitions = [...blocks].map(([name, block]) => `object network ${name}\n subnet ${block.base} ${block.size === 8 ? '255.255.255.248' : '255.255.255.252'}`);
+  return config([...definitions, ...object, ...manual, 'route outside 0.0.0.0 0.0.0.0 192.0.2.254', 'route dmz 10.8.0.0 255.255.0.0 10.2.0.254',
+    'route inside 10.7.0.0 255.255.0.0 10.1.0.254', 'access-list ALL extended permit ip any any', 'access-group ALL global'].join('\n'), dmz)
+    .replace('10.0.0.1 255', '10.1.0.1 255').replace('10.0.2.1 255', '10.2.0.1 255');
+}
+
+/** The rule set as the comment states it. Returns the expected result in outcomeOf's words. */
+function expected(rules, ingress, source, destination) {
+  const translated = (rule) => (rule.type === 'dynamic' ? number(PORTS_OF[rule.mapped]) : moved(rule.from, rule.to, source));
+  const manual = (section) => {
+    for (const rule of rules.filter((each) => each.section === section)) {
+      const far = rule.destination;
+      if (ingress === rule.real && inBlock(rule.from, source) && (!far || inBlock(far.mapped, destination))
+        && ((far && !rule.routeLookup) || routeOf(destination) === rule.mapped)) {
+        return { egress: rule.mapped, destination: far ? moved(far.mapped, far.real, destination) : destination, source: translated(rule), untranslated: Boolean(far) };
+      }
+      if (rule.type === 'static' && !rule.unidirectional && ingress === rule.mapped && inBlock(rule.to, destination) && (!far || inBlock(far.real, source))
+        && (!rule.routeLookup || routeOf(destination) === rule.real)) {
+        return { egress: rule.real, destination: moved(rule.to, rule.from, destination), source: far ? moved(far.real, far.mapped, source) : source, untranslated: true };
+      }
+    }
+    return null;
+  };
+  const objects = () => {
+    const size = (rule) => rule.from.size;
+    const ordered = rules.filter((each) => each.section === 2).sort((a, b) => (a.type === 'dynamic') - (b.type === 'dynamic')
+      || size(a) - size(b) || Number(number(a.from.base) - number(b.from.base)) || String(a.index).localeCompare(String(b.index)));
+    const back = ordered.find((rule) => rule.type === 'static' && ingress === rule.mapped && inBlock(rule.to, destination)
+      && (!rule.routeLookup || routeOf(destination) === rule.real));
+    const egress = back ? back.real : routeOf(destination);
+    const out = ordered.find((rule) => ingress === rule.real && inBlock(rule.from, source) && egress === rule.mapped);
+    if (!back && !out) return null;
+    return { egress, destination: back ? moved(back.to, back.from, destination) : destination, source: out ? translated(out) : source, untranslated: Boolean(back) };
+  };
+  const found = manual(1) ?? objects() ?? manual(3) ?? { egress: routeOf(destination), destination, source, untranslated: false };
+  if (!found.untranslated && Object.values(PORTS_OF).includes(dotted(destination))) return 'self';
+  if (found.egress === ingress) return 'same-link';
+  return `${found.egress} ${dotted(found.destination)}:80${found.source === source ? '' : ` from ${dotted(found.source)}`}`;
+}
+
+packetTest('random NAT tables over all three sections agree with the stated rule set', () => {
+  const random = randomizer(20261225);
+  const pick = (list) => list[random() % list.length];
+  for (let table = 0; table < 400; table++) {
+    const rules = randomRules(random);
+    const text = natConfig(rules);
+    const firewall = readAsa(text);
+    assert.deepEqual(firewall.notUnderstood, [], text);
+    // Only translation is compared here; the reverse-path check is a stage of its own.
+    const translationOnly = { ...firewall, stages: firewall.stages.slice(0, 1) };
+    // Most packets are aimed at what the rules name, or they would seldom match two rules at once.
+    const used = rules.flatMap((rule) => [rule.from, rule.to, rule.destination?.mapped, rule.destination?.real].filter(Boolean));
+    const ends = rules.flatMap((rule) => [rule.real, rule.mapped]);
+    for (let i = 0; i < 300; i++) {
+      const ingress = ends.length && random() % 4 ? pick(ends) : pick(Object.keys(PORTS_OF));
+      const address = () => {
+        if (used.length && random() % 5) {
+          const block = pick(used);
+          return dotted(number(block.base) + BigInt(random() % block.size));
+        }
+        return random() % 3 ? dotted(number(pick(NETS)) + BigInt(random() % 4)) : pick(Object.values(PORTS_OF));
+      };
+      const [source, destination] = [address(), address()];
+      const want = expected(rules, ingress, number(source), number(destination));
+      const got = outcomeOf(translationOnly, ingress, source, destination, 80);
+      assert.equal(got, want, `table ${table}: ${ingress} ${source} -> ${destination}\n${text}`);
+    }
+  }
+});
+
+test('Minor 2: an inline mapped address in object NAT takes the size of the real subnet', () => {
+  const nat = (mapped) => readAsa(config(`object network S
+ subnet 10.4.0.0 255.255.255.0
+ nat (inside,outside) static ${mapped}`));
+  assert.deepEqual(nat('192.0.2.0').notUnderstood, []);
+  assert.deepEqual(nat('192.0.2.0').snat[0].to.map.map((piece) => [formatIp({ family: 4, value: piece.toLow }), Number(piece.high - piece.low)]), [['192.0.2.0', 255]]);
+  assert.equal(nat('192.0.2.7').notUnderstood.length, 1);
+});
+
