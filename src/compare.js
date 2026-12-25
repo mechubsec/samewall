@@ -961,7 +961,11 @@ function buildReport(context, left, right, map, contexts) {
   const unsettled = unsure.length ? `${atLeast('unsure')}${plural(unsure.length, 'thing')} the configs cannot settle` : '';
   let headline = 'These two firewalls treat every packet the same, for the traffic compared.';
   if (alone) headline = `${sentenceOfNothing}.${contexts ? ' Traffic between routing tables is not compared in this version.' : ''}`;
-  else if (verdict === 'different') headline = `These two firewalls do not treat every packet the same: ${count}${unsettled ? `, and ${unsettled}` : ''}.`;
+  else if (verdict === 'different') {
+    const unread = left.notUnderstood.length + right.notUnderstood.length;
+    const missed = unread ? `; ${plural(unread, 'statement')} ${unread === 1 ? 'was' : 'were'} not understood` : '';
+    headline = `These two firewalls do not treat every packet the same: ${count}${unsettled ? `, and ${unsettled}` : ''}${missed}.`;
+  }
   else if (context.unsettled || blockers.length) {
     const reason = unsure.length ? `${unsure[0].why[0]} (${plural(unsure.length, 'thing')})` : '';
     const blocked = blockers.length ? `${blockers[0]}${blockers.length > 1 ? `, and ${plural(blockers.length - 1, 'more reason')}` : ''}` : '';

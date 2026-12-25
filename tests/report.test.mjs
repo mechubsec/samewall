@@ -52,6 +52,18 @@ test('text: verdict first, then differences, unsettled, not compared', () => {
   for (const line of text.split('\n')) assert.ok(line.length <= 80, line);
 });
 
+test('text and markdown: a cut list and the changed lines are shown', () => {
+  const report = { ...fixture(), cut: true, changedLines: { left: [3, 4], right: [9] } };
+  for (const shown of [toText(report), toMarkdown(report)]) {
+    assert.match(shown, /Not every difference is listed/);
+    assert.match(shown, /Changed lines/);
+    assert.match(shown, /old: (` )?lines 3-4/);
+    assert.match(shown, /new: (` )?line 9/);
+  }
+  assert.ok(!toText(fixture()).includes('Not every'));
+  assert.ok(!toText({ ...fixture(), changedLines: { left: [], right: [] } }).includes('Changed lines'));
+});
+
 test('text: color only when asked for', () => {
   assert.ok(toText(fixture(), { color: true }).startsWith('\u001b[1;31mDIFFERENT\u001b[0m\n'));
 });

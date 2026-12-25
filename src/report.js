@@ -84,11 +84,14 @@ function outline(report) {
     if (!how) return ['not mapped', `${left ?? right}`];
     return [`by ${how}`, left === right ? `${left}` : `${left} = ${right}`];
   };
+  const changed = Object.entries(sides).map(([key, word]) => [word, lineList(report.changedLines?.[key]).slice(2, -1)]).filter(([, lines]) => lines);
   const sections = [
+    ['Cut short', report.cut ? [['-', 'Not every difference is listed: there are too many. Fix these and compare again.']] : []],
     ['Differences', report.differences.map(differenceEntry), true],
     ['Could not be settled', report.unsure.map(differenceEntry), true],
     ['Why it cannot be "same"', report.blockers.map((why) => ['-', why])],
     ['Assumptions', report.assumptions.map((assumption) => ['-', assumption])],
+    ['Changed lines', changed],
     ['Not understood', report.notUnderstood.map((each) => [`${sides[each.side]} line ${Number(each.line)}`, each.text])],
     ['Links', report.links.map(link)],
     ['Not compared', report.notCompared.map((each) => [sides[each.side], `${each.what}${lineList(each.lines)}`])],

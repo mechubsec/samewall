@@ -20,6 +20,8 @@
     { "left": "dmz", "right": "ge-0/0/2.0", "how": "map" },
     { "left": "wan2", "right": null, "how": "gone" }
   ],
+  "cut": false,
+  "changedLines": null,
   "differences": [
     {
       "kind": "closed", "cause": "policy", "ipVersion": 4,
