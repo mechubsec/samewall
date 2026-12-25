@@ -956,7 +956,7 @@ function blockersOf(context, left, right, map) {
     for (const entry of alone) {
       if (!theirs.notUnderstood.some((other) => other.text === entry.text && other.key !== entry.key)) {
         blockers.push(`line ${entry.line} of the ${word} config was not understood: ${entry.text}`);
-      } else if (word === 'old') blockers.push(`${entry.text} (line ${entry.line}) is on both sides, but something it depends on differs`);
+      } else if (word === 'old') blockers.push(`${entry.text} (line ${entry.line}) is on both sides, but it or something it depends on differs`);
     }
     if (alone.length) lonely = true;
     if (word === 'old') matched.push(...mine.notUnderstood.filter((entry) => !alone.includes(entry)));
@@ -974,7 +974,7 @@ function blockersOf(context, left, right, map) {
         lonely = true;
         const { line, text, key } = rule.unread[0];
         if (!theirs.some((other) => other.rule.unread[0].text === text && other.rule.unread[0].key !== key)) blockers.push(`NAT rule ${rule.name} of the ${word} config was not fully understood (line ${line}: ${text})`);
-        else if (word === 'old') blockers.push(`${text} (line ${line}) is on both sides, but something it depends on differs`);
+        else if (word === 'old') blockers.push(`${text} (line ${line}) is on both sides, but it or something it depends on differs`);
       }
     }
   }

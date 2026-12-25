@@ -442,7 +442,7 @@ test('"different" says in the headline how many statements were not understood',
 
 test('a statement with one text and two keys says that something behind it differs', () => {
   const lines = (key) => ({ notUnderstood: [{ line: 4, text: 'set odd thing', key, shared: true, scope: 'policy' }] });
-  assert.deepEqual(compare(lines('one'), lines('two')).blockers, ['set odd thing (line 4) is on both sides, but something it depends on differs']);
+  assert.deepEqual(compare(lines('one'), lines('two')).blockers, ['set odd thing (line 4) is on both sides, but it or something it depends on differs']);
 });
 
 test('an assumption across vendors is listed and is not a plain same', () => {
