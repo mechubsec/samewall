@@ -655,3 +655,20 @@ test('an interface without IPv6 configured: whether it takes IPv6 packets is not
   assert.deepEqual(firewall.links.map((link) => [link.name, link.carries]), [['outside', { 6: null }], ['inside', { 6: null }], ['dmz', undefined]]);
   assert.deepEqual(readAsa(office).links.map((link) => link.carries?.[6]), [undefined, undefined, null, null, null]);
 });
+
+test('conditions that are true for some traffic and not other traffic are marked real', () => {
+  const rule = (time) => rulesOf(config(`time-range T
+${time.map((each) => ` ${each}`).join('\n')}
+object network SITE
+ fqdn updates.example.com
+access-list A extended permit tcp user LOCAL\\alex any object SITE eq 443 time-range T
+access-group A in interface inside`))[0].match;
+  const real = (time) => rule(time).conditions.flat().map((each) => each.real ?? false);
+  assert.equal(rule(['periodic daily 9:00 to 17:00']).destination.conditions[0].real, true);
+  assert.deepEqual(real(['periodic daily 9:00 to 17:00']), [true, true]);
+  assert.deepEqual(real(['periodic monday 8:00 to friday 17:00']), [true, true]);
+  assert.deepEqual(real(['absolute start 09:00 24 December 2026 end 09:00 25 December 2026']), [true, false]);
+  assert.deepEqual(real(['absolute end 09:00 25 December 2026', 'periodic daily 9:00 to 17:00']), [true, false]);
+  const vpn = rulesOf(config('crypto map M interface outside\naccess-list A extended deny ip any any\naccess-group A in interface outside'));
+  assert.equal(vpn[0].match.conditions[0][0].real, undefined);
+});

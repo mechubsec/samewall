@@ -282,7 +282,7 @@ export function readAsa(text, { context } = {}) {
     return rangeOf(prefix);
   };
 
-  const fqdn = (version4or6, host, line) => condition(`fqdn:${host.toLowerCase()}`, `FQDN ${host}`, line, { assumption: true, version: version4or6 });
+  const fqdn = (version4or6, host, line) => condition(`fqdn:${host.toLowerCase()}`, `FQDN ${host}`, line, { assumption: true, real: true, version: version4or6 });
 
   const objectAddresses = (name) => {
     const object = objects.get(name);
@@ -468,7 +468,7 @@ export function readAsa(text, { context } = {}) {
     while (['user', 'user-group', 'object-group-user', 'security-group', 'object-group-security'].includes(words[next])) {
       const length = words[next] === 'security-group' ? 3 : 2;
       const statement = words.slice(next, next + length).join(' ');
-      lists.push([condition(`asa:identity:${closure(statement)}`, statement, line)]);
+      lists.push([condition(`asa:identity:${closure(statement)}`, statement, line, { real: true })]);
       next += length;
     }
     return next;
@@ -526,7 +526,8 @@ export function readAsa(text, { context } = {}) {
       // The shared form leaves clocks and time zones out, hence an assumption.
       if (schedule !== '') {
         const key = schedule ? `schedule:${schedule}` : `asa:schedule:${closure([...zoneTexts, ...statements])}`;
-        narrowing.push([condition(key, `time range ${words[at + 1]}`, block.line, { assumption: Boolean(schedule) })]);
+        const recurring = statements.length > 0 && statements.every((each) => each.startsWith('periodic '));
+        narrowing.push([condition(key, `time range ${words[at + 1]}`, block.line, { assumption: Boolean(schedule), ...(recurring && { real: true }) })]);
       }
       at += 2;
     }
