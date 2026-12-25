@@ -38,7 +38,11 @@ Input is the running config as XML of one firewall. On a Panorama-managed firewa
 
 - Application dependencies and implicitly allowed applications.
 - Directory group membership, and dynamic content (predefined applications, lists): only the config is compared.
-- An interface with IPv6 disabled is not treated as refusing IPv6 packets; it only has no IPv6 address.
+- An interface without `ipv6 enabled` is marked as dropping IPv6 that arrives on it: the global counter
+  `flow_ipv6_disabled`, "IPv6 disabled on interface", has drop severity
+  ([knowledge base, global counters](https://knowledgebase.paloaltonetworks.com/KCSArticleDetail?id=kA10g000000CloNCAS),
+  read through a search summary). With IPv6 firewalling turned off globally, the documentation does not say what
+  happens to IPv6 packets on an enabled interface, so that is unsettled.
 - VLAN tags of sub-interfaces, path monitoring, zone protection, security profiles, QoS, decryption, DoS rules
   (each listed, including those that deny), NAT pool fallback, DNS rewrite
   and IPsec selectors are listed as not compared.
