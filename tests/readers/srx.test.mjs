@@ -162,6 +162,27 @@ ${policy('p', '', 'source-address lan destination-address any application [ mine
   assert.deepEqual(rule.unread, []);
 });
 
+test('predefined applications are those of Junos 23.4R2', () => {
+  const read = (name) => {
+    const rule = only(policy('p', '', `source-address lan destination-address any application ${name}`));
+    return [rule.unread.length ? 'unread' : services(rule.match.services), ...rule.match.services.conditions.map((each) => each.key)];
+  };
+  assert.deepEqual(read('junos-smtps'), ['6/587-587 6/465-465']);
+  assert.deepEqual(read('junos-ping'), ['1']);
+  assert.deepEqual(read('junos-pingv6'), ['58']);
+  assert.deepEqual(read('junos-icmp-ping'), ['1/icmp8']);
+  assert.deepEqual(read('junos-netbios-session'), ['6/139-139']);
+  assert.deepEqual(read('junos-smb-session'), ['6/445-445']);
+  assert.deepEqual(read('junos-vnc'), ['6/5800-5800 6/5900-5900']);
+  assert.deepEqual(read('junos-ms-rpc-tcp'), ['6/135-135']);
+  assert.deepEqual(read('junos-ms-rpc-epm'), ['', 'srx:rpc:6 uuid e1af8308-5d1f-11c9-91a4-08002b14a0fa']);
+  assert.deepEqual(read('junos-sun-rpc-nfs'), ['6/111-111 17/111-111', 'srx:rpc:6 program 100000', 'srx:rpc:17 program 100000',
+    'srx:rpc:6 program 100003', 'srx:rpc:17 program 100003']);
+  assert.deepEqual(read('any'), ['any']);
+  assert.deepEqual(read('junos-snmp'), ['unread']);
+  assert.deepEqual(read('junos-persistent-nat'), ['unread']);
+});
+
 test('app names are shared only where the table is certain', () => {
   assert.equal(sharedAppName('srx', 'junos:HTTPS'), 'https');
   assert.equal(sharedAppName('fortigate', 'HTTPS'), 'https');

@@ -29,13 +29,49 @@ const udp = (low, high = low) => term(17, [low, high]);
 const icmp = (protocol, type, code = null) => term(protocol, null, { type, code });
 const both = (low, high = low) => [tcp(low, high), udp(low, high)];
 
+/** An application found by RPC program or UUID: which packets those are, a header does not say. */
+const rpc = (protocol, id) => ({ protocol, rpc: id });
+
+/** UUIDs of the MS-RPC applications, all TCP. */
+const UUIDS = {
+  epm: 'e1af8308-5d1f-11c9-91a4-08002b14a0fa',
+  'msexchange-directory-rfr': '1544f5e0-613c-11d1-93df-00c04fd7bd09',
+  'msexchange-info-store': 'a4f1db00-ca47-1067-b31f-00dd010662da',
+  'msexchange-directory-nsp': 'f5cc5a18-4264-101a-8c59-08002b2f8426',
+  'wmic-admin': 'a9e69610-b80d-11d0-b9b9-00a0c922e750',
+  'wmic-webm-level1login': 'f309ad18-d86a-11d0-a075-00c04fb68820',
+  'wmic-webm-objectsink': '7c857801-7381-11cf-884d-00aa004b2e24',
+  'wmic-webm-services': '9556dc99-828c-11cf-a37e-00aa003240c7',
+  'wmic-webm-callresult': '44aca675-e8fc-11d0-a07c-00c04fb68820',
+  'wmic-webm-login-clientid': 'd4781cd6-e5d3-44df-ad94-930efe48a887',
+  'wmic-webm-login-helper': '541679ab-2e5f-11d3-b34e-00104bcc4b4a',
+  'wmic-webm-refreshing-services': '2c9273e0-1dc3-11d3-b364-00105a1f8177',
+  'wmic-webm-remote-refresher': 'f1e9c5b2-f59b-11d2-b362-00105a1f8177',
+  'wmic-webm-shutdown': 'f309ad18-d86a-11d0-a075-00c04fb68820',
+  'wmic-webm-classobject': 'dc12a681-737f-11cf-884d-00aa004b2e24',
+  'wmic-admin2': '29822ab8-f302-11d0-9953-00c04fd919c1',
+  'wmic-mgmt': '8bc3f05e-d86b-11d0-a075-00c04fb68820',
+  'iis-com-1': 'a9e69612-b80d-11d0-b9b9-00a0c922e750',
+  'iis-com-adminbase': '70b51430-b6ca-11d0-b9b9-00a0c922e750',
+};
+
+/** Sun RPC program numbers, each as a -tcp and a -udp application. */
+const PROGRAMS = {
+  portmap: 100000, nfs: 100003, mountd: 100005, ypbind: 100007, status: 100024, ypserv: 100004, rquotad: 100011,
+  nlockmgr: 100021, ruserd: 100002, sadmind: 100232, sprayd: 100012, walld: 100008, any: 1610612735,
+};
+
 /**
- * Predefined applications, as listed by `show configuration groups junos-defaults applications`.
- * Applications defined by an RPC program or UUID are left out: a name that is missing is unread.
+ * Predefined applications, from `show configuration groups junos-defaults applications` on Junos 23.4R2.
+ * A name that is missing is unread. An `application-protocol` only picks the ALG for the session, so matching is by
+ * protocol, port, ICMP type, RPC program or UUID.
  */
 const PREDEFINED = new Map(Object.entries({
   'junos-aol': [tcp(5190, 5193)], 'junos-bgp': [tcp(179)], 'junos-biff': [udp(512)], 'junos-bootpc': [udp(68)],
-  'junos-bootps': [udp(67)], 'junos-chargen': [udp(19)], 'junos-cvspserver': [tcp(2401)],
+  'junos-bootps': [udp(67)], 'junos-chargen': [udp(19)], 'junos-cvspserver': [tcp(2401)], 'junos-ftp-data': [tcp(20)],
+  'junos-geneve': [udp(6081)], 'junos-gprs-gtp-c': [udp(2123)], 'junos-gprs-gtp-u': [udp(2152)], 'junos-gprs-gtp-v0': [udp(3386)],
+  'junos-gtp': [udp(2123)], 'junos-pop3s': [tcp(995)], 'junos-rdp': [tcp(3389)], 'junos-smtps': [tcp(587), tcp(465)],
+  'junos-twamp': [tcp(862)], 'junos-vxlan': [udp(4789)],
   'junos-dhcp-client': [udp(68)], 'junos-dhcp-relay': [udp(67)], 'junos-dhcp-server': [udp(67)],
   'junos-discard': [udp(9)], 'junos-dns-tcp': [tcp(53)], 'junos-dns-udp': [udp(53)], 'junos-echo': [udp(7)],
   'junos-finger': [tcp(79)], 'junos-ftp': [tcp(21)], 'junos-gnutella': [udp(6346, 6347)], 'junos-gopher': [tcp(70)],
@@ -69,18 +105,45 @@ const PREDEFINED = new Map(Object.entries({
   'junos-sun-rpc-tcp': [tcp(111)], 'junos-sun-rpc-udp': [udp(111)], 'junos-syslog': [udp(514)], 'junos-tacacs': [tcp(49)],
   'junos-tacacs-ds': [tcp(65)], 'junos-talk': [udp(517), tcp(517)], 'junos-tcp-any': [term(6)], 'junos-telnet': [tcp(23)],
   'junos-tftp': [udp(69)], 'junos-udp-any': [term(17)], 'junos-uucp': [udp(540)], 'junos-vdo-live': [udp(7000, 7010)],
-  'junos-vnc': [tcp(5800)], 'junos-wais': [tcp(210)], 'junos-who': [udp(513)], 'junos-whois': [tcp(43)],
+  'junos-vnc': [tcp(5800), tcp(5900)], 'junos-wais': [tcp(210)], 'junos-who': [udp(513)], 'junos-whois': [tcp(43)],
   'junos-winframe': [tcp(1494)], 'junos-wxcontrol': [tcp(3578)], 'junos-x-windows': [tcp(6000, 6063)],
   'junos-xnm-clear-text': [tcp(3221)], 'junos-xnm-ssl': [tcp(3220)],
   'junos-ymsg': [...both(5000, 5010), ...both(5050)],
+  ...Object.fromEntries(Object.entries(UUIDS).map(([name, uuid]) => [`junos-ms-rpc-${name}`, [rpc(6, `uuid ${uuid}`)]])),
+  'junos-ms-rpc-uuid-any-tcp': [rpc(6, 'uuid ffffffff-ffff-ffff-ffff-ffffffffffff')],
+  'junos-ms-rpc-uuid-any-udp': [rpc(17, 'uuid ffffffff-ffff-ffff-ffff-ffffffffffff')],
+  ...Object.fromEntries(Object.entries(PROGRAMS).flatMap(([name, program]) => [['tcp', 6], ['udp', 17]]
+    .map(([transport, protocol]) => [`junos-sun-rpc-${name}-${transport}`, [rpc(protocol, `program ${program}`)]]))),
 }));
+
+const msRpc = (...names) => names.map((name) => `junos-ms-rpc-${name}`);
+const sunRpc = (...names) => ['', ...names.map((name) => `-${name}`)].flatMap((name) => [`junos-sun-rpc${name}-tcp`, `junos-sun-rpc${name}-udp`]);
 
 const PREDEFINED_SETS = new Map(Object.entries({
   'junos-cifs': ['junos-netbios-session', 'junos-smb-session'],
+  'junos-gprs-gtp': ['junos-gprs-gtp-c', 'junos-gprs-gtp-u', 'junos-gprs-gtp-v0'],
   'junos-mgcp': ['junos-mgcp-ua', 'junos-mgcp-ca'],
-  'junos-ms-rpc': ['junos-ms-rpc-tcp', 'junos-ms-rpc-udp'],
+  'junos-ms-rpc': msRpc('tcp', 'udp'),
+  'junos-ms-rpc-any': msRpc('tcp', 'udp', 'uuid-any-tcp', 'uuid-any-udp'),
+  'junos-ms-rpc-iis-com': msRpc('tcp', 'iis-com-1', 'iis-com-adminbase'),
+  'junos-ms-rpc-msexchange': msRpc('tcp', 'udp', 'epm', 'msexchange-directory-rfr', 'msexchange-info-store', 'msexchange-directory-nsp'),
+  'junos-ms-rpc-wmic': msRpc('tcp', 'wmic-admin', 'wmic-admin2', 'wmic-webm-level1login', 'wmic-mgmt'),
   'junos-routing-inbound': ['junos-bgp', 'junos-rip', 'junos-ldp-tcp', 'junos-ldp-udp'],
-  'junos-sun-rpc': ['junos-sun-rpc-tcp', 'junos-sun-rpc-udp'],
+  'junos-sun-rpc': sunRpc(),
+  'junos-sun-rpc-any': sunRpc('any'),
+  'junos-sun-rpc-mountd': sunRpc('portmap', 'mountd'),
+  'junos-sun-rpc-nfs': sunRpc('portmap', 'nfs'),
+  'junos-sun-rpc-nfs-access': sunRpc('portmap', 'nfs', 'mountd'),
+  'junos-sun-rpc-nlockmgr': sunRpc('portmap', 'nlockmgr'),
+  'junos-sun-rpc-portmap': sunRpc('portmap'),
+  'junos-sun-rpc-rquotad': sunRpc('portmap', 'rquotad'),
+  'junos-sun-rpc-ruserd': sunRpc('portmap', 'ruserd'),
+  'junos-sun-rpc-sadmind': sunRpc('portmap', 'sadmind'),
+  'junos-sun-rpc-sprayd': sunRpc('portmap', 'sprayd'),
+  'junos-sun-rpc-status': sunRpc('portmap', 'status'),
+  'junos-sun-rpc-walld': sunRpc('portmap', 'walld'),
+  'junos-sun-rpc-ypbind': sunRpc('portmap', 'ypbind'),
+  'junos-sun-rpc-ypserv': sunRpc('portmap', 'ypserv'),
 }));
 
 // ---------------------------------------------------------------- statements
@@ -428,7 +491,8 @@ function addApplicationFields(context, app, fields, tokens) {
     if (['description', 'inactivity-timeout', 'application-protocol', 'alg'].includes(key)) continue;
     if (key === 'protocol') {
       const number = protocolNumber(value);
-      if (number === null || (fields.protocol ?? number) !== number) return spoil(context, app);
+      // Junos writes its own "any" application as protocol 0, so 0 in a custom one is not taken literally.
+      if (!number || (fields.protocol ?? number) !== number) return spoil(context, app);
       fields.protocol = number;
     } else if (key === 'destination-port' || key === 'source-port') {
       const whole = portNumber(value);
@@ -859,7 +923,11 @@ function resolveApplication(model, name, into, line, seen = new Set()) {
   }
   const app = model.applications.get(name);
   if (!app) {
-    if (PREDEFINED.has(name)) return void into.terms.push(...PREDEFINED.get(name));
+    for (const each of PREDEFINED.get(name) ?? []) {
+      if (each.rpc) into.conditions.push(condition(`srx:rpc:${each.protocol} ${each.rpc}`, `application ${name}`, [line]));
+      else into.terms.push(each);
+    }
+    if (PREDEFINED.has(name)) return;
     return void into.problems.push({ line, text: `application ${name} is not known` });
   }
   into.problems.push(...app.broken);
@@ -930,7 +998,7 @@ function policyRules(state, name, raw, from, to) {
     if (each === 'junos-defaults') {
       const key = `srx:junos-defaults:${[...dynamic].sort().join(',')}`;
       services.conditions.push(condition(key, 'the default ports of the dynamic application', lines));
-    } else resolveApplication(model, each, { terms: services.terms, problems }, lines[0]);
+    } else resolveApplication(model, each, { terms: services.terms, conditions: services.conditions, problems }, lines[0]);
   }
   if (!applications.length) services.terms.push(term('any'));
   if (dynamic.includes('none')) problems.push({ line: lines[0], text: 'dynamic-application none' });
@@ -1005,8 +1073,9 @@ function natMatch(state, kind, raw, problems) {
   const destination = side('destination-address');
   if (kind === 'source' ? !source && !destination : !destination) problems.push({ line, text: 'the NAT rule has no address to match' });
 
-  const applications = { terms: [], problems };
+  const applications = { terms: [], conditions: [], problems };
   for (const name of criteria.get('application') ?? []) resolveApplication(state.model, name, applications, line);
+  if (applications.conditions.length) problems.push({ line, text: 'a NAT rule that matches an RPC application' });
   const sourcePorts = criteria.get('source-port') ?? [null];
   const destinationPorts = criteria.get('destination-port') ?? [null];
   let protocols = criteria.get('protocol') ?? ['any'];

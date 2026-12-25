@@ -4,8 +4,9 @@ What the reader does not judge, or judges on weaker evidence. None of it has bee
 
 ## Read as "can't tell"
 
-- An application that is not in the reader's table, including `junos-snmp`, `junos-smtps`, `junos-pop3s`, `junos-rdp`, `junos-vxlan`
-  and every application defined by an RPC program or UUID. The rule is unread.
+- An application that is not in the reader's table, such as `junos-snmp` (Junos has none), `junos-persistent-nat` (ports on
+  protocol 255) and `junos-gprs-sctp` (port 0). A custom application matched by RPC program or UUID. The rule is unread.
+- Predefined applications matched by RPC program or UUID are a yes/no condition.
 - Policy-based VPN (`then permit tunnel`), firewall authentication, `uac-policy` and any application service that is not an inspection profile.
 - Destination NAT to a pool of several addresses, NAT64 and NPTv6, static NAT that does not map one to one, and a pool in another routing instance.
 - A packet that a more specific NAT rule set covers but none of its rules match: whether a less specific rule set is then tried is a condition.
@@ -17,8 +18,9 @@ What the reader does not judge, or judges on weaker evidence. None of it has bee
 
 ## Assumptions
 
-- The predefined application table comes from published `junos-defaults` listings of older releases, not from Juniper's current documentation,
-  which names applications differently and gives no protocol for many of them. A release may define a name differently.
+- The predefined application table is `junos-defaults` as read from Junos 23.4R2. Other releases can differ.
+- An ALG (`application-protocol`) does not change which first packets match. The sessions it opens later (FTP data, SIP media)
+  belong to the first one and are not compared, and a custom application with a different ALG setting is not told apart.
 - `permit destination-address drop-translated` and `drop-untranslated` drop the refused packets; they are not passed to the next policy.
   The CLI reference says "drop", but does not say this in so many words.
 - With `dynamic-application`, the first packet is judged by a yes/no condition for the application. Unified policies can permit
