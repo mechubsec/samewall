@@ -444,9 +444,15 @@ export function readPanos(text, { context } = {}) {
       const nextHop = hop && ['ip-address', 'ipv6-address'].includes(hop.name) ? parseIp(addressText(hop.text).split('/')[0]) : null;
       const drop = hop?.name === 'discard';
       const out = drop ? 'drop' : child(each, 'interface')?.text ?? (nextHop ? linkFor(nextHop) : undefined);
-      const distance = Number(child(each, 'admin-dist')?.text ?? at(router, `admin-dists/${family === 4 ? 'static' : 'static-ipv6'}`)?.text ?? 10);
-      const metric = Number(child(each, 'metric')?.text ?? 10);
-      if (!Number.isInteger(distance) || !Number.isInteger(metric) || prefix?.family !== family || (hop && !nextHop && !drop) || (out !== 'drop' && !linkNames.has(out))) {
+      const number = (node) => {
+        const value = Number(node?.text ?? 10);
+        if (Number.isInteger(value)) return value;
+        lost('routes', node, place, `${node.name} ${node.text} of static route ${each.entry}`);
+        return 10;
+      };
+      const distance = number(child(each, 'admin-dist') ?? at(router, `admin-dists/${family === 4 ? 'static' : 'static-ipv6'}`) ?? undefined);
+      const metric = number(child(each, 'metric'));
+      if (prefix?.family !== family || (hop && !nextHop && !drop) || (out !== 'drop' && !linkNames.has(out))) {
         lost('routes', each, 'static-route', `static route ${each.entry}`);
         continue;
       }
@@ -910,7 +916,8 @@ export function readPanos(text, { context } = {}) {
       unknownFields(destination, words('translated-address translated-port dns-rewrite'), problems);
       if (whole(child(destination, 'dns-rewrite'))) firewall.notCompared.push({ what: `DNS rewrite on NAT rule ${name}`, lines: [line] });
       const target = child(destination, 'translated-address');
-      const to = target ? oneRange(resolved([target.text], line, problems)) : null;
+      const found = target ? oneRange(resolved([target.text], line, problems)) : null;
+      const to = found?.family === 4 ? found : null;
       const originals = match.destination.ranges;
       if (!to || match.destination.conditions.length || members(child(node, 'destination')).includes('any')) {
         problems.push({ why: 'destination translation that cannot be expressed' });
@@ -924,10 +931,12 @@ export function readPanos(text, { context } = {}) {
       const port = child(destination, 'translated-port');
       if (port) {
         const [given, ...more] = portList(port.text);
-        if (!given || given[0] !== given[1] || more.length) problems.push({ why: `translated-port ${port.text}` });
+        const readable = Boolean(given) && given[0] === given[1] && !more.length;
+        if (!readable) problems.push({ why: `translated-port ${port.text}` });
         const toPort = BigInt(given?.[0] ?? 0);
         const wanted = match.services.terms.flatMap((term) => (term.destinationPorts ? [term.destinationPorts] : [[0, 65535]]));
-        if (wanted.some(([low, high]) => high - low >= 256)) problems.push({ why: 'translated-port for a wide port range' });
+        if (!readable) ports.length = 0;
+        else if (wanted.some(([low, high]) => high - low >= 256)) problems.push({ why: 'translated-port for a wide port range' });
         else {
           const all = new Set(wanted.flatMap(([low, high]) => Array.from({ length: high - low + 1 }, (_, i) => low + i)));
           for (const each of all) ports.push({ low: BigInt(each), high: BigInt(each), toLow: toPort });
@@ -966,7 +975,7 @@ export function readPanos(text, { context } = {}) {
         const target = child(kind, 'translated-address');
         const after = target ? oneRange(resolved([target.text], line, problems)) : null;
         const before = match.source.conditions.length ? null : oneRange(match.source.ranges);
-        if (!after || !before || before.family !== 4 || sizeOf(before) !== sizeOf(after)) problems.push({ why: 'static translation that cannot be expressed' });
+        if (after?.family !== 4 || !before || before.family !== 4 || sizeOf(before) !== sizeOf(after)) problems.push({ why: 'static translation that cannot be expressed' });
         else {
           to = { kind: 'mapped', ranges: [], map: [{ low: before.low, high: before.high, toLow: after.low }], keepsPort: true };
           if (flag(kind, 'bi-directional', problems)) {
@@ -987,12 +996,8 @@ export function readPanos(text, { context } = {}) {
       firewall.dnat.push({ name: ruleName, lines, in: ruleIn, originalOut: toLinks, match: ruleMatch, family: 4, map: ruleMap, ports: rulePorts, forcesOut: null, unread });
       firewall.snat.push({ name: ruleName, lines, in: ruleIn, out: toLinks, outView: 'original', match: ruleMatch, to: ruleTo, unread });
     };
-    if (unread.length) {
-      // The model cannot say "translates to something unknown", so this also has to block "same".
-      firewall.notUnderstood.push(...unread.map((each) => ({ ...each, scope: 'nat' })));
-      add(name, from, match, [], [], noTranslation());
-      continue;
-    }
+    // The model cannot say "translates to something unknown", so an unread rule also has to block "same".
+    firewall.notUnderstood.push(...unread.map((each) => ({ ...each, scope: 'nat' })));
     add(name, from, match, map, ports, to);
     if (reverse) add(claim(natNames, `${name} (reverse)`), 'any', reverse.match, reverse.map, [], noTranslation());
   }

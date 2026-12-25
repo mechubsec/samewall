@@ -711,3 +711,18 @@ test('wave 2 B: conditions that are true for some traffic are marked real', () =
   assert.deepEqual(real({}, '<schedule>s</schedule>', schedule('<recurring><daily/></recurring>')), [false]);
   assert.deepEqual(real({}, `<source-hip>${m('no-hip')}</source-hip>`), [false]);
 });
+
+test('wave 2 C: an unknown option keeps what was read of a route or NAT rule', () => {
+  const route = (body) => read(config({ routes: `<entry name="x"><destination>10.9.0.0/16</destination><interface>ethernet1/1</interface>${body}</entry>` }));
+  for (const body of ['<frob/>', '<metric>x</metric>', '<admin-dist>x</admin-dist>', '<nexthop><ip-address>192.0.2.9</ip-address><fqdn>a.example.com</fqdn></nexthop>']) {
+    assert.deepEqual([route(body).routes.length, route(body).notUnderstood.map((each) => each.scope)], [1, ['routes']], body);
+  }
+  assert.equal(route('<nexthop><next-lr>x</next-lr></nexthop>').routes.length, 0);
+  const nat = read(config({ nat: natRule('n', '<frob/><source-translation><dynamic-ip-and-port><translated-address><member>192.0.2.20</member></translated-address></dynamic-ip-and-port></source-translation><destination-translation><translated-address>10.0.0.9</translated-address></destination-translation>', { destination: m('192.0.2.9') }) }));
+  assert.deepEqual([nat.snat[0].to.kind, nat.dnat[0].map.length, nat.snat[0].unread.length, nat.notUnderstood.map((each) => each.scope)], ['pool', 1, 1, ['nat']]);
+  // what cannot be read is left out, and the model stays valid
+  const six = read(config({ nat: natRule('n', '<source-translation><static-ip><translated-address>2001:db8::1</translated-address><bi-directional>yes</bi-directional></static-ip></source-translation>', { source: m('10.0.0.10') }) }));
+  assert.deepEqual([six.snat[0].to.kind, six.dnat.length, six.dnat[0].unread.length > 0], ['none', 1, true]);
+  const port = read(config({ nat: natRule('n', '<destination-translation><translated-address>10.0.0.9</translated-address><translated-port>abc</translated-port></destination-translation>', { destination: m('192.0.2.9') }) }));
+  assert.deepEqual(port.dnat[0].ports, []);
+});
