@@ -60,8 +60,8 @@ Passed over, though they can matter:
 - `mtu` and `fragment`: packet sizes and fragments are not modeled.
 - `timeout`: how long a session lives is not modeled.
 - `class-map`, `policy-map`: take effect through `service-policy`, which is listed as not compared.
-- DNS server settings: a rule with an FQDN is compared by the name. A config with DNS settings and no
-  `dns domain-lookup` gets a different condition.
+- Name servers: a rule with an FQDN is compared by the name, and the servers are listed as not compared. Without
+  `dns domain-lookup` on any interface the condition is a different one.
 - `aaa-server`, `ldap`, `group-policy`, `tunnel-group`: who may use a VPN, and as what, is not compared.
 
 ## VPN (`sysopt connection permit-vpn`)

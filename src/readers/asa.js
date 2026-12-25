@@ -344,8 +344,8 @@ export function readAsa(text, { context } = {}) {
     return rangeOf(prefix);
   };
 
-  // Without a lookup interface an ASA resolves no name. A config with DNS settings but no lookup has turned it off.
-  const lookupOff = blocks.some((block) => block.text.startsWith('dns ')) && !blocks.some((block) => block.text.startsWith('dns domain-lookup '));
+  // Without a lookup interface an ASA resolves no name, whatever other DNS settings it has.
+  const lookupOff = !blocks.some((block) => block.text.startsWith('dns domain-lookup '));
   const fqdn = (version4or6, host, line) => condition(`fqdn:${host.toLowerCase()}${lookupOff ? ':asa:no-lookup' : ''}`, `FQDN ${host}`, line, { assumption: true, real: true, version: version4or6 });
 
   /** The one line that defines an object. For NAT, lines the reader does not know are reported and passed over. */
@@ -746,6 +746,9 @@ export function readAsa(text, { context } = {}) {
       notUnderstood(line, shown(statement), 'routes', statement);
     }
   }
+
+  const fqdnLines = blocks.flatMap((block) => block.children.filter((child) => child.text.startsWith('fqdn ')).map((child) => child.line));
+  if (fqdnLines.length) firewall.notCompared.push({ what: 'which name servers resolve FQDN objects', lines: fqdnLines });
 
   // How equal routes share traffic: traffic zones and their members, and the number of paths.
   const sharing = blocks.flatMap((block) => (/^zone /.test(block.text) ? [block.text]

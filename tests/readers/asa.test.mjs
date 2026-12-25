@@ -198,7 +198,8 @@ access-group A in interface inside`));
 });
 
 test('time range, user and fqdn narrow a rule with conditions', () => {
-  const rules = rulesOf(config(`time-range WORK
+  const rules = rulesOf(config(`dns domain-lookup outside
+time-range WORK
  periodic weekdays 8:00 to 17:00
 object network SITE
  fqdn v4 updates.example.com
@@ -1052,4 +1053,18 @@ ${lines.join('\n')}`, dmz));
   assert.equal(send(nat(exemptWeb, hideWeb), 5555), 'outside 10.9.0.7:80');
   assert.equal(send(nat(hideWeb, exemptWeb), 5555), 'outside 10.9.0.7:80 from 192.0.2.1');
   assert.equal(compareFirewalls(nat(exemptWeb, hideWeb), nat(hideWeb, exemptWeb)).verdict, 'different');
+});
+
+test('N2: without a lookup interface FQDN rules stop working, and name servers are not compared', () => {
+  const block = (dns) => readAsa(config(`${dns}object network BAD
+ fqdn v4 evil.example.com
+access-list A extended deny ip object BAD any
+access-list A extended permit ip any any
+access-group A in interface inside
+route outside 0.0.0.0 0.0.0.0 192.0.2.254`));
+  const on = 'dns domain-lookup outside\ndns server-group DefaultDNS\n name-server 192.0.2.53\n';
+  assert.notEqual(compareFirewalls(block(on), block('')).verdict, 'same');
+  assert.notEqual(compareFirewalls(block(on), block(on.replace('dns domain-lookup outside\n', ''))).verdict, 'same');
+  assert.ok(block(on).notCompared.some((each) => each.what.includes('name servers')));
+  assert.ok(!readAsa(config(on)).notCompared.some((each) => each.what.includes('name servers')));
 });
