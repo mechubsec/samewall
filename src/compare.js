@@ -393,14 +393,43 @@ const translated = ({ sets, family }, set, { offset, portOffset }) => {
   return `, ${parts.join(', ')}`;
 };
 
-const baseResult = (leaf, family) => {
+const ORDINAL = ['first', 'second', 'third'];
+
+/**
+ * The steps of a packet's path that explain what one side does, against what the other does: the rule that drops;
+ * the rule of the stage in which the other side drops; else every rule on the way.
+ */
+const explaining = (context, side, leaf, other) => {
+  if (leaf.outcome.kind === 'drop') return leaf.path.slice(-1);
+  const otherSide = side === 'left' ? 'right' : 'left';
+  const alike = context.firewalls[side].stages.length === context.firewalls[otherSide].stages.length;
+  const step = alike && other.outcome.kind === 'drop' ? leaf.path[other.path.length - 1] : undefined;
+  if (step) return [step];
+  return leaf.path;
+};
+
+/** " in the list with X", for a drop by no rule on a firewall that checks several lists. */
+const whichList = (context, space, side, leaf) => {
+  const { stages, links } = context.firewalls[side];
+  if (stages.length < 2 || !leaf.path.length) return '';
+  const nameOf = (id) => links.find((link) => context.ids[side].get(link.name) === id)?.name;
+  const from = space.sets.values(leaf.set, 'ingress', 256).ranges.flatMap(([low, high]) => Array.from({ length: high - low + 1 }, (_, i) => nameOf(low + i)));
+  const fits = (list, name) => list === 'any' || list.includes(name);
+  const index = leaf.path.length - 1;
+  const rule = stages[index].rules.find((each) => fits(each.out, nameOf(leaf.via)) && from.every((name) => fits(each.in, name)));
+  return rule ? ` in the list with ${rule.name}` : ` in the ${ORDINAL[index] ?? `${index + 1}th`} rule list`;
+};
+
+const resultOf = (context, space, side, leaf, steps) => {
+  const { family } = space;
   if (leaf.reason === 'not-carried') return `dropped, the interface does not carry IPv${family}`;
   if (leaf.outcome.kind === 'self') return 'delivered to the firewall itself';
   if (leaf.outcome.kind === 'same-link') return 'sent back out of the link it came in on';
   if (leaf.reason === 'no-route') return 'dropped, there is no route or the link is off';
   const allowed = leaf.outcome.kind === 'forward';
-  if (leaf.rule === null) return allowed ? 'allowed by default' : 'dropped, no rule matches';
-  return `${allowed ? 'allowed' : 'dropped'} by ${leaf.rule}`;
+  const names = steps.map((step) => step.rule).filter((name) => name !== null);
+  if (names.length) return `${allowed ? 'allowed' : 'dropped'} by ${joined(names)}`;
+  return allowed ? 'allowed by default' : `dropped, no rule matches${whichList(context, space, side, leaf)}`;
 };
 
 function addPair(context, space, groups, pair) {
@@ -410,7 +439,14 @@ function addPair(context, space, groups, pair) {
   const why = isUnsure ? reasonsFor(context, space, pair) : [];
   const sides = {};
   for (const [side, leaf] of [['left', left], ['right', right]]) {
-    sides[side] = { result: baseResult(leaf, space.family) + detailOf(context, space, leaf, cause), rule: leaf.rule, ruleIndex: leaf.ruleIndex };
+    const steps = explaining(context, side, leaf, side === 'left' ? right : left);
+    const step = steps.find((each) => each.ruleIndex !== null);
+    sides[side] = {
+      result: resultOf(context, space, side, leaf, steps) + detailOf(context, space, leaf, cause),
+      rule: step?.rule ?? null,
+      ruleIndex: step?.ruleIndex ?? null,
+      also: leaf.path.map((each) => each.ruleIndex),
+    };
     if (cause === 'destination-nat') sides[side].translation = leaf.translation;
     if (isUnsure) sides[side] = dependsOn(context, space, pair, side) ?? sides[side];
   }
@@ -424,7 +460,7 @@ function addPair(context, space, groups, pair) {
     'source-nat': (leaf) => leaf.nominal,
   };
   const identity = cause === 'policy'
-    ? [sides.left.result, sides.right.result, left.ruleIndex, right.ruleIndex, left.dnat, right.dnat]
+    ? [sides.left.result, sides.right.result, sides.left.also, sides.right.also, left.dnat, right.dnat]
     : [about[cause](left), about[cause](right)];
   const destinations = cause === 'own-address' ? sets.values(both, 'destination', DIFFERENCE_LIMIT).ranges : [null];
   for (const each of destinations) {
@@ -441,10 +477,10 @@ function addPair(context, space, groups, pair) {
     // The words shown are those of the first rule. "Dropped" says more than "sent back", which only some links do.
     const rank = (each) => (each.result.startsWith('sent back') ? 1e9 : 0) + (each.ruleIndex ?? 1e6);
     for (const side of SIDES) if (rank(sides[side]) < rank(group.sides[side])) group.sides[side] = sides[side];
-    group.pairs.add(`${left.ruleIndex} ${right.ruleIndex}`);
+    group.pairs.add(`${left.path.map((each) => each.ruleIndex)}|${right.path.map((each) => each.ruleIndex)}`);
     for (const [side, leaf] of [['left', left], ['right', right]]) {
       // For an unsure pair also the rules that take the traffic when the condition does not hold.
-      for (const index of [sides[side].ruleIndex, leaf.ruleIndex, ...(sides[side].also ?? [])]) if (index !== null) group.rules[side].add(index);
+      for (const index of [sides[side].ruleIndex, ...leaf.path.map((each) => each.ruleIndex), ...sides[side].also]) if (index !== null) group.rules[side].add(index);
       if (leaf.outcome.kind === 'forward') group.egress[side].add(leaf.outcome.egress);
     }
     // Both sides leave the egress open for the same reason: the report says "if it leaves by".
@@ -465,10 +501,13 @@ function dependsOn(context, space, pair, side) {
   if (new Set(found.map((leaf) => comparedKey(leaf.outcome))).size < 2) return null;
   const names = [...new Set(found.flatMap((leaf) => sets.variablesIn(leaf.set)))];
   if (!names.length) return null;
-  const conditional = found.find((leaf) => leaf.rule !== null && sets.variablesIn(leaf.set).length) ?? found[0];
+  // The rule that asks the question, in whichever stage it is.
+  const rules = context.firewalls[side].stages.flatMap((stage) => stage.rules);
+  const asks = ({ ruleIndex }) => ruleIndex !== null && (rules[ruleIndex].unread.length > 0 || JSON.stringify(rules[ruleIndex].match, (key, value) => (typeof value === 'bigint' ? '' : value)).includes('"key"'));
+  const conditional = found.flatMap((leaf) => leaf.path).find(asks) ?? found.find((leaf) => leaf.rule !== null && sets.variablesIn(leaf.set).length) ?? found[0];
   return {
     result: `depends on ${joined(names.map((name) => labelOf(space, name)))}`, rule: conditional.rule, ruleIndex: conditional.ruleIndex,
-    also: found.map((leaf) => leaf.ruleIndex),
+    also: found.flatMap((leaf) => leaf.path.map((each) => each.ruleIndex)),
   };
 }
 
@@ -638,7 +677,7 @@ function describe(context, space, group, domain, mode) {
   const sideOf = (side) => {
     const indexes = [...group.rules[side]].sort((one, other) => one - other);
     const rules = context.firewalls[side].stages.flatMap((stage) => stage.rules);
-    const ruleIndex = indexes[0] ?? null;
+    const { ruleIndex } = group.sides[side];
     return {
       result: group.sides[side].result + (group.sides[side].translation ? translated(space, set, group.sides[side].translation) : ''),
       rule: ruleIndex === null ? null : rules[ruleIndex].name,

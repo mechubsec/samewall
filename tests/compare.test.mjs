@@ -765,6 +765,28 @@ test('traffic to an own address does not depend on what the link carries', () =>
 
 // ---- Every rule on the path, and rules that take no part ----
 
+const asa = (outRules, inRules = ['access-list IN extended permit ip any any']) => readConfig([
+  'ASA Version 9.16(1)', 'hostname x',
+  'interface GigabitEthernet0/0', ' nameif outside', ' security-level 0', ' ip address 203.0.113.2 255.255.255.0',
+  'interface GigabitEthernet0/1', ' nameif inside', ' security-level 100', ' ip address 10.0.0.1 255.255.255.0',
+  ...inRules, ...outRules, 'access-group IN in interface inside', ...(outRules.length ? ['access-group OUT out interface outside'] : []), ': end',
+].join('\n'));
+const web80 = 'access-list OUT extended permit tcp any any eq 80';
+const web443 = 'access-list OUT extended permit tcp any any eq 443';
+
+test('a removed line of an outbound list is named, not the inbound rule in front of it', () => {
+  const [line] = compareFirewalls(asa([web80, web443]), asa([web80])).differences;
+  assert.deepEqual([line.kind, line.left.rule, line.left.result, line.left.ruleIndexes], ['closed', 'OUT line 2', 'allowed by OUT line 2', [0, 2]]);
+  assert.deepEqual([line.right.rule, line.right.result, line.right.ruleIndexes], [null, 'dropped, no rule matches in the list with OUT line 1', [0]]);
+});
+
+test('one list against two names every rule of the two', () => {
+  const inbound = ['access-list IN extended deny tcp any any eq 443', 'access-list IN extended permit ip any any'];
+  const [line] = compareFirewalls(asa([web443]), asa([], inbound)).differences.filter((each) => each.services.join() === 'tcp 443');
+  assert.deepEqual([line.left.result, line.left.ruleIndexes], ['allowed by IN line 1 and OUT line 1', [0, 1]]);
+  assert.equal(line.right.result, 'dropped by IN line 1');
+});
+
 test('rules of another routing table are marked as not compared', () => {
   const set = [];
   for (const [n, instance, zone] of [[0, 'A', 'a-in'], [1, 'A', 'a-out'], [2, 'B', 'b-in'], [3, 'B', 'b-out']]) {
