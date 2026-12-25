@@ -5,12 +5,16 @@ Input is the running config as XML of one firewall. On a Panorama-managed firewa
 
 ## Read as a condition, or not understood
 
+- `ping` and `ping6` are matched as ICMP, in a match of their own when other applications stand beside them.
+  `icmp`, `ipv6-icmp`, `igmp`, `gre`, `ipsec-esp`, `ipsec-ah`, `eigrp`, `ospf`, `pim` and `vrrp` stay App-ID
+  conditions, limited to their IP protocol; the names and numbers were not confirmed against Applipedia.
 - `application-default` with any application other than `ping` or `ping6`: the reader has no port table, so the
   default ports are a condition. It is shared between PAN-OS configs with the same applications and custom definitions.
 - App-ID, custom applications, application filters, users, HIP, URL categories, device objects, regions, external
   lists, FQDN and wildcard addresses, dynamic address groups and schedules are conditions.
 - Not understood (never "same" unless identical on both sides): logical routers (advanced routing), application
-  override, authentication and tunnel-inspection rules, layer 2, virtual-wire, tap and external zones,
+  override, authentication and tunnel-inspection rules, tap and external zones, virtual-wire and layer 2 zones
+  (their key holds the virtual wires, VLAN objects, switched ports and subinterface tags),
   NAT64, NPTv6, dynamic destination translation, destination translation to several addresses, translated port over
   256 or more ports, static source NAT for more than one source range.
 - A negated address list with one IP version on a firewall that has both.
@@ -43,6 +47,11 @@ Input is the running config as XML of one firewall. On a Panorama-managed firewa
   ([knowledge base, global counters](https://knowledgebase.paloaltonetworks.com/KCSArticleDetail?id=kA10g000000CloNCAS),
   read through a search summary). With IPv6 firewalling turned off globally, the documentation does not say what
   happens to IPv6 packets on an enabled interface, so that is unsettled.
-- VLAN tags of sub-interfaces, path monitoring, zone protection, security profiles, QoS, decryption, DoS rules
+- Which port and VLAN a link hangs on is compared only as an assumption; the ECMP settings count where routes tie.
+- Settings that can touch a transit packet and are not compared, listed where present: MTU, TCP MSS adjustment,
+  static ARP and neighbor entries, NDP proxy, Bonjour reflector, multicast routing, BFD on a static route, DHCP
+  relay, QoS on interfaces and QoS marking, device settings (session, TCP, application, content inspection), vsys
+  settings and GlobalProtect.
+- Path monitoring, zone protection, security profiles, QoS, decryption, DoS rules
   (each listed, including those that deny), NAT pool fallback, DNS rewrite
   and IPsec selectors are listed as not compared.
