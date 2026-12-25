@@ -1571,3 +1571,20 @@ ${VIP}`.replace('set extintf "wan1"', 'set extintf "wan1"\nset x-knob 1');
   assert.ok(central.snat[0].unread.length);
   assert.deepEqual(central.notUnderstood.map((each) => each.scope), ['nat']);
 });
+
+test('4: a predefined name is read from its definition in the config, and is a condition without one', () => {
+  const more = `config firewall service custom
+edit "NTP"\nset tcp-portrange 123\nset udp-portrange 123\nnext
+edit "ESP"\nset protocol IP\nset protocol-number 50\nnext
+edit "PING6"\nset protocol ICMP6\nset icmptype 128\nnext
+edit "HTTP"\nset tcp-portrange 8080\nnext
+end`;
+  const services = (name, extra) => read(config({ more: extra, policy: policy(base.replace('"ALL"', `"${name}"`)) })).stages[0].rules[0].match.services;
+  const ports = (name) => services(name, more).terms.map((term) => [term.protocol, term.destinationPorts, term.icmp?.type ?? null]);
+  assert.deepEqual(ports('NTP'), [[6, [123, 123], null], [17, [123, 123], null]]);
+  assert.deepEqual(ports('ESP'), [[50, null, null]]);
+  assert.deepEqual(ports('PING6'), [[58, null, 128]]);
+  assert.deepEqual(ports('HTTP'), [[6, [8080, 8080], null]]);
+  const bare = services('NTP', '');
+  assert.deepEqual([bare.terms.length, bare.conditions.length], [0, 1]);
+});

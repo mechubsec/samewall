@@ -51,6 +51,10 @@
 
 - **Predefined services.** The table (ALL, ALL_TCP, ALL_UDP, ALL_ICMP, PING, HTTP, HTTPS, DNS, SSH, TELNET, SMTP,
   SMB, RDP) is not checked against a published factory listing. A definition in the config always wins.
+  No Fortinet page listing the definitions of the other predefined services was found (the admin guide's
+  [Services](https://docs.fortinet.com/document/fortigate/7.0.15/administration-guide/713430/services) page and the
+  CLI reference give none, and the ports-and-protocols guides list what Fortinet products use, not these objects),
+  so none was added: they stay conditions unless the config defines them.
 - **Virtual IP traffic matches only policies that name the VIP**, or deny policies with `match-vip`
   ([Fortinet tip](https://community.fortinet.com/t5/FortiGate/Technical-Tip-DENY-Policy-for-Virtual-IP-Firewall-Policy/ta-p/192456)).
 - **`match-vip` default:** off in 6.4, 7.0 and 7.2.0 to 7.2.3, on in 7.2.4, 7.4 and 7.6
