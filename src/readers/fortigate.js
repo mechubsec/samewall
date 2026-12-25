@@ -580,7 +580,7 @@ export function readFortigate(text, { context } = {}) {
     lacp-mode lacp-speed min-links algorithm distance priority defaultgw dns-server-override dns-server-protocol src-check color
     dhcp-relay-service dhcp-relay-ip dhcp-relay-type dhcp-relay-agent-option egress-shaping-profile ingress-shaping-profile
     netflow-sampler sflow-sampler sample-rate sample-direction polling-interval ident-accept username password arpforward
-    ip-managed-by-fortiipam managed-subnetwork-size remote-ip stp stpforward mediatype dedicated-to trust-ip-1 trust-ip-2 trust-ip-3
+    ip-managed-by-fortiipam managed-subnetwork-size remote-ip weight spillover-threshold ingress-spillover-threshold stp stpforward mediatype dedicated-to trust-ip-1 trust-ip-2 trust-ip-3
     preserve-session-route auto-auth-extension-device external fail-detect fail-alert-method vrf security-mode
     switch-controller-access-vlan switch-controller-traffic-policy switch-controller-igmp-snooping switch-controller-dhcp-snooping
     switch-controller-arp-inspection switch-controller-feature`);
@@ -782,6 +782,7 @@ export function readFortigate(text, { context } = {}) {
     return [2, 4, 6].includes(minor) ? 1 : null;
   };
   const tableRoutes = []; // {at, node, path, priorityUnknown}
+  const weights = [];
   for (const [path, family] of [['router static', 4], ['router static6', 6]]) {
     for (const [id, node] of entries(path)) {
       if (value(node, 'status', 'enable') !== 'enable') continue;
@@ -821,6 +822,7 @@ export function readFortigate(text, { context } = {}) {
       const route = { family, prefix, out, nextHop: hop, preference: distance * 65536 + priority, lines: span(node) };
       firewall.routes.push(route);
       const range = rangeOf(prefix);
+      if (value(node, 'weight', '0') !== '0') weights.push(`${family} ${range.low}-${range.high} ${route.preference} ${out} ${hop} weight ${value(node, 'weight')}`);
       tableRoutes.push({ node, path, destination: `${family} ${range.low}-${range.high} ${distance}`, unknown: assumed === null && !node.props.has('priority') });
     }
   }
@@ -832,6 +834,15 @@ export function readFortigate(text, { context } = {}) {
     const key = keyOf(route.path, [text, ...route.node.body, ...tied.flatMap((each) => each.node.body)]);
     firewall.notUnderstood.push({ line: route.node.line, text, key, shared: release !== '', scope: 'routes' });
   }
+
+  for (const name of links.keys()) {
+    for (const key of ['weight', 'spillover-threshold', 'ingress-spillover-threshold']) {
+      const each = entries('system interface').get(name);
+      if (each && value(each, key, '0') !== '0') weights.push(`${name} ${key} ${value(each, key)}`);
+    }
+  }
+  // How equal routes share traffic. shortcut: route order is left out, though it may pick the paths kept under ecmp-max-paths.
+  firewall.tieKey = `fortigate:${JSON.stringify([value(settings, 'v4-ecmp-mode', 'source-ip-based'), value(settings, 'ecmp-max-paths', '255'), weights.sort()])}`;
 
   if (steering.length) {
     firewall.steersTraffic = {

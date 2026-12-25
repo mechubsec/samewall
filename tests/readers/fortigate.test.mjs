@@ -1625,3 +1625,18 @@ test('E: a link says which port and VLAN it hangs on', () => {
   differs(vpn('wan1'), vpn('wan2'));
 });
 
+const ecmp = ({ one = 90, two = 10, settings = 'set v4-ecmp-mode weight-based', port = '' } = {}) => read(`config system settings\n${settings}\nend
+config system interface\nedit "wan1"\nset ip 203.0.113.2/29\n${port}\nnext\nedit "wan2"\nset ip 192.0.2.2/29\nnext\nend
+config firewall policy\nedit 1\nset status disable\nnext\nend
+config router static\nedit 1\nset gateway 203.0.113.1\nset device "wan1"\nset weight ${one}\nnext\nedit 2\nset gateway 192.0.2.1\nset device "wan2"\nset weight ${two}\nnext\nend`);
+
+test('F: what decides how equal routes share traffic is in the tie key', () => {
+  const old = ecmp().tieKey;
+  assert.match(old, /^fortigate:/);
+  assert.equal(ecmp().tieKey, old);
+  for (const change of [{ one: 10, two: 90 }, { settings: 'set v4-ecmp-mode source-ip-based' }, { settings: 'set v4-ecmp-mode weight-based\nset ecmp-max-paths 1' }, { port: 'set weight 5' }, { port: 'set spillover-threshold 100' }]) {
+    assert.notEqual(ecmp(change).tieKey, old, JSON.stringify(change));
+  }
+  assert.ok(ecmp({ port: 'set weight 5' }).notUnderstood.every((each) => each.scope !== 'links'));
+});
+
