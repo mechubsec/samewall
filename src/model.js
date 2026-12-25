@@ -157,6 +157,53 @@ export function variableName(side, place, { key, shared }) {
 }
 
 /**
+ * Variable for an unread rule. what: 'match' or 'action'. The name holds everything in the rule that affects the
+ * outcome, so two rules share it only when they are the same whole rule. A one-sided condition anywhere in the
+ * rule, like a one-sided unread entry, keeps it to this side.
+ */
+export function unreadVariable(side, what, rule, linkIds, firewall) {
+  let shared = true;
+  const sorted = (list) => list.map((each) => JSON.stringify(each)).sort();
+  const links = (list) => (list === 'any' ? list : sorted(list.map((name) => linkIds.get(name) ?? null)));
+  const conditions = (list) => sorted(list.map((each) => {
+    shared &&= each.shared;
+    return [each.key, each.shared];
+  }));
+  const ranges = (list) => sorted(list.map(({ family, low, high }) => [family, String(low), String(high)]));
+  // Pieces keep their order: the first one that holds an address wins.
+  const pieces = (list) => list.map(({ low, high, toLow }) => [String(low), String(high), String(toLow)]);
+  const addresses = (value) => [ranges(value.ranges), conditions(value.conditions), value.negated];
+  const match = (value) => [
+    sorted(value.families), addresses(value.source), addresses(value.destination), value.destinationView,
+    Array.isArray(value.dnat) ? sorted(value.dnat.map((name) => whole(firewall.dnat.find((each) => each.name === name)))) : value.dnat,
+    sorted(value.services.terms.map((term) => [term.protocol, term.sourcePorts, term.destinationPorts, term.icmp && [term.icmp.type, term.icmp.code]])),
+    conditions(value.services.conditions), value.services.negated, sorted(value.conditions.map(conditions)),
+  ];
+  const translation = (value) => value && [value.kind, ranges(value.ranges), pieces(value.map)];
+  const whole = (each) => {
+    shared &&= each.unread.every((entry) => entry.shared);
+    // A field that this kind of rule does not have is undefined, which JSON leaves out.
+    return {
+      unread: each.unread.map((entry) => entry.key).sort(),
+      in: links(each.in),
+      out: each.out && links(each.out),
+      originalOut: each.originalOut && links(each.originalOut),
+      outView: each.outView,
+      match: match(each.match),
+      action: each.action,
+      snat: translation(each.snat),
+      to: each.to && translation(each.to),
+      family: each.family,
+      map: each.map && pieces(each.map),
+      ports: each.ports && pieces(each.ports),
+      forcesOut: each.forcesOut === undefined ? undefined : linkIds.get(each.forcesOut) ?? null,
+    };
+  };
+  const key = `unread ${what} ${JSON.stringify(whole(rule))}`;
+  return variableName(side, 'rule', { key, shared });
+}
+
+/**
  * @typedef {object} Outcome  what one firewall does with one packet
  * @property {'drop'|'self'|'same-link'|'forward'} kind  self: for the firewall; same-link: leaves by the link it came in on
  * @property {number|null} egress  link id from links.js, forward only
