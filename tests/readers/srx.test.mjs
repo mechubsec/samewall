@@ -108,10 +108,13 @@ test('zone pair rules come before global rules, and dynamic applications last in
 set security policies global policy everyone then deny
 ${policy('apps', '', 'source-address any destination-address any application any dynamic-application junos:HTTPS')}${policy('web')}set security policies default-policy permit-all
 `);
-  assert.deepEqual(rulesOf(firewall).map((rule) => rule.name), ['trust to untrust/web', 'trust to untrust/apps (if tried first)', 'global/everyone', 'trust to untrust/apps']);
-  assert.deepEqual(rulesOf(firewall)[3].match.conditions, [[{ key: 'app:https', label: 'application https', shared: true, assumption: true, lines: [8, 9] }]]);
+  // The order without a condition comes last; before it, one copy for each other order.
+  const settled = rulesOf(firewall).slice(-3);
+  assert.deepEqual(settled.map((rule) => rule.name), ['trust to untrust/web', 'trust to untrust/apps', 'global/everyone']);
+  assert.equal(rulesOf(firewall).length, 15);
+  assert.deepEqual(settled[1].match.conditions, [[{ key: 'app:https', label: 'application https', shared: true, assumption: true, lines: [8, 9] }]]);
   const zoned = ['ge-0/0/0.0', 'ge-0/0/1.0'];
-  assert.deepEqual(rulesOf(firewall)[2].in.slice().sort(), zoned);
+  assert.deepEqual(settled[2].in.slice().sort(), zoned);
   assert.deepEqual(firewall.stages[0].otherwise.map((each) => [each.in === 'any' ? 'any' : each.in.slice().sort(), each.action]), [[zoned, 'permit'], ['any', 'drop']]);
 });
 
@@ -890,27 +893,6 @@ ${policy('unrelated')}`;
   assert.deepEqual(small('set routing-options static route 10.5.0.0/16 next-hop 203.0.113.1\n').learnsRoutes, { yes: false, why: '', key: '' });
 });
 
-test('policy order with dynamic applications: documented where it is, a condition where it is not', () => {
-  const rule = (name, action, dynamic, from = 'trust', to = 'untrust') => {
-    const head = from === 'global' ? `set security policies global policy ${name}` : `set security policies from-zone ${from} to-zone ${to} policy ${name}`;
-    return `${head} match source-address any destination-address any application any${dynamic ? ` dynamic-application ${dynamic}` : ''}\n${head} then ${action}\n`;
-  };
-  const shape = (text) => rulesOf(small(text)).map((each) => [each.name.replace('trust to untrust/', '').replace('global/', 'g '), each.action,
-    each.match.conditions.flat().map((one) => one.key).filter((key) => key.startsWith('srx:order:')).join()]);
-  // A policy without one, or with "none", ends the lookup wherever it stands.
-  assert.deepEqual(shape(rule('u', 'permit', 'junos:SSH') + rule('t', 'deny')).map(([name]) => name), ['t', 'u']);
-  assert.deepEqual(shape(rule('u', 'permit', 'junos:SSH') + rule('n', 'deny', 'none')).map(([name]) => name), ['n', 'u']);
-  // Where "any" stands is not documented: written first, it may or may not be tried first.
-  assert.deepEqual(shape(rule('a', 'permit', 'any') + rule('t', 'deny')),
-    [['a (if tried first)', 'permit', 'srx:order:any-first'], ['t', 'drop', ''], ['a', 'permit', '']]);
-  assert.deepEqual(shape(rule('t', 'deny') + rule('a', 'permit', 'any')), [['t', 'drop', ''], ['a', 'permit', '']]);
-  assert.deepEqual(shape(rule('a', 'permit', 'any') + rule('t', 'permit')), [['t', 'permit', ''], ['a', 'permit', '']]);
-  // A zone pair's unified policy against a global one without a dynamic application is not documented either.
-  assert.deepEqual(shape(rule('u', 'permit', 'junos:SSH') + rule('t', 'deny', '', 'global')),
-    [['u (if tried first)', 'permit', 'srx:order:zone-before-global'], ['g t', 'drop', ''], ['u', 'permit', '']]);
-  assert.deepEqual(shape(rule('u', 'deny', 'junos:SSH') + rule('t', 'deny', '', 'global')).map(([name]) => name), ['u', 'g t']);
-});
-
 test('rib-group import policies keep their order; community definitions have none', () => {
   const list = (order) => keysOf(`${ODD}set routing-options rib-groups r import-policy [ ${order} ]\n`);
   assert.notDeepEqual(list('p1 p2'), list('p2 p1'));
@@ -940,4 +922,47 @@ test('the learned-route key holds everything that might change what is learned',
   // A group that is otherwise harmless still counts for what it says about DHCP.
   const grouped = (value) => `set groups m system services dhcp-local-server group g interface ${value}\nset apply-groups m\n`;
   assert.notEqual(key(grouped('ge-0/0/1.0')), key(grouped('ge-0/0/2.0')));
+});
+
+/** Every outcome a packet can have over the order questions, with the given applications detected. */
+const orderOutcomes = (text, destinationPort, apps) => {
+  const firewall = small(text);
+  const linkIds = new Map(firewall.links.map((link, id) => [link.name, id]));
+  const kinds = new Set();
+  for (let bits = 0; bits < 16; bits++) {
+    const conditions = new Map(apps.map((app) => [`rule ${app}`, true]));
+    for (let i = 0; i < 4; i++) conditions.set(`rule srx:policy order ${i + 1}`, Boolean(bits & (1 << i)));
+    kinds.add(outcomeOf(firewall, 'left', linkIds, {
+      ingress: linkIds.get('ge-0/0/1.0'), egress: 0, family: 4, protocol: 6, source: parseIp('10.0.1.5').value, sourcePort: 40000,
+      destination: parseIp('198.51.100.7').value, destinationPort, conditions,
+    }).outcome.kind);
+  }
+  return [...kinds].sort().join();
+};
+
+test('policy order: what is not settled has both outcomes, and policies of one kind keep their places', () => {
+  const rule = (name, action, match, from = 'trust') => {
+    const head = from === 'global' ? `set security policies global policy ${name}` : `set security policies from-zone trust to-zone untrust policy ${name}`;
+    return `${head} match source-address any destination-address any ${match}\n${head} then ${action}\n`;
+  };
+  const ssh = 'application any dynamic-application junos:SSH';
+  const any = 'application any dynamic-application any';
+  const route = 'set routing-options static route 198.51.100.0/24 next-hop 203.0.113.1\n';
+  // Traditional before unified, or as written.
+  const written = route + rule('block', 'deny', 'application any dynamic-application junos:FACEBOOK') + rule('all', 'permit', 'application any');
+  assert.equal(orderOutcomes(written, 443, ['srx:app:junos:FACEBOOK']), 'drop,forward');
+  assert.equal(orderOutcomes(written, 443, []), 'forward');
+  // "any" as traditional or as unified.
+  const wildcard = route + rule('a', 'permit', any) + rule('t', 'deny', 'application any');
+  assert.equal(orderOutcomes(wildcard, 80, []), 'drop,forward');
+  // Zone pair before or after global: SSH is denied before it is permitted, whatever the order.
+  const zones = route + rule('no', 'deny', ssh) + rule('yes', 'permit', ssh) + rule('web', 'permit', 'application junos-https', 'global');
+  assert.equal(orderOutcomes(zones, 22, ['app:ssh']), 'drop');
+  assert.equal(orderOutcomes(zones, 443, ['app:ssh']), 'drop,forward');
+  // Where no order could matter, the rules are written once.
+  const settled = small(route + rule('a', 'permit', ssh) + rule('t', 'permit', 'application any'));
+  assert.deepEqual(rulesOf(settled).map((each) => each.name), ['trust to untrust/t', 'trust to untrust/a']);
+  // "drop-untranslated" is part of the effect.
+  const effect = small(route + rule('a', 'permit', any) + rule('t', 'permit destination-address drop-untranslated', 'application any'));
+  assert.ok(rulesOf(effect).some((each) => each.match.conditions.flat().some((one) => one.key === 'srx:policy order 1')));
 });

@@ -29,9 +29,10 @@ understood, and counts only when it differs between the two configs. Policies wh
 
 ## Assumptions
 
-- A policy without `dynamic-application`, or with `none`, is tried before policies for applications wherever it stands.
-  Juniper does not say where `dynamic-application any` stands, or whether a zone pair's policy for applications comes before a
-  global policy without one. Where that order changes the action it is a yes/no condition.
+- The order of policies with `dynamic-application` is not settled. Juniper's CLI reference says a policy without one, or with
+  `none`, ends the lookup wherever it stands; other material says policies are tried as written. It is also not said where
+  `any` stands, or whether a zone pair's policy for applications comes before a global policy without one. Where an order
+  changes what is done to some zone pair, every order is a yes/no condition. Addresses and services are not weighed for this.
 - An address by DNS name is a condition named after its text, so name servers and `static-host-mapping`, which decide what it
   resolves to, are not compared.
 - An IPsec tunnel with a traffic selector is taken to be up, so the route to its `remote-ip` exists. A selector for

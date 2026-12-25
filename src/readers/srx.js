@@ -1457,6 +1457,72 @@ function policyRules(state, name, raw, from, to) {
   return [{ ...rule, name: `${name} (${refused === 'none' ? 'untranslated' : 'translated'} destination)`, match: { ...rule.match, dnat: refused }, action: 'drop' }, rule];
 }
 
+/**
+ * The orders Junos may try policies in. Juniper says that a policy without a dynamic application, or with "none",
+ * ends the lookup wherever it stands ("dynamic-application (Security Policies)"), other material that policies are
+ * tried as written. Where "any" stands, and whether a zone pair's policies for applications come before a global
+ * policy without one, is not said. The last one is the order without a condition.
+ */
+const ORDERS = [
+  { label: 'the policies are tried as written', written: true },
+  { label: '"any" counts as an application, global policies without one come before zone policies for applications', anyEndsLookup: false, globalFirst: true },
+  { label: '"any" counts as no application, global policies without one come before zone policies for applications', anyEndsLookup: true, globalFirst: true },
+  { label: '"any" counts as no application, zone policies come before global ones', anyEndsLookup: true, globalFirst: false },
+  { label: '', anyEndsLookup: false, globalFirst: false },
+];
+
+const isUnified = (raw) => raw.match.has('dynamic-application') && !raw.match.get('dynamic-application').has('none');
+
+/** The policies, given as written (zone pairs, then global), in one of the orders. Each kind keeps its own order. */
+function ordered(entries, { written, anyEndsLookup, globalFirst }) {
+  if (written) return entries;
+  const rank = ({ raw, global }) => {
+    const unified = isUnified(raw) && !(anyEndsLookup && raw.match.get('dynamic-application').has('any'));
+    if (global) return unified ? 3 : globalFirst ? 1 : 2;
+    return unified ? (globalFirst ? 2 : 1) : 0;
+  };
+  return [...entries].sort((a, b) => rank(a) - rank(b));
+}
+
+/** What a policy does with a session. An unread one could do anything, so it is like no other. */
+function effectOf({ raw, made }) {
+  if (made.some((each) => each.unread.length)) return made[0].name;
+  const then = raw.texts.flatMap((text) => (text.includes(' then ') ? [text.slice(text.indexOf(' then ') + 6)] : []));
+  return JSON.stringify([raw.action, ...then.filter((each) => !/^(log|count)\b/.test(each)).sort()]);
+}
+
+// Addresses and services are not weighed: two policies for the same zones are taken to overlap.
+const sharesZone = (a, b) => a === null || b === null || [...a].some((zone) => b.has(zone));
+
+/** Whether an order can decide anything differently from the one without a condition. */
+function orderMatters(entries) {
+  const places = ORDERS.map((order) => new Map(ordered(entries, order).map((each, place) => [each, place])));
+  const usual = places.at(-1);
+  const effects = new Map(entries.map((each) => [each, effectOf(each)]));
+  // Policies without a dynamic application keep their order among themselves in every order.
+  return entries.some((one) => isUnified(one.raw) && entries.some((other) => effects.get(one) !== effects.get(other)
+    && sharesZone(one.from, other.from) && sharesZone(one.to, other.to)
+    && places.some((place) => (place.get(one) < place.get(other)) !== (usual.get(one) < usual.get(other)))));
+}
+
+/**
+ * The rules of the policies. Where the order is not settled and matters, every order is written out in turn, each
+ * under a condition that both sides share, so that first match follows exactly one of them.
+ */
+function inPolicyOrder(entries) {
+  const usual = ordered(entries, ORDERS.at(-1)).flatMap((each) => each.made);
+  if (!orderMatters(entries)) return usual;
+  const copies = ORDERS.slice(0, -1).flatMap((order, i) => ordered(entries, order).flatMap((each) => each.made.map((rule) => ({
+    ...rule,
+    name: `${rule.name} (policy order ${i + 1})`,
+    match: {
+      ...rule.match,
+      conditions: [...rule.match.conditions, [condition(`srx:policy order ${i + 1}`, `Junos policy order is not settled; here ${order.label}`, rule.lines)]],
+    },
+  }))));
+  return [...copies, ...usual];
+}
+
 const CONTEXT_RANK = ['interface', 'zone', 'routing-instance'];
 const rankOf = (entries) => (entries.length ? Math.min(...entries.map((each) => CONTEXT_RANK.indexOf(each.type))) : CONTEXT_RANK.length);
 
@@ -1891,37 +1957,17 @@ export function readSrx(text, { context } = {}) {
   state.fromZones = (criteria) => named(criteria, 'from-zone');
   state.toZones = (criteria) => named(criteria, 'to-zone');
 
-  // A policy without a dynamic application, or with "none", ends the lookup wherever it stands (Juniper,
-  // "dynamic-application (Security Policies)"). Where "any" stands, and whether a zone pair's policies for
-  // applications come before a global policy without one, is not documented: a condition decides.
-  const isUnified = (raw) => raw.match.has('dynamic-application') && !raw.match.get('dynamic-application').has('none');
-  const overtakes = (later, raw) => !isUnified(later) && (later.action ?? 'drop') !== (raw.action ?? 'drop');
-  const conditioned = (made, question, label) => made.map((each) => ({
-    ...each, name: `${each.name} (if tried first)`,
-    match: { ...each.match, conditions: [...each.match.conditions, [condition(`srx:order:${question}`, label, each.lines)]] },
-  }));
-  // One context: the policies that end the lookup, in order, then those for applications.
-  const inContext = (entries) => {
-    const first = [];
-    const last = [];
-    entries.forEach(({ raw, made }, at) => {
-      if (!isUnified(raw)) return first.push(...made);
-      last.push({ raw, made });
-      if (raw.match.get('dynamic-application').has('any') && entries.slice(at + 1).some((later) => overtakes(later.raw, raw))) {
-        first.push(...conditioned(made, 'any-first', 'Junos tries a dynamic-application any policy before a later policy without one'));
-      }
-    });
-    return { first, last };
-  };
-
   const rules = [];
   const first = ipv6Rule(state);
   if (first) rules.push(first);
-  const pairs = [...model.pairs.values()].map(({ from, to, rules: list }) => {
+  const entries = [];
+  for (const { from, to, rules: list } of model.pairs.values()) {
     checkZones(state, [from, to], list.values().next().value.lines[0], 'policy');
-    return { from, to, ...inContext([...list].map(([name, raw]) => ({ raw, made: policyRules(state, `${from} to ${to}/${name}`, raw, from, to) }))) };
-  });
-  const globals = [];
+    for (const [name, raw] of list) {
+      entries.push({ raw, global: false, from: new Set([from]), to: new Set([to]), made: policyRules(state, `${from} to ${to}/${name}`, raw, from, to) });
+    }
+  }
+  const zonesIn = (raw, field) => (!raw.match.has(field) || raw.match.get(field).has('any') ? null : raw.match.get(field));
   for (const [name, raw] of model.global) {
     const toZones = [...(raw.match.get('to-zone') ?? [])];
     if (toZones.length && toZones.every((zone) => zone === 'junos-host')) {
@@ -1934,21 +1980,9 @@ export function readSrx(text, { context } = {}) {
       continue;
     }
     checkZones(state, [...fromZones, ...toZones], raw.lines[0], 'policy');
-    globals.push({ raw, made: policyRules(state, `global/${name}`, raw, null, null) });
+    entries.push({ raw, global: true, from: zonesIn(raw, 'from-zone'), to: zonesIn(raw, 'to-zone'), made: policyRules(state, `global/${name}`, raw, null, null) });
   }
-  const covers = (raw, field, zone) => !raw.match.has(field) || raw.match.get(field).has('any') || raw.match.get(field).has(zone);
-  const after = [];
-  for (const pair of pairs) rules.push(...pair.first);
-  for (const { from, to, last } of pairs) {
-    for (const { raw, made } of last) {
-      const contested = globals.some((each) => overtakes(each.raw, raw) && covers(each.raw, 'from-zone', from) && covers(each.raw, 'to-zone', to));
-      if (!contested) { rules.push(...made); continue; }
-      rules.push(...conditioned(made, 'zone-before-global', 'Junos tries a zone pair policy for applications before a global policy without one'));
-      after.push(...made);
-    }
-  }
-  const global = inContext(globals);
-  rules.push(...global.first, ...after, ...global.last.flatMap((each) => each.made));
+  rules.push(...inPolicyOrder(entries));
   // Interfaces outside every zone forward nothing, whatever the default policy says.
   const zoned = zoneLinks(state, everyZone);
   const otherwise = [{ in: 'any', out: 'any', action: 'drop' }];
