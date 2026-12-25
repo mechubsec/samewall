@@ -3,10 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { build } from '../build.mjs';
+import { partsOf } from './page-parts.mjs';
 
-const html = build();
-const script = /<script>([\s\S]*?)<\/script>/.exec(html)[1];
-const engine = JSON.parse(/<script type="text\/plain" id="engine">([\s\S]*?)<\/script>/.exec(html)[1]);
+const { main: script, engineBlock } = partsOf(build());
+const engine = JSON.parse(engineBlock);
 
 class Element {
   constructor(tagName) {
