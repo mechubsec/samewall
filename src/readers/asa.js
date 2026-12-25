@@ -229,7 +229,7 @@ export function readAsa(text, { context } = {}) {
       else if (statement === 'no management-only') continue;
       else if (/^ip address (dhcp|pppoe)( |$)/.test(statement)) {
         link.dynamicAddress = true;
-        if (/ setroute/.test(statement)) firewall.learnsRoutes = { yes: true, why: `default route learned on ${nameif}` };
+        if (/ setroute/.test(statement)) firewall.learnsRoutes = { yes: true, why: `default route learned on ${nameif}`, byLease: true };
       } else if ((match = /^ip address (\S+) (\S+)( standby \S+)?$/.exec(statement))) {
         const ip = parseIp(resolve(match[1]));
         const length = maskLength(match[2]);
@@ -238,7 +238,7 @@ export function readAsa(text, { context } = {}) {
       } else if (/^no ip address$/.test(statement)) continue;
       else if (/^ipv6 address (autoconfig|dhcp)/.test(statement)) {
         link.dynamicAddress = true;
-        if (/ default/.test(statement)) firewall.learnsRoutes = { yes: true, why: `default route learned on ${nameif}` };
+        if (/ default/.test(statement)) firewall.learnsRoutes = { yes: true, why: `default route learned on ${nameif}`, byLease: true };
       } else if (/^ipv6 address \S+ link-local/.test(statement)) continue;
       else if ((match = /^ipv6 address (\S+)( standby \S+)?$/.exec(statement))) {
         const prefix = parsePrefix(match[1]);
@@ -598,12 +598,31 @@ export function readAsa(text, { context } = {}) {
     else if (words[0] === 'route' || statement.startsWith('ipv6 route ')) {
       const rest = words.slice(words[0] === 'route' ? 1 : 2);
       readRoute(rest, words[0] === 'route' ? 4 : 6, line, statement);
-    } else if (/^(ipv6 )?router /.test(statement)) firewall.learnsRoutes = { yes: true, why: `${statement} is configured` };
+    } else if (/^(ipv6 )?router /.test(statement)) firewall.learnsRoutes = { ...firewall.learnsRoutes, yes: true, why: `${statement} is configured` };
     else if (/^logging host \S+ \S+ (tcp|6)\b/.test(statement)) firewall.notCompared.push({ what: 'new sessions refused while a TCP log server is down', lines: [line] });
     else if (/^service-policy /.test(statement)) firewall.notCompared.push({ what: 'inspection and connection limits (service-policy)', lines: [line] });
     else if (/^ip verify reverse-path /.test(statement)) firewall.notCompared.push({ what: 'reverse-path checks', lines: [line] });
     else if (/^filter /.test(statement)) firewall.notCompared.push({ what: 'URL and content filtering', lines: [line] });
     else if (!NO_EFFECT.test(statement)) notUnderstood(line, blockLines(block).join('; '), 'policy', blockLines(block));
+  }
+
+  // ---- what decides which routes are learned ----
+  if (firewall.learnsRoutes.yes) {
+    const protocols = blocks.filter((block) => /^((ipv6 )?router|route-map|(ipv6 )?prefix-list|as-path access-list|community-list) /.test(block.text));
+    // Per interface: where a route comes from by DHCP or PPPoE, and what the routing protocols are told there.
+    const onInterfaces = blocks.filter((block) => block.text.startsWith('interface ')).flatMap((block) => {
+      const nameif = block.children.map((child) => /^nameif (\S+)$/.exec(child.text)?.[1]).find(Boolean);
+      return block.children.filter((child) => /^(ip address (dhcp|pppoe)|ipv6 address (autoconfig|dhcp)|(dhcp|pppoe) client route|(ipv6 )?(ospf|rip|isis|router|enable)\b)/.test(child.text))
+        .map((child) => ({ line: child.line, text: `${nameif}: ${child.text}` }));
+    });
+    const lines = [...protocols.flatMap((block) => [block, ...block.children]), ...onInterfaces];
+    // Far too many things can change what is learned to list them: the key is the whole config but what surely cannot.
+    const without = /^(:|ASA Version|PIX Version|Cryptochecksum|hostname |username |user-identity |enable password|passwd |logging |time-range |access-list |object |object-group |nat |access-group (?!.* control-plane$))/;
+    const remark = /^(description |neighbor \S+ description |access-list \S+ (line \d+ )?remark )/;
+    const rest = blocks.filter((block) => !without.test(block.text)).flatMap(blockLines).filter((text) => !remark.test(text));
+    // What the remaining lines name, such as an access list in a route map, comes back with them.
+    const key = `asa:${JSON.stringify(JSON.parse(closure(rest)).filter((text) => !remark.test(text)))}`;
+    firewall.learnsRoutes = { ...firewall.learnsRoutes, key, lines: lines.map((each) => each.line).sort((a, b) => a - b) };
   }
 
   function readRoute(rest, family, line, statement) {

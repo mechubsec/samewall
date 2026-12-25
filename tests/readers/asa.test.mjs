@@ -556,3 +556,58 @@ nat (outside,inside) source static any any unidirectional`));
   assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.8', 80, { holds }), 'inside 10.0.0.8:80');
   assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.8', 80), 'drop');
 });
+
+test('the key of the learned routes follows protocols and policies, not descriptions', () => {
+  const text = `router bgp 65000
+ address-family ipv4 unicast
+  neighbor 192.0.2.9 remote-as 65001
+  neighbor 192.0.2.9 route-map IN in
+  passive-interface inside
+router ospf 1
+ network 10.0.0.0 255.0.0.0 area 0
+route-map IN permit 10
+ match ip address prefix-list P
+prefix-list P seq 5 permit 10.0.0.0/8
+`;
+  const learns = (body, interfaces = '') => readAsa(config(body, interfaces)).learnsRoutes;
+  const base = learns(text);
+  assert.match(base.key, /^asa:/);
+  assert.ok(base.lines.length > 0);
+  for (const [from, to] of [['192.0.2.9 remote-as', '192.0.2.8 remote-as'], ['area 0', 'area 1'], ['route-map IN in', 'route-map IN out'], ['permit 10.0.0.0/8', 'permit 10.0.0.0/9']]) {
+    assert.notEqual(learns(text.replace(from, to)).key, base.key, to);
+  }
+  assert.equal(readAsa(config(text).replace(' nameif inside', ' description uplink to the lab\n nameif inside')).learnsRoutes.key, base.key);
+  assert.equal(readAsa(config()).learnsRoutes.key, '');
+  const dhcp = (distance) => readAsa(config('', `interface GigabitEthernet0/2
+ nameif dmz
+ dhcp client route distance ${distance}
+ ip address dhcp setroute
+`)).learnsRoutes.key;
+  assert.notEqual(dhcp(1), dhcp(200));
+});
+
+test('the key of the learned routes holds the whole config but rules, NAT, objects and remarks', () => {
+  const text = `router ospf 1
+ network 10.0.0.0 255.0.0.0 area 0
+access-list OUT extended permit ip any any
+access-group OUT in interface outside
+access-list TOBOX extended deny ospf any any
+`;
+  const key = (extra = '', interfaces = '') => readAsa(config(text + extra, interfaces)).learnsRoutes.key;
+  const spare = (body) => `interface GigabitEthernet0/2\n nameif dmz\n security-level 50\n ip address 10.0.2.1 255.255.255.0\n${body}`;
+  const base = key('', spare(''));
+  for (const [extra, interfaces] of [['', ' shutdown\n'], ['', ' mtu 1400\n'], ['mtu dmz 1400\n', ''], ['route dmz 192.0.2.9 255.255.255.255 10.0.2.9\n', ''],
+    ['access-group TOBOX in interface dmz control-plane\n', ''], ['crypto ikev2 enable dmz\n', '']]) {
+    assert.notEqual(key(extra, spare(interfaces)), base, extra + interfaces);
+  }
+  assert.equal(key(`object network H
+ host 10.0.2.9
+object-group network G
+ network-object host 10.0.2.9
+access-list OUT extended deny ip object H object-group G
+nat (inside,outside) source dynamic H interface
+hostname other
+username x password y
+logging enable
+`, spare(' description ospf area 9\n')), base);
+});

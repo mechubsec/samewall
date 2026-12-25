@@ -64,7 +64,12 @@ export async function run(argv, {
         throw new Error(`${positionals[i]}: ${error.message}${choices}`);
       }
     });
-    const report = await compare(...firewalls, { mapText, maxNodes });
+    const report = await compare(...firewalls, {
+      mapText,
+      maxNodes,
+      texts: { left: texts[0], right: texts[1] },
+      contexts: Boolean(values['left-context'] || values['right-context']),
+    });
     if (!Object.hasOwn(EXIT_CODES, report.verdict)) throw new Error('internal error, the comparison gave no verdict');
     stdout.write(formats[values.format](report, { color: Boolean(stdout.isTTY) && !env.NO_COLOR }));
     return EXIT_CODES[report.verdict];

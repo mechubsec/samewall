@@ -86,6 +86,9 @@ const short = (node) => `${node.name}${node.entry === null ? '' : ` ${node.entry
 const OBJECT_KINDS = ['address', 'address-group', 'service', 'service-group', 'application', 'application-group', 'application-filter', 'external-list', 'region', 'schedule'];
 const RULEBASES = ['pre-rulebase', 'rulebase', 'post-rulebase'];
 
+// Objects, profiles, logging and administrators: they cannot change which routes are learned.
+const WITHOUT_LEARNING = new Set(['address', 'address-group', 'service', 'service-group', 'schedule', 'profiles', 'profile-group', 'log-settings', 'local-user-database', 'admin-role', 'reports', 'report-group', 'pdf-summary-report', 'email-scheduler']);
+
 // Sections that do not change what happens to a forwarded packet.
 const NO_EFFECT_SHARED = words('profiles profile-group log-settings ssl-decrypt server-profile certificate certificate-profile ssl-tls-service-profile local-user-database authentication-profile authentication-sequence admin-role response-page botnet tag content-preview override gateways reports report-group pdf-summary-report email-scheduler user-id-hub authentication-object');
 const NO_EFFECT_VSYS = words('display-name setting profiles profile-group log-settings ssl-decrypt server-profile certificate certificate-profile ssl-tls-service-profile local-user-database authentication-profile authentication-sequence authentication-object admin-role response-page tag reports report-group pdf-summary-report email-scheduler user-id-collector user-id-agent user-id-ssl-auth ts-agent group-mapping captive-portal global-protect dns-proxy vm-info-source redistribution-agent url-admin-override threats');
@@ -277,6 +280,8 @@ export function readPanos(text, { context } = {}) {
   const routed = new Set(members(child(router, 'interface')));
 
   const learned = [];
+  let byLease = false;
+  const learnedFrom = []; // the elements that decide what is learned
   const addressText = (name) => at(objects.get('address').get(name), 'ip-netmask')?.text ?? name;
 
   function addLink(node, layer3, kind, down) {
@@ -303,7 +308,11 @@ export function readPanos(text, { context } = {}) {
       } else if (each.name === 'dhcp-client' || each.name === 'pppoe') {
         if (child(each, 'enable')?.text === 'no') continue;
         link.dynamicAddress = true;
-        if (child(each, 'create-default-route')?.text !== 'no') learned.push(`${each.name} on ${name}`);
+        if (child(each, 'create-default-route')?.text !== 'no') {
+          learned.push(`${each.name} on ${name}`);
+          byLease = true;
+          learnedFrom.push(each);
+        }
       } else if (each.name !== 'tag') lost('links', each, place);
     }
     if (link.enabled && !routed.has(name)) lost('links', node, 'unrouted', `interface ${name} is in no virtual router`);
@@ -336,8 +345,37 @@ export function readPanos(text, { context } = {}) {
     if (protocol.name === 'redist-profile' || protocol.name === 'redist-profile-ipv6') continue;
     if (child(protocol, 'enable')?.text !== 'no') learned.push(protocol.name);
   }
-  if (entries(at(network, 'tunnel/global-protect-satellite')).length) learned.push('GlobalProtect satellite');
-  firewall.learnsRoutes = { yes: learned.length > 0, why: learned.join(', ') };
+  const satellites = entries(at(network, 'tunnel/global-protect-satellite'));
+  if (satellites.length) learned.push('GlobalProtect satellite');
+  firewall.learnsRoutes = { yes: learned.length > 0, why: learned.join(', '), key: '', lines: [], byLease };
+  if (learned.length) {
+    learnedFrom.push(...[child(router, 'protocol'), child(router, 'admin-dists'), ...satellites].filter(Boolean));
+    // Far too many things can change what is learned to list them: the key is the whole config but what surely cannot.
+    const scopeNodes = new Set([...scopes, pushedShared, ...allVsys, ...entries(child(pushed, 'vsys'))]);
+    const surelyNot = (parent, node) => node.name === 'comment' || node.name === 'description'
+      || (scopeNodes.has(parent) && WITHOUT_LEARNING.has(node.name))
+      || (parent.name.endsWith('rulebase') && ['security', 'nat', 'default-security-rules'].includes(node.name))
+      || (parent === config && (node.name === 'mgt-config' || node.name === 'readonly'))
+      || (parent.name === 'system' && node.name === 'hostname');
+    // An object that a remaining element names, such as an address of a peer, comes back.
+    const back = new Map();
+    const text = (node) => {
+      for (const name of [node.entry, node.text]) {
+        for (const kind of ['address', 'address-group', 'service', 'service-group', 'schedule']) {
+          const object = objects.get(kind).get(name);
+          if (!object || back.has(object)) continue;
+          back.set(object, '');
+          back.set(object, `${kind} ${text(object)}`);
+        }
+      }
+      const inner = node.children.filter((each) => !surelyNot(node, each)).map(text).join('');
+      return `<${node.name}${node.entry === null ? '' : ` ${JSON.stringify(node.entry)}`}>${JSON.stringify(node.text)}${inner}>`;
+    };
+    const all = text(config);
+    firewall.learnsRoutes.key = `panos:${all}${[...back.values()].sort().join('')}`;
+    const lines = learnedFrom.flatMap((node) => Array.from({ length: node.end - node.line + 1 }, (_, i) => node.line + i));
+    firewall.learnsRoutes.lines = [...new Set(lines)].sort((a, b) => a - b);
+  }
 
   const linkFor = (ip) => firewall.links.find((link) => link.addresses.some((prefix) => {
     const range = rangeOf(prefix);

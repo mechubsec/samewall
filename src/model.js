@@ -15,6 +15,8 @@ import { formatRange, widthOf } from './ip.js';
  * @property {boolean} shared  false: belongs to this side only and never equals anything on the other
  * @property {boolean} assumption  true: sharing it between two different vendors is an assumption
  * @property {number[]} lines
+ * @property {boolean} [real]  true for some traffic and false for other, independent of the others (application, user, FQDN, geography,
+ *   feed, URL category, recurring schedule). Never for something this tool does not know.
  *
  * @typedef {{ranges: Range[], conditions: Condition[], negated: boolean}} Addresses
  *   matches when the address is in any range or any condition is true; negated flips the whole
@@ -87,6 +89,8 @@ import { formatRange, widthOf } from './ip.js';
  * @property {{family: 4|6, value: bigint, length: number}[]} addresses  first of each family is primary
  * @property {boolean} dynamicAddress  DHCP, PPPoE or negotiated
  * @property {boolean} enabled
+ * @property {{4?: boolean|null, 6?: boolean|null}} [carries]  false: packets of this IP version that arrive on the link are
+ *   dropped. null: not settled, so a condition. A missing value means true.
  * @property {number[]} lines
  *
  * @typedef {object} Route  connected routes are NOT listed; they follow from link addresses
@@ -102,7 +106,9 @@ import { formatRange, widthOf } from './ip.js';
  * @property {string} name
  * @property {Link[]} links
  * @property {Route[]} routes
- * @property {{yes: boolean, why: string}} learnsRoutes
+ * @property {{yes: boolean, why: string, key?: string, lines?: number[], byLease?: boolean}} learnsRoutes  byLease: a route comes by
+ *   DHCP, PPPoE or router advertisement. key: the whole config but what surely cannot
+ *   change what is learned (rules, NAT, objects, logging, remarks), starting with the vendor; '' when nothing is learned. A missing key never equals another.
  * @property {{yes: boolean, why: string, key: string, lines: number[]}} steersTraffic  key: normalized text
  * @property {DestinationRule[]} dnat  first match wins
  * @property {{rules: Rule[], otherwise: {in: string[]|'any', out: string[]|'any', action: 'permit'|'drop'}[]}[]} stages
@@ -134,7 +140,7 @@ export const anyMatch = () => ({
 /** @returns {Firewall} */
 export const newFirewall = (vendor) => ({
   vendor, name: '', links: [], routes: [],
-  learnsRoutes: { yes: false, why: '' }, steersTraffic: { yes: false, why: '', key: '', lines: [] },
+  learnsRoutes: { yes: false, why: '', key: '', lines: [] }, steersTraffic: { yes: false, why: '', key: '', lines: [] },
   dnat: [], stages: [], snat: [], notUnderstood: [], notCompared: [],
 });
 
@@ -212,6 +218,29 @@ export function unreadVariable(side, what, rule, linkIds, firewall) {
  * @property {string} source  '' unchanged, else sourceText()
  */
 
+// Each vendor's whole `preference` for a static route that sets nothing. FortiGate and PAN-OS keep distance * 65536 +
+// priority or metric. FortiGate priority is 1 for IPv4 in current releases and 1024 for IPv6.
+const DEFAULT_STATIC = { srx: [5], asa: [1], fortigate: [10 * 65536 + 1, 10 * 65536 + 1024], panos: [10 * 65536 + 10] };
+
+/**
+ * The base of a reason key where a learned route could win: what decides it is the prefix length and the rank of
+ * the best static route. best is null when there is no route, which is not the same as a discard. All vendors'
+ * default static routes beat what routing protocols deliver, so 'default' is shared between vendors. A route
+ * learned by DHCP, PPPoE or router advertisement is ranked differently by each, so then nothing is shared.
+ * @param {{vendor: string, learnsRoutes: {byLease?: boolean}}} firewall @param {string} base what the table says
+ * @param {{length: number, preference: number}|null} best
+ */
+export function learnedBase({ vendor, learnsRoutes }, base, best) {
+  if (!best) return 'no route';
+  const shared = !learnsRoutes.byLease && DEFAULT_STATIC[vendor].includes(best.preference);
+  return `${base} /${best.length} ${shared ? 'default' : `${vendor} ${best.preference}`}`;
+}
+
+/** The condition that a link whose `carries` is null stands for: the same question only within one vendor. */
+export const carriesCondition = (vendor, family, id, name = `link ${id}`) => ({
+  key: `${vendor}:carries ${family} ${id}`, label: `whether ${name} accepts IPv${family}`, shared: true, assumption: false,
+});
+
 /** Text for a source translation, equal exactly when the resulting addresses are equal. */
 export function sourceText(ranges) {
   const sorted = [...ranges].sort((a, b) => (a.low < b.low ? -1 : a.low > b.low ? 1 : 0));
@@ -255,7 +284,7 @@ export function checkModel(firewall) {
   const conditions = (list, path) => {
     need(Array.isArray(list), path, 'needs a list');
     for (const each of list) {
-      need(typeof each.key === 'string' && each.key !== '' && typeof each.label === 'string' && typeof each.shared === 'boolean' && typeof each.assumption === 'boolean', path, 'has a bad condition');
+      need(typeof each.key === 'string' && each.key !== '' && typeof each.label === 'string' && typeof each.shared === 'boolean' && typeof each.assumption === 'boolean' && ['boolean', 'undefined'].includes(typeof each.real), path, 'has a bad condition');
       lines(each.lines, `${path}.lines`);
     }
   };
@@ -304,6 +333,7 @@ export function checkModel(firewall) {
   for (const link of firewall.links) {
     names.add(link.name);
     need(['port', 'tunnel'].includes(link.kind) && typeof link.enabled === 'boolean' && typeof link.dynamicAddress === 'boolean', `link ${link.name}`, 'has bad fields');
+    need(link.carries === undefined || [4, 6].every((family) => [true, false, null, undefined].includes(link.carries[family])), `link ${link.name}`, 'has a bad carries');
     lines(link.lines, `link ${link.name}`);
   }
   firewall.routes.forEach((route, i) => {

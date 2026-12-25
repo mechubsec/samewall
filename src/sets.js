@@ -239,6 +239,22 @@ export function createSets({ family, maxNodes = 16_000_000 }) {
   };
   const forSome = (set, what) => quantify(set, what, OR);
   const forAll = (set, what) => quantify(set, what, AND);
+  /** forAll over some of the conditions only: those whose names `which` holds. */
+  const forAllOf = (set, which) => {
+    const done = new Map();
+    const walk = (node) => {
+      if (node <= ALL) return node;
+      let result = done.get(node);
+      if (result !== undefined) return result;
+      const at = level[node];
+      const whenZero = walk(low[node]);
+      const whenOne = walk(high[node]);
+      result = at >= total && which.has(names[at - total]) ? apply(AND, whenZero, whenOne) : make(at, whenZero, whenOne);
+      done.set(node, result);
+      return result;
+    };
+    return walk(set);
+  };
 
   const has = (set, packet) => {
     let node = set;
@@ -321,7 +337,7 @@ export function createSets({ family, maxNodes = 16_000_000 }) {
   };
 
   return {
-    EMPTY, ALL, and, or, minus, not, any, range, variable, shift, forSome, forAll, has, pick, values, variablesIn,
+    EMPTY, ALL, and, or, minus, not, any, range, variable, shift, forSome, forAll, forAllOf, has, pick, values, variablesIn,
     nodeCount: () => count,
   };
 }

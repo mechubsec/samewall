@@ -100,7 +100,7 @@ test('decision 4: ties, steering and learned routes leave the egress to the pack
   const twoHops = firewall({ routes: [route('0.0.0.0/0', 'wan', '203.0.113.4'), route('0.0.0.0/0', 'wan', '203.0.113.1')] });
   assert.deepEqual(run(twoHops, outbound).outcome, forward('wan', '203.0.113.1,203.0.113.4'));
   const learns = firewall({ learnsRoutes: { yes: true, why: 'bgp' } });
-  assert.equal(run(learns, outbound).egressReason, 'learned over 0 203.0.113.1');
+  assert.equal(run(learns, outbound).egressReason, 'learned over 0 203.0.113.1 /0 srx 1');
   assert.equal(run(learns, packet('lan', '10.1.10.5', '10.1.20.9')).egressReason, null);
   const steers = firewall({ steersTraffic: { yes: true, why: 'sdwan', key: 'x', lines: [1] } });
   assert.equal(run(steers, packet('lan', '10.1.10.5', '10.1.20.9', { egress: 2 })).egressReason, 'steering x over 2 -');
@@ -201,11 +201,11 @@ test('an unknown egress carries what the static routes say below it', () => {
   const steers = { yes: true, why: 'pbr', key: 'x', lines: [1] };
   const reason = (extra, each = outbound) => run(firewall(extra), each).egressReason;
   const learns = { learnsRoutes: { yes: true, why: 'bgp' } };
-  assert.equal(reason({ ...learns, routes: [route('198.51.100.0/24', 'drop')] }), 'learned over drop');
-  assert.equal(reason({ ...learns, routes: [] }), 'learned over drop');
-  assert.equal(reason({ ...learns, routes: [route('198.51.100.0/24', 'dmz', '10.1.20.254'), route('0.0.0.0/0', 'wan', '203.0.113.1')] }), 'learned over 2 10.1.20.254');
+  assert.equal(reason({ ...learns, routes: [route('198.51.100.0/24', 'drop')] }), 'learned over drop /24 srx 1');
+  assert.equal(reason({ ...learns, routes: [] }), 'learned over no route');
+  assert.equal(reason({ ...learns, routes: [route('198.51.100.0/24', 'dmz', '10.1.20.254'), route('0.0.0.0/0', 'wan', '203.0.113.1')] }), 'learned over 2 10.1.20.254 /24 srx 1');
   assert.equal(reason({ steersTraffic: steers }), 'steering x over 0 203.0.113.1');
-  assert.equal(reason({ ...learns, steersTraffic: steers }), 'steering x over 0 203.0.113.1');
+  assert.equal(reason({ ...learns, steersTraffic: steers }), 'steering x learned over 0 203.0.113.1 /0 srx 1');
   assert.equal(reason({ steersTraffic: { ...steers, key: '' } }), 'steering left! over 0 203.0.113.1');
   assert.equal(reason({ routes: [route('198.51.100.0/24', 'drop'), route('198.51.100.0/24', 'dmz')] }), 'tie over 2 -,drop');
   // A packet that never gets to a lookup has no reason.
@@ -215,10 +215,10 @@ test('an unknown egress carries what the static routes say below it', () => {
 test('the unknown link of the untranslated destination is a variable, not packet.egress', () => {
   const box = firewall({ learnsRoutes: { yes: true, why: 'ospf' }, dnat: [dnatRule('one', { in: 'any', originalOut: ['wan'], match: match({ destinationView: 'original' }), map: [piece('198.51.100.7', '10.1.20.10')] })] });
   const without = run(box, { ...outbound, egress: 0 });
-  assert.deepEqual([without.dnat, without.egressReason], [null, 'learned over 0 203.0.113.1']);
-  const withIt = run(box, { ...outbound, ...on(originalEgress('learned over 0 203.0.113.1', 0)) });
+  assert.deepEqual([without.dnat, without.egressReason], [null, 'learned over 0 203.0.113.1 /0 srx 1']);
+  const withIt = run(box, { ...outbound, ...on(originalEgress('learned over 0 203.0.113.1 /0 srx 1', 0)) });
   assert.deepEqual([withIt.dnat, withIt.outcome.egress, withIt.egressReason], ['one', 2, null]);
-  assert.equal(run(box, { ...outbound, ...on(originalEgress('learned over 0 203.0.113.1', 2)) }).dnat, null);
+  assert.equal(run(box, { ...outbound, ...on(originalEgress('learned over 0 203.0.113.1 /0 srx 1', 2)) }).dnat, null);
 });
 
 test('an unread variable is shared only by the same whole rule', () => {

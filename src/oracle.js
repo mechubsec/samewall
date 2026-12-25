@@ -7,6 +7,9 @@
 // Links
 //  a. A row with no link on this side, or a disabled one, neither receives nor sends. As ingress: drop. As egress
 //     (settled, forced or taken from packet.egress): drop, checked after same-link.
+//     A packet of an IP version the ingress link does not carry is dropped after destination NAT and the own-address
+//     check: untranslated traffic to the firewall itself is 'self' whatever the link carries. One that would be
+//     translated or forwarded is dropped; carries null makes that the condition carriesCondition() of model.js.
 //  b. A route (static or connected) out of a disabled link does not exist. 'drop' routes always do.
 // Route lookup
 //  c. Longest prefix, then lowest preference. If the routes left over name different links (or a link and
@@ -15,11 +18,13 @@
 //  d. learnsRoutes: the egress is unknown unless a connected subnet holds the destination.
 //     steersTraffic: unknown for every destination. forcesOut beats both.
 //  e. Every unknown lookup has a reason key, `${why} over ${base}`.
-//     why: `steering ${steersTraffic.key}` if it steers (with an empty key `steering ${side}!`); else 'learned'
-//     if rule d applies to learnsRoutes; else 'tie'.
+//     why: every cause that applies, joined by ' ', in this order: `steering ${steersTraffic.key}` if it steers
+//     (with an empty key `steering ${side}!`); 'learned' if rule d applies to learnsRoutes; 'tie'.
 //     base: the same lookup with steering and learning off: 'drop' (a drop route or no route);
 //     `${row id} ${nextHop ?? '-'}` for one link, with nextHop as in rule c; or for a tie the distinct
 //     `${row id} ${nextHop ?? '-'}` and 'drop' of the tied routes, one per route, sorted as strings, joined by ','.
+//     When 'learned' is one of the causes, base is learnedBase() of model.js: it adds the prefix length and the
+//     distance of the best static route, and tells no route from a discard route.
 //  f. An unknown egress is packet.egress, with nextHop null, and egressReason is its reason key. egressReason
 //     is null when the egress is settled or the packet never gets to the step 4 lookup. It stays set when the
 //     packet is then dropped or is same-link.
@@ -52,7 +57,7 @@
 //     snat: the matching snat rule, null when rule.snat was used.
 
 import { widthOf } from './ip.js';
-import { PORT_PROTOCOLS, sourceText, unreadVariable, variableName } from './model.js';
+import { PORT_PROTOCOLS, carriesCondition, learnedBase, sourceText, unreadVariable, variableName } from './model.js';
 
 const inList = (list, name) => list === 'any' || list.includes(name);
 
@@ -148,10 +153,12 @@ export function outcomeOf(firewall, side, linkIds, packet) {
     if (tie) base = [...new Set(best.map(spell))].sort().join(',');
 
     const { steersTraffic } = firewall;
-    let why = tie ? 'tie' : null;
-    if (learned) why = 'learned';
-    if (steersTraffic.yes) why = `steering ${steersTraffic.key || `${side}!`}`;
-    if (why) return { reason: `${why} over ${base}` };
+    const why = [];
+    if (steersTraffic.yes) why.push(`steering ${steersTraffic.key || `${side}!`}`);
+    if (learned) why.push('learned');
+    if (tie) why.push('tie');
+    if (learned) base = learnedBase(firewall, base, best[0] ?? null);
+    if (why.length) return { reason: `${why.join(' ')} over ${base}` };
     return { out, nextHop: out === 'drop' || hops === '-' ? null : hops };
   };
 
@@ -186,6 +193,10 @@ export function outcomeOf(firewall, side, linkIds, packet) {
   const isOwn = firewall.links.some((link) => link.enabled
     && link.addresses.some((each) => each.family === family && each.value === destination));
   if (translatedBy === null && isOwn) return done('self');
+
+  // Only now what the link carries: whether it takes packets to the firewall itself is not compared.
+  const carried = ingressLink.carries?.[family];
+  if (carried === false || (carried === null && !holds('rule', carriesCondition(firewall.vendor, family, packet.ingress)))) return done('drop');
 
   // Decision 4.
   const route = forcesOut === null ? lookup(destination) : { out: forcesOut, nextHop: null };

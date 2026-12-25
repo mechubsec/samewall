@@ -68,7 +68,7 @@ test('the office reads completely', () => {
   assert.deepEqual(firewall.stages[0].rules.flatMap((rule) => rule.unread), []);
   assert.deepEqual(firewall.dnat.flatMap((rule) => rule.unread), []);
   assert.equal(firewall.name, 'office-fgt');
-  assert.deepEqual(firewall.learnsRoutes, { yes: false, why: '' });
+  assert.deepEqual(firewall.learnsRoutes, { yes: false, why: '', key: '', lines: [], byLease: false });
   assert.equal(firewall.steersTraffic.yes, false);
 });
 
@@ -1438,4 +1438,88 @@ test('R1: the 7.6 spelling of the default service protocol', () => {
   const rule = read76("set tcp-portrange 80\nset udplite-portrange ''");
   assert.deepEqual([rule.unread, svc(rule.match.services)], [[], ['6/80']]);
   assert.equal(read76('set udplite-portrange 80').unread.length, 1);
+});
+
+test('the key of the learned routes follows protocols and policies, not descriptions', () => {
+  const text = `config router prefix-list
+edit "P"
+config rule
+edit 1
+set prefix 10.0.0.0 255.0.0.0
+next
+end
+next
+end
+config router route-map
+edit "IN"
+config rule
+edit 1
+set match-ip-address "P"
+next
+end
+next
+end
+config router bgp
+set as 65000
+config neighbor
+edit "203.0.113.1"
+set remote-as 65001
+set route-map-in "IN"
+set password ENC abc
+next
+end
+end`;
+  const learns = (more) => read(config({ more })).learnsRoutes;
+  const base = learns(text);
+  assert.match(base.key, /^fortigate:/);
+  assert.ok(base.lines.length > 0);
+  for (const [from, to] of [['edit "203.0.113.1"', 'edit "203.0.113.4"'], ['set route-map-in "IN"', 'set route-map-out "IN"'], ['10.0.0.0 255.0.0.0', '10.0.0.0 255.128.0.0']]) {
+    assert.notEqual(learns(text.replace(from, to)).key, base.key, to);
+  }
+  assert.equal(learns(text.replace('set remote-as 65001', 'set remote-as 65001\nset description "the provider"')).key, base.key);
+  // An export may write the same secret anew; a plain one does not change by itself.
+  assert.equal(learns(text.replace('ENC abc', 'ENC xyz')).key, base.key);
+  assert.notEqual(learns(text.replace('ENC abc', '"other"')).key, base.key);
+  const notCompared = (more) => read(config({ more })).notCompared.map((each) => each.what);
+  assert.ok(notCompared(text).includes('passwords and keys of routing protocols'));
+  assert.ok(!notCompared(text.replace('set password ENC abc', '')).includes('passwords and keys of routing protocols'));
+  assert.equal(read(config()).learnsRoutes.key, '');
+  const dhcp = (distance) => learns(`config system interface\nedit "wan9"\nset mode dhcp\nset distance ${distance}\nnext\nend`).key;
+  assert.notEqual(dhcp(5), dhcp(200));
+});
+
+test('the key of the learned routes holds the whole config but rules, NAT, objects and remarks', () => {
+  const bgp = 'config router bgp\nset as 65000\nend';
+  const key = (more = '', rules = base) => read(config({ more: `${bgp}\n${more}`, policy: policy(rules) })).learnsRoutes.key;
+  const before = key();
+  for (const more of ['config system interface\nedit "port2"\nset status down\nend', 'config system interface\nedit "port2"\nset mtu 1400\nend',
+    'config router static\nedit 1\nset dst 192.0.2.9 255.255.255.255\nnext\nend', 'config firewall local-in-policy\nedit 1\nset action deny\nnext\nend']) {
+    assert.notEqual(key(more), before, more);
+  }
+  assert.equal(key(`config system global
+set hostname "other"
+end
+config firewall address
+edit "H"
+set subnet 10.0.2.9 255.255.255.255
+next
+end
+config firewall vip
+edit "V"
+set extip 203.0.113.3
+set mappedip "10.0.2.9"
+next
+end
+config log syslogd setting
+set status enable
+end
+config system admin
+edit "x"
+next
+end`, `${base}\nset logtraffic all`), before);
+  const described = config({ more: bgp, policy: policy(base) }).replace('set ip 10.0.2.1', 'set description "bgp as 65001"\n        set ip 10.0.2.1');
+  assert.equal(read(described).learnsRoutes.key, before);
+  // An object that the filter on the firewall itself names is part of it.
+  const local = (address) => key(`config firewall address\nedit "H"\nset subnet ${address} 255.255.255.255\nnext\nend\nconfig firewall local-in-policy\nedit 1\nset srcaddr "H"\nnext\nend`);
+  assert.notEqual(local('10.0.2.9'), local('10.0.2.8'));
 });
