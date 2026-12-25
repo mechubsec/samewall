@@ -922,3 +922,11 @@ test('system settings with no known effect are named, never skipped in silence',
   assert.deepEqual(found.map((each) => [each.what, each.lines.length]), [['system settings: system/ntp-servers, setting/zip, setting/management, high-availability/enabled', 3]]);
   assert.deepEqual(read(office).notCompared.filter((each) => each.what.startsWith('system settings')), []);
 });
+
+test('a saved active-active section does nothing when high availability is off', () => {
+  for (const enabled of ['<enabled>no</enabled>', '']) {
+    const ha = `<high-availability>${enabled}<group><mode><active-active><device-id>0</device-id></active-active></mode></group></high-availability>`;
+    const text = config({ nat: natRule('n', '<active-active-device-binding>1</active-active-device-binding>') }).replace('</deviceconfig>', `${ha}</deviceconfig>`);
+    assert.deepEqual(read(text).dnat[0].unread, []);
+  }
+});
