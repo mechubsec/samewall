@@ -876,9 +876,12 @@ set routing-options autonomous-system 65000
   }
   const irrelevant = `set protocols bgp group g description upstream
 set protocols bgp traceoptions flag all
-set routing-options static route 10.5.0.0/16 next-hop 203.0.113.1
 set security address-book global address other 10.0.7.0/24
-`;
+set security nat source pool o address 192.0.2.2/32
+set applications application x protocol tcp destination-port 7
+set system login user someone class super-user
+set snmp location here
+${policy('unrelated')}`;
   assert.equal(key(base + irrelevant), first);
   const grouped = base.replace('set protocols bgp group g import in\n', 'set groups x protocols bgp group g import in\nset apply-groups x\n');
   assert.equal(key(grouped), first);
@@ -914,4 +917,27 @@ test('rib-group import policies keep their order; community definitions have non
   const a = 'set policy-options community a members 65000:1\n';
   const b = 'set policy-options community b members 65000:2\n';
   assert.deepEqual(keysOf(ODD + a + b), keysOf(ODD + b + a));
+});
+
+test('the learned-route key holds everything that might change what is learned', () => {
+  const base = 'set protocols ospf area 0.0.0.0 interface ge-0/0/1.0\n';
+  const key = (more) => small(base + more).learnsRoutes.key;
+  const first = key('');
+  for (const line of [
+    'interfaces ge-0/0/1 unit 0 family iso address 49.0001.0100.0100.0001.00', 'interfaces ge-0/0/1 mtu 9000', 'interfaces ge-0/0/1 unit 0 vlan-id 7',
+    'security authentication-key-chains key-chain k key 1 secret x', 'security ike gateway g address 192.0.2.7', 'security ipsec vpn v establish-tunnels immediately',
+    'firewall family inet filter protect term t then discard', 'interfaces lo0 unit 0 family inet filter input protect',
+    'routing-options static route 10.5.0.0/16 next-hop 203.0.113.1', 'policy-options policy-statement description then reject',
+    'system services dhcp-local-server group g interface ge-0/0/1.0', 'chassis aggregated-devices ethernet device-count 2',
+    'security policies from-zone junos-host to-zone trust policy h then deny',
+    'security policies global policy h match to-zone junos-host',
+  ]) assert.notEqual(key(`set ${line}\n`), first, line);
+  for (const line of ['interfaces ge-0/0/1 description uplink', 'interfaces ge-0/0/1 unit 0 description uplink', 'routing-options traceoptions flag all',
+    'security ike traceoptions flag all']) assert.equal(key(`set ${line}\n`), first, line);
+  // A junos-host policy reads the address books.
+  const host = 'set security policies from-zone junos-host to-zone trust policy h match source-address a\n';
+  assert.notEqual(key(`${host}set security address-book global address a 10.0.7.0/24\n`), key(`${host}set security address-book global address a 10.0.8.0/24\n`));
+  // A group that is otherwise harmless still counts for what it says about DHCP.
+  const grouped = (value) => `set groups m system services dhcp-local-server group g interface ${value}\nset apply-groups m\n`;
+  assert.notEqual(key(grouped('ge-0/0/1.0')), key(grouped('ge-0/0/2.0')));
 });

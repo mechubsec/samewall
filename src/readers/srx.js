@@ -1252,26 +1252,44 @@ function keyed(statements) {
   return statements.filter((each) => each.tokens[0] !== 'version' && each.tokens[1] !== 'host-name' && !(whole && isBookkeeping(each)));
 }
 
+/** Where a description or a trace setting stands, below any routing instance. The word elsewhere may be a name. */
+const QUIET = [/^interfaces \S+ (unit \S+ )?description /, /^interfaces traceoptions /, /^protocols bgp (group \S+ (neighbor \S+ )?)?description /,
+  /^protocols bgp (group \S+ (neighbor \S+ )?)?traceoptions /, /^protocols \S+ traceoptions /, /^routing-options traceoptions /, /^description /,
+  /^security (\S+ )?traceoptions /, /^security (ike|ipsec) \S+ \S+ description /, /^security zones security-zone \S+ description /];
+
+/** Whether a policy statement belongs to a policy for traffic to or from the firewall itself. */
+function hostPolicies(statements) {
+  const names = new Set(statements.filter(({ tokens }) => tokens[1] === 'policies' && tokens[2] === 'global' && tokens.includes('junos-host')).map(({ tokens }) => tokens[4]));
+  return ({ tokens }) => (tokens[2] === 'global' ? names.has(tokens[4]) : tokens[3] === 'junos-host' || tokens[5] === 'junos-host');
+}
+
 /**
- * The statements that decide which routes are learned in an instance. Where routes pass between instances, every
- * instance counts. A group that was not applied in full could hold any of them, so then all groups count too.
+ * The statements that may decide which routes are learned: all of them, apart from those that surely cannot.
  */
-function learningStatements(defining, instance) {
-  const shared = defining.some(({ tokens }) => tokens.some((word) => LEAKS.has(word) || word === 'vrf-import' || word === 'vrf-target'));
+function learningStatements(statements) {
+  const own = keyed(statements).filter(({ tokens }) => tokens[0] !== 'system' && tokens[0] !== 'chassis' && tokens[0] !== 'interfaces');
+  // keyed() leaves out what a learned route may depend on, and what stands in a group that was not expanded.
+  const inHarmless = statements.filter(({ tokens }) => tokens[0] === 'groups' && harmlessGroup(statements.filter((each) => each.tokens[0] === 'groups'), tokens[1]))
+    .map((each) => ({ ...each, tokens: each.tokens.slice(2) }));
+  // As in keyed(), a range or a group that was applied in full says nothing more.
+  const whole = !statements.some((each) => each.unexpanded || each.tokens.includes('apply-path'));
+  const rest = [...statements, ...inHarmless].filter(({ tokens }) => (tokens[0] === 'chassis' || tokens[0] === 'interfaces'
+    || (tokens[0] === 'system' && tokens[1] === 'services' && tokens[2]?.startsWith('dhcp')))
+    && !(whole && (isDirective(tokens) || tokens[1] === 'interface-range')));
   // An apply-path fills a prefix list from anywhere in the config.
-  if (defining.some(({ tokens }) => tokens[0] === 'policy-options' && tokens.includes('apply-path'))) return defining;
-  return defining.filter(({ tokens }) => {
-    if (tokens[0] === 'groups' || isDirective(tokens)) return true;
-    if (tokens.includes('description') || tokens.includes('traceoptions')) return false;
-    const [top, name] = tokens;
-    const own = top === 'routing-instances' ? tokens.slice(2) : tokens;
-    if (own[0] === 'routing-options' && (own[1] === 'static' || (own[1] === 'rib' && own[3] === 'static'))) return false;
-    if (top === 'routing-instances') return (shared || name === instance) && own[0] !== 'interface';
-    if (top === 'interfaces') return tokens.some((word) => NEGOTIATED.has(word) || word === 'pppoe-options');
-    // Without these an interface takes no part in a protocol.
-    if (top === 'security') return tokens.includes('host-inbound-traffic');
-    if (top === 'protocols') return shared || instance === 'default';
-    return top === 'routing-options' || top === 'policy-options';
+  if (statements.some(({ tokens }) => tokens.includes('apply-path'))) return statements;
+  const host = hostPolicies(statements);
+  const reads = statements.some((each) => each.tokens[0] === 'security' && each.tokens[1] === 'policies' && host(each));
+  return [...own, ...rest].filter((each) => {
+    const [top, second, third, fourth] = each.tokens;
+    if (QUIET.some((place) => place.test(`${each.tokens.slice(top === 'routing-instances' ? 2 : 0).join(' ')} `))) return false;
+    // A management port learns nothing unless it takes its address from a server.
+    if (top === 'interfaces') return !MANAGEMENT_PORT.test(second ?? '') || each.tokens.some((word) => NEGOTIATED.has(word));
+    if (top === 'security' && second === 'policies') return (third !== 'from-zone' && third !== 'global') || host(each);
+    if (top === 'security' && second === 'nat') return false;
+    if (reads) return true;
+    if (top === 'applications' || top === 'schedulers') return false;
+    return !(top === 'security' && (second === 'address-book' || (second === 'zones' && third === 'security-zone' && each.tokens[4] === 'address-book' && fourth)));
   });
 }
 
@@ -1956,7 +1974,7 @@ export function readSrx(text, { context } = {}) {
   }
 
   const dynamic = [...new Set(model.dynamic)];
-  const learnedKey = dynamic.length ? `srx:${hash(canonical(learningStatements(defining, instance)))}` : '';
+  const learnedKey = dynamic.length ? `srx:${hash(canonical(learningStatements(statements)))}` : '';
   firewall.learnsRoutes = { yes: dynamic.length > 0, why: dynamic.join(', '), key: learnedKey };
   if (model.steering.length) {
     firewall.steersTraffic = {
