@@ -1,0 +1,23 @@
+name: trial
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./
+        with:
+          path: tests/samples/office.srx.set
+          comment: 'true'
+          fail-on: cannot-tell
+  unchanged:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./
+        with:
+          path: tests/samples/office.asa.cfg
+          comment: 'true'
