@@ -253,6 +253,8 @@ export function readAsa(text, { context } = {}) {
       else if (/^vrf /.test(statement)) notUnderstood(line, `interface ${nameif}: ${statement}`, 'links');
       else if (!INTERFACE_NO_EFFECT.test(statement)) notUnderstood(line, `interface ${nameif}: ${statement}`, 'links');
     }
+    // IPv6 is off until an address or "ipv6 enable" turns it on. Cisco does not say what then happens to IPv6 that arrives.
+    if (!block.children.some((child) => /^ipv6 (enable$|address )/.test(child.text))) link.carries = { 6: null };
     interfaces.set(nameif, info);
     firewall.links.push(link);
     definitions.set(nameif, [`interface ${device}`, ...block.children.map((child) => child.text)]);

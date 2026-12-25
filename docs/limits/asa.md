@@ -60,6 +60,12 @@ it came through a tunnel, so the reader adds a permit that rests on a condition:
 - A `vpn-filter` is not read; its presence is reported as not understood.
 - A cleartext packet that a crypto map would drop is not modeled.
 
+## IPv6 on an interface without it
+
+IPv6 is disabled on an interface until it has an `ipv6 address` or `ipv6 enable` (ASA command reference, `ipv6 address`
+and `ipv6 enable`). No Cisco page was found that says what happens to IPv6 packets arriving there, so the answer for
+them is "can't tell" (`carries: null`). IPv4 on an interface without an IPv4 address is not marked.
+
 ## Not read
 
 - Two `nat` lines for one object: Cisco's NAT guide allows one and does not say what a second does. The later one

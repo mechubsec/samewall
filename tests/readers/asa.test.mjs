@@ -648,3 +648,10 @@ test('config text never ends in "bad model"', () => {
     }
   });
 });
+
+test('an interface without IPv6 configured: whether it takes IPv6 packets is not settled', () => {
+  const firewall = readAsa(config('', `${dmz} ipv6 enable
+`));
+  assert.deepEqual(firewall.links.map((link) => [link.name, link.carries]), [['outside', { 6: null }], ['inside', { 6: null }], ['dmz', undefined]]);
+  assert.deepEqual(readAsa(office).links.map((link) => link.carries?.[6]), [undefined, undefined, null, null, null]);
+});
