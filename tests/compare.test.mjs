@@ -974,3 +974,25 @@ test('a rule with a note of its own is still compared: only its links decide', (
   const report = compare({ notCompared: [{ what: 'the antivirus profile of rule web', lines: [5] }] }, {});
   assert.deepEqual(report.left.rules.map((each) => each.compared), [true]);
 });
+
+const hung = (key, vlan, line) => ({ links: [LINKS()[0], link('lan', '10.1.10.1/24', { attachment: { key, vlan, lines: [line] } }), LINKS()[2]] });
+const moved = 'lan and lan are the same network, although the port or VLAN is not the same (old line 3; new line 4)';
+
+test('false same: a link that hangs on another port or VLAN is an assumption', () => {
+  assert.equal(compare(hung('ge-0/0/1 vlan-id 10', 10, 3), hung('ge-0/0/1 vlan-id 10', 10, 4)).verdict, 'same');
+  const report = compare(hung('ge-0/0/1 vlan-id 10', 10, 3), hung('ge-0/0/1 vlan-id 20', 20, 4));
+  assert.deepEqual([report.verdict, report.headline, report.assumptions], ['cannot-tell', 'Same, if these assumptions hold.', [moved]]);
+  assert.doesNotMatch(JSON.stringify(report), /vlan-id/);
+});
+
+test('across vendors only the VLAN numbers can be held against each other', () => {
+  const port = { what: 'which port and VLAN each link uses', side: 'left', lines: [3] };
+  const asa = (vlan) => ({ ...hung('Ethernet0/1 secret-key', vlan, 4), vendor: 'asa' });
+  const other = compare(hung('ge-0/0/1', 10, 3), asa(20));
+  assert.deepEqual([other.verdict, other.assumptions.includes(moved)], ['cannot-tell', true]);
+  for (const vlan of [10, null]) {
+    const report = compare(hung('ge-0/0/1', 10, 3), asa(vlan));
+    assert.deepEqual([report.assumptions.includes(moved), report.notCompared.filter((each) => each.what === port.what)], [false, [port]]);
+    assert.doesNotMatch(JSON.stringify(report), /secret-key/);
+  }
+});

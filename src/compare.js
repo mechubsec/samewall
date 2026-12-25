@@ -1016,7 +1016,7 @@ function structureOf(firewall, ids) {
   const row = (name) => (name === 'drop' ? name : ids.get(name) ?? null);
   const parts = {
     links: firewall.links.filter((link) => ids.has(link.name))
-      .map(({ name, kind, enabled, addresses, dynamicAddress, carries }) => ({ id: ids.get(name), kind, enabled, addresses, dynamicAddress, carries }))
+      .map(({ name, kind, enabled, addresses, dynamicAddress, carries, attachment }) => ({ id: ids.get(name), kind, enabled, addresses, dynamicAddress, carries, attachment }))
       .sort((one, other) => one.id - other.id),
     routes: firewall.routes.map(({ family, prefix, out, nextHop, preference }) => ({ family, prefix, to: row(out), nextHop, preference })),
     learns: [firewall.learnsRoutes.yes, firewall.learnsRoutes.key],
@@ -1137,6 +1137,30 @@ function notComparedOf(context, side, firewall) {
   return list.map(({ what, lines }) => ({ side, what, lines }));
 }
 
+/**
+ * Whether paired links hang on the same port and VLAN. One vendor spells that the same way on both sides; across
+ * vendors only the VLAN number compares. The key is config text and is never shown.
+ */
+function attachments({ table }, left, right) {
+  const assumptions = [];
+  const lines = [];
+  for (const row of table.rows) {
+    if (row.left === null || row.right === null) continue;
+    const [old, fresh] = [[left, row.left], [right, row.right]].map(([firewall, name]) => firewall.links.find((link) => link.name === name)?.attachment);
+    if (!old && !fresh) continue;
+    const oneVendor = left.vendor === right.vendor;
+    if (oneVendor ? old?.key === fresh?.key : !(Number.isInteger(old?.vlan) && Number.isInteger(fresh?.vlan) && old.vlan !== fresh.vlan)) {
+      if (!oneVendor) lines.push(...old?.lines ?? []);
+      continue;
+    }
+    const where = [['old', old], ['new', fresh]].map(([word, each]) => [word, lineList(each?.lines ?? []).slice(2, -1)])
+      .filter(([, list]) => list).map(([word, list]) => `${word} ${list}`);
+    assumptions.push(`${row.left} and ${row.right} are the same network, although the port or VLAN is not the same${where.length ? ` (${where.join('; ')})` : ''}`);
+  }
+  const unchecked = lines.length ? [{ side: 'left', what: 'which port and VLAN each link uses', lines }] : [];
+  return { assumptions, notCompared: unchecked };
+}
+
 const ORDER = { opened: 0, closed: 1, changed: 2 };
 const spread = (difference) => (difference.services[0] === 'any' ? 1e9 : difference.services.length) * 1000
   + (difference.sources[0] === 'any' || difference.destinations[0] === 'any' ? 999 : difference.sources.length + difference.destinations.length);
@@ -1148,6 +1172,7 @@ function buildReport(context, left, right, map, contexts) {
   differences.sort(byUrgency);
   unsure.sort(byUrgency);
   const blockers = blockersOf(context, left, right, map);
+  const hung = attachments(context, left, right);
   // Names mean one thing within a vendor. What routing protocols deliver is only known equal when the keys are.
   const assumptions = left.vendor === right.vendor ? [] : [...context.assumptions].sort().map((label) => `${label} means the same on both sides`);
   const learnKey = (firewall, side) => firewall.learnsRoutes.key || `${side}!`;
@@ -1156,6 +1181,8 @@ function buildReport(context, left, right, map, contexts) {
       .filter(([, lines]) => lines).map(([word, lines]) => `${word} ${lines}`);
     assumptions.push(`both firewalls learn the same routes${where.length ? ` (${where.join('; ')})` : ''}`);
   }
+
+  assumptions.push(...hung.assumptions);
 
   // "Same" about nothing is worthless.
   const nothing = !context.different && !context.passes;
@@ -1214,6 +1241,7 @@ function buildReport(context, left, right, map, contexts) {
     notCompared: [
       ...notComparedOf(context, 'left', left),
       ...notComparedOf(context, 'right', right),
+      ...hung.notCompared,
       ...(context.sameLink ? [{ side: context.sameLink, what: 'traffic that enters and leaves by the same link', lines: [] }] : []),
     ],
     checked: context.checked,
