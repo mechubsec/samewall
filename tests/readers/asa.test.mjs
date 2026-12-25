@@ -999,3 +999,25 @@ test('the distance or tracking of a learned route on an interface is not passed 
     assert.deepEqual(readAsa(config('', `${dmz} ${line}\n`)).notUnderstood.map((each) => each.scope), ['routes'], line);
   }
 });
+
+test('a shut parent port, or a bundle with every member shut, takes the interfaces above it down', () => {
+  const permit = 'access-list ALL extended permit ip any any\naccess-group ALL global';
+  const verdict = (before, after) => compareFirewalls(readAsa(before), readAsa(after)).verdict;
+  const up = trunk(permit);
+  assert.equal(verdict(up, up.replace(' no nameif', ' no nameif\n shutdown')), 'different');
+  const bundle = (first, second, sub = '') => config(`${permit}
+interface GigabitEthernet0/3
+ channel-group 1 mode active${first}
+interface GigabitEthernet0/4
+ channel-group 1 mode active${second}`, `interface Port-channel1${sub ? '\n no nameif\ninterface Port-channel1.10\n vlan 10' : ''}
+ nameif dmz
+ security-level 50
+ ip address 10.0.2.1 255.255.255.0
+`);
+  const enabled = (text) => readAsa(text).links.find((link) => link.name === 'dmz').enabled;
+  for (const sub of ['', '.10']) {
+    assert.equal(verdict(bundle('', '', sub), bundle('\n shutdown', '\n shutdown', sub)), 'different');
+    assert.equal(enabled(bundle('\n shutdown', '', sub)), true);
+  }
+  assert.equal(enabled(bundle('', '', '.10').replace('interface Port-channel1\n', 'interface Port-channel1\n shutdown\n')), false);
+});

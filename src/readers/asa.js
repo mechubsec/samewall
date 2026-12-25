@@ -244,6 +244,17 @@ export function readAsa(text, { context } = {}) {
     for (const each of under) devicesUnder(each, seen);
     return seen;
   };
+  /** Down for certain: shut itself, on a shut parent, or a bundle whose members are all down. */
+  const isDown = (device) => {
+    const block = hardware.get(device);
+    if (!block) return false;
+    if (has(block, /^shutdown$/) || (device.includes('.') && isDown(device.split('.')[0]))) return true;
+    const channel = /^port-channel(\d+)$/i.exec(device)?.[1];
+    const members = channel
+      ? [...hardware].filter(([, each]) => has(each, new RegExp(`^channel-group ${channel}( |$)`))).map(([name]) => name)
+      : block.children.flatMap((child) => /^member-interface (\S+)$/.exec(child.text)?.[1] ?? []);
+    return members.length > 0 && members.every(isDown);
+  };
   const attachmentOf = (device) => {
     const devices = [...devicesUnder(device)].sort();
     const wiring = /^(no )?(vlan|channel-group|member-interface|bridge-group|switchport|media-type|tunnel|forward)\b/;
@@ -272,8 +283,7 @@ export function readAsa(text, { context } = {}) {
       let match;
       if (statement.startsWith('nameif ')) continue;
       if ((match = /^security-level (\d+)$/.exec(statement))) info.level = Number(match[1]);
-      else if (statement === 'shutdown') link.enabled = false;
-      else if (statement === 'no shutdown') continue;
+      else if (/^(no )?shutdown$/.test(statement)) continue; // see isDown
       else if (statement === 'management-only') info.managementOnly = true;
       else if (statement === 'no management-only') continue;
       else if (/^ip address (dhcp|pppoe)( |$)/.test(statement)) {
@@ -305,6 +315,7 @@ export function readAsa(text, { context } = {}) {
     // IPv6 is off until an address or "ipv6 enable" turns it on. Cisco does not say what then happens to IPv6 that arrives.
     if (!block.children.some((child) => /^ipv6 (enable$|address )/.test(child.text))) link.carries = { 6: null };
     link.attachment = attachmentOf(device);
+    link.enabled = !isDown(device);
     interfaces.set(nameif, info);
     firewall.links.push(link);
     definitions.set(nameif, [`interface ${device}`, ...block.children.map((child) => child.text)]);

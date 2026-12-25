@@ -80,7 +80,8 @@ it came through a tunnel, so the reader adds a permit that rests on a condition:
 
 Each link carries the ports, VLAN settings, bundle and bridge-group members under it, and the config carries its
 `zone`, `zone-member` and `maximum-paths` lines. A comparison sees a change there; the reader does not work out what
-it does. A shut parent port does not mark its subinterfaces as down.
+it does. A link is down when it, its parent port, or every member of its bundle is shut. A VLAN interface is not
+marked down for its member ports.
 
 ## IPv6 on an interface without it
 
