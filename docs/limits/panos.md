@@ -1,0 +1,44 @@
+# PAN-OS reader: limits
+
+Input is the running config as XML of one firewall. On a Panorama-managed firewall it must be the merged config
+(`show config merged`). Panorama's own config is refused.
+
+## Read as a condition, or not understood
+
+- `application-default` with any application other than `ping` or `ping6`: the reader has no port table, so the
+  default ports are a condition. It is shared between PAN-OS configs with the same applications and custom definitions.
+- App-ID, custom applications, application filters, users, HIP, URL categories, device objects, regions, external
+  lists, FQDN and wildcard addresses, dynamic address groups and schedules are conditions.
+- Not understood (never "same" unless identical on both sides): logical routers (advanced routing), application
+  override, authentication and tunnel-inspection rules, layer 2, virtual-wire, tap and external zones,
+  NAT64, NPTv6, dynamic destination translation, destination translation to several addresses, translated port over
+  256 or more ports, static source NAT for more than one source range.
+- A negated address list with one IP version on a firewall that has both.
+- ECMP turned on where equal-cost routes differ. A `shared/rulebase` security or NAT rulebase.
+- A schedule that covers the whole week is ignored; every other schedule is a condition and an assumption.
+- Static routes through `next-vr` or an FQDN next hop. With several virtual routers, one is read. Traffic between
+  routers or to an external zone is not compared: each enabled security, NAT, PBF or SD-WAN rule that reaches across is
+  listed as not understood (identical on both sides it does not block), with its position, as are `next-vr` routes,
+  redistribution profiles and the default rules. Rules wholly elsewhere are listed per router as not compared.
+
+## Assumptions not checked against a device
+
+- The application `ping` is ICMP type 8, and `ping6` is ICMPv6 type 128. Whether `ping` also admits an unsolicited
+  echo reply (type 0) as a new session is not settled.
+- The XML layout of pushed Panorama rules (`config/panorama/...`, `config/shared/pre-rulebase`,
+  `vsys/pre-rulebase`) was not confirmed against public documentation or a device. Unknown elements there are listed
+  as not understood.
+- The reverse rule of bi-directional static NAT matches any source zone and address, towards the zone of the
+  original rule, with the original rule's service.
+- A static route's preference is its admin distance (default 10), then its metric (default 10).
+- Recurring and one-time schedules are compared by their text, with the key
+  `schedule:daily=…`, `schedule:weekly monday=…;…` or `schedule:once=…` (times sorted, joined by commas).
+
+## Not modelled
+
+- Application dependencies and implicitly allowed applications.
+- Directory group membership, and dynamic content (predefined applications, lists): only the config is compared.
+- An interface with IPv6 disabled is not treated as refusing IPv6 packets; it only has no IPv6 address.
+- VLAN tags of sub-interfaces, path monitoring, zone protection, security profiles, QoS, decryption, DoS rules
+  (each listed, including those that deny), NAT pool fallback, DNS rewrite
+  and IPsec selectors are listed as not compared.
