@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "verdict": "different",
+  "headline": "These two firewalls do not treat every packet the same: 2 differences, and 1 thing the configs cannot settle.",
+  "left": { "name": "branch-old", "vendor": "fortigate", "rules": [
+    { "name": "1 users-web", "lines": [61, 62, 63, 64, 65, 66, 67, 68, 69], "action": "permit" },
+    { "name": "2 users-dns", "lines": [70, 71, 72, 73, 74, 75, 76, 77, 78], "action": "permit" },
+    { "name": "3 vendor-app", "lines": [79, 80, 81, 82, 83, 84, 85, 86, 87], "action": "permit" },
+    { "name": "4 updates", "lines": [88, 89, 90, 91, 92, 93, 94, 95, 96], "action": "permit" }
+  ] },
+  "right": { "name": "branch-new", "vendor": "srx", "rules": [
+    { "name": "trust to untrust/users-web", "lines": [40, 41, 42, 43, 44], "action": "permit" },
+    { "name": "trust to untrust/users-dns", "lines": [45, 46, 47, 48], "action": "permit" },
+    { "name": "trust to dmz/vendor-app", "lines": [49, 50, 51, 52], "action": "permit" },
+    { "name": "trust to untrust/updates", "lines": [53, 54, 55, 56], "action": "permit" }
+  ] },
+  "links": [
+    { "left": "wan1", "right": "ge-0/0/0.0", "how": "subnet" },
+    { "left": "internal1", "right": "ge-0/0/1.0", "how": "subnet" },
+    { "left": "dmz", "right": "ge-0/0/2.0", "how": "map" },
+    { "left": "wan2", "right": null, "how": "gone" }
+  ],
+  "differences": [
+    {
+      "kind": "closed", "cause": "policy", "ipVersion": 4,
+      "from": ["internal1 / ge-0/0/1.0"], "to": ["wan1 / ge-0/0/0.0"],
+      "sources": ["10.1.10.0/24"], "destinations": ["any"], "services": ["tcp 53"],
+      "exact": true, "truncated": false,
+      "example": { "from": "internal1 / ge-0/0/1.0", "source": "10.1.10.7", "sourcePort": 40000, "protocol": "tcp", "destination": "198.51.100.53", "destinationPort": 53, "to": "wan1 / ge-0/0/0.0" },
+      "left": { "result": "allowed by 2 users-dns", "rule": "2 users-dns", "ruleIndex": 1, "lines": [70, 71, 72, 73, 74, 75, 76, 77, 78] },
+      "right": { "result": "dropped, no rule matches", "rule": null, "ruleIndex": null, "lines": [] },
+      "unlikelySource": false, "count": 1,
+      "text": "Hosts in 10.1.10.0/24 on internal1 / ge-0/0/1.0 can no longer reach any address on wan1 / ge-0/0/0.0 by tcp 53."
+    },
+    {
+      "kind": "opened", "cause": "policy", "ipVersion": 4,
+      "from": ["internal1 / ge-0/0/1.0"], "to": ["dmz / ge-0/0/2.0"],
+      "sources": ["10.1.10.0/24"], "destinations": ["10.1.20.0-10.1.20.9", "10.1.20.11-10.1.20.255"], "services": ["tcp 443"],
+      "exact": true, "truncated": false,
+      "example": { "from": "internal1 / ge-0/0/1.0", "source": "10.1.10.7", "sourcePort": 40000, "protocol": "tcp", "destination": "10.1.20.99", "destinationPort": 443, "to": "dmz / ge-0/0/2.0" },
+      "left": { "result": "dropped, no rule matches", "rule": null, "ruleIndex": null, "lines": [] },
+      "right": { "result": "allowed by trust to dmz/vendor-app", "rule": "trust to dmz/vendor-app", "ruleIndex": 2, "lines": [49, 50, 51, 52] },
+      "unlikelySource": false, "count": 1,
+      "text": "Hosts in 10.1.10.0/24 on internal1 / ge-0/0/1.0 can now reach 10.1.20.0-10.1.20.9 and 10.1.20.11-10.1.20.255 on dmz / ge-0/0/2.0 by tcp 443."
+    }
+  ],
+  "unsure": [
+    {
+      "kind": "closed", "cause": "policy", "ipVersion": 4,
+      "from": ["internal1 / ge-0/0/1.0"], "to": ["wan1 / ge-0/0/0.0"],
+      "sources": ["10.1.10.0/24"], "destinations": ["198.51.100.0/24"], "services": ["tcp 443"],
+      "exact": false, "truncated": false,
+      "example": { "from": "internal1 / ge-0/0/1.0", "source": "10.1.10.7", "sourcePort": 40000, "protocol": "tcp", "destination": "198.51.100.20", "destinationPort": 443, "to": "wan1 / ge-0/0/0.0" },
+      "left": { "result": "allowed by 4 updates", "rule": "4 updates", "ruleIndex": 3, "lines": [88, 89, 90, 91, 92, 93, 94, 95, 96] },
+      "right": { "result": "depends on application vendor-updates", "rule": "trust to untrust/updates", "ruleIndex": 3, "lines": [53, 54, 55, 56] },
+      "unlikelySource": false, "count": 1,
+      "why": ["application vendor-updates (right only)"],
+      "text": "Whether hosts in 10.1.10.0/24 on internal1 / ge-0/0/1.0 still reach 198.51.100.0/24 by tcp 443 depends on application vendor-updates."
+    }
+  ],
+  "assumptions": ["application ssl means the same on both sides"],
+  "blockers": ["link wan2 is gone on the right"],
+  "notUnderstood": [{ "side": "left", "line": 91, "text": "set some-new-option enable" }],
+  "notCompared": [{ "side": "left", "what": "VPN settings", "lines": [101, 102] }, { "side": "right", "what": "screens", "lines": [70] }],
+  "checked": 2006,
+  "stats": { "nodes": 48210, "milliseconds": 180 }
+}
