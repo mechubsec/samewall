@@ -648,6 +648,50 @@ export function readFortigate(text, { context } = {}) {
     if (!link.dynamic6 && !link.addresses.some((each) => each.family === 6)) link.carries = { 6: null };
     delete link.dynamic6;
   }
+  // The port and VLAN each link hangs on, for the comparison to hold against the other side.
+  const interfaces_ = entries('system interface');
+  const phase1s = entries('vpn ipsec phase1-interface');
+  const plain = (lines) => lines.filter((line) => !/^set (description|comments?|alias) /.test(line) && !UNKEYED.test(line));
+  const managed = [...sections].filter(([path]) => path.startsWith('switch-controller ')).map(([path, node]) => [path, plain(node.body)]);
+  const attachment = (name) => {
+    const used = new Set();
+    const wire = (each, seen) => {
+      const node = interfaces_.get(each);
+      const phase1 = phase1s.get(each);
+      for (const block of [node, phase1]) if (block) for (const line of span(block)) used.add(line);
+      if (seen.has(each) || (!node && !phase1)) return { port: each };
+      const next = new Set(seen).add(each);
+      const state = value(node ?? phase1, 'status', 'up');
+      const extra = ['system vxlan', 'system gre-tunnel'].flatMap((path) => plain(entries(path).get(each)?.body ?? []));
+      if (phase1 || value(node, 'type') === 'tunnel') {
+        const peer = ['remote-gw', 'remote-gw6', 'remotegw-ddns'].map((key) => (phase1 ? values(phase1, key).join(' ') : ''));
+        const on = value(phase1 ?? node, 'interface') || value(node ?? phase1, 'interface');
+        return { state, peer, extra, on: on ? wire(on, next) : null };
+      }
+      const filters = ['switch-controller-access-vlan', 'switch-controller-dhcp-snooping', 'switch-controller-arp-inspection', 'switch-controller-feature']
+        .map((key) => value(node, key));
+      if (node.props.has('vlanid')) {
+        const parent = value(node, 'interface');
+        const fortilink = value(interfaces_.get(parent) ?? node, 'fortilink') === 'enable';
+        return { state, vlan: value(node, 'vlanid'), protocol: value(node, 'vlan-protocol', '8021q'), filters, switches: fortilink ? managed : [], on: wire(parent, next) };
+      }
+      const groups = ['system switch-interface', 'system virtual-switch'].map((path) => entries(path).get(each)).filter(Boolean);
+      const members = [...new Set([...values(node, 'member'), ...groups.flatMap((group) => [...values(group, 'member'), ...(group.children.get('port')?.entries.keys() ?? [])])])].sort();
+      const type = value(node, 'type', 'physical');
+      if (!members.length && !groups.length && !['aggregate', 'redundant', 'switch', 'hard-switch'].includes(type)) return { state, port: each, extra };
+      return {
+        state, type, filters, lacp: [value(node, 'lacp-mode'), value(node, 'min-links')],
+        members: members.length ? members.map((member) => wire(member, next)) : each,
+        groups: groups.map((group) => plain(group.body)),
+      };
+    };
+    const hangs = wire(name, new Set());
+    const node = interfaces_.get(name);
+    const vlan = node?.props.has('vlanid') && !interfaces_.get(value(node, 'interface'))?.props.has('vlanid')
+      && value(node, 'vlan-protocol', '8021q') === '8021q' ? Number(value(node, 'vlanid')) : NaN;
+    return { key: `fortigate:${JSON.stringify(hangs)}`, vlan: Number.isInteger(vlan) ? vlan : null, lines: [...used].sort((a, b) => a - b) };
+  };
+  for (const link of links.values()) link.attachment = attachment(link.name);
   firewall.links = [...links.values()];
   const tagged = [...links.keys()].map((name) => entries('system interface').get(name)).filter((node) => node?.props.has('vlanid') || node?.props.has('member'));
   if (tagged.length) notCompared('VLAN tags and which ports carry each interface', tagged.flatMap(span));

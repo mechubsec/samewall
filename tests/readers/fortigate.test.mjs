@@ -1593,3 +1593,35 @@ end`;
   const bare = services('NTP', '');
   assert.deepEqual([bare.terms.length, bare.conditions.length], [0, 1]);
 });
+
+// ---- wave 3 ----
+
+const wired = (interfaces, more = '') => read(`config system interface\n${interfaces}\nend\nconfig firewall policy\nend\n${more}`);
+const attached = (firewall) => new Map(firewall.links.map((link) => [link.name, link.attachment]));
+const vlans = (guest, srv, parent = 'internal') => wired(`edit "internal"\nset type physical\nnext\nedit "wan2"\nnext
+edit "guest"\nset interface "internal"\nset vlanid ${guest}\nnext\nedit "srv"\nset interface "${parent}"\nset vlanid ${srv}\nset description "d"\nnext`);
+
+test('E: a link says which port and VLAN it hangs on', () => {
+  const old = attached(vlans(20, 30));
+  assert.deepEqual([old.get('guest').vlan, old.get('srv').vlan, old.get('internal').vlan], [20, 30, null]);
+  assert.ok(old.get('srv').lines.length);
+  const swapped = attached(vlans(30, 20));
+  assert.notEqual(swapped.get('guest').key, old.get('guest').key);
+  assert.notEqual(swapped.get('srv').key, old.get('srv').key);
+  assert.notEqual(attached(vlans(20, 30, 'wan2')).get('srv').key, old.get('srv').key);
+  assert.equal(attached(vlans(20, 30)).get('srv').key, old.get('srv').key);
+  const key = (interfaces, more, name = 'lan') => attached(wired(interfaces, more)).get(name).key;
+  const differs = (one, two) => assert.notEqual(key(...one), key(...two));
+  const agg = (member, extra = '') => [`edit "lan"\nset type aggregate\nset member "${member}"\nnext\nedit "p1"\n${extra}\nnext`];
+  differs(agg('p1'), agg('p2'));
+  differs(agg('p1'), agg('p1', 'set status down'));
+  const hard = (port) => ['edit "lan"\nset type hard-switch\nnext', `config system virtual-switch\nedit "lan"\nconfig port\nedit "${port}"\nnext\nend\nnext\nend`];
+  differs(hard('p1'), hard('p2'));
+  const soft = (member) => ['edit "lan"\nset type switch\nnext', `config system switch-interface\nedit "lan"\nset member "${member}"\nnext\nend`];
+  differs(soft('p1'), soft('p2'));
+  const link = (port) => ['edit "fl"\nset fortilink enable\nnext\nedit "lan"\nset interface "fl"\nset vlanid 5\nnext', `config switch-controller managed-switch\nedit "s1"\nconfig ports\nedit "${port}"\nset vlan "lan"\nnext\nend\nnext\nend`];
+  differs(link('port1'), link('port2'));
+  const vpn = (on) => [`edit "lan"\nset type tunnel\nset interface "${on}"\nnext`];
+  differs(vpn('wan1'), vpn('wan2'));
+});
+
