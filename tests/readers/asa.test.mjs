@@ -921,3 +921,47 @@ test('G: what is shown names the place and the keyword', () => {
   const firewall = readAsa(config('vpdn group G request dialout pppoe\ntacacs-server key x', `${dmz} vrrp 1 ip 10.0.2.9\n`));
   assert.deepEqual(firewall.notUnderstood.map((each) => each.text), ['interface dmz: vrrp …', 'vpdn …', 'tacacs-server …']);
 });
+
+const trunk = (extra = '', sub = 10) => config(extra, `interface GigabitEthernet0/2
+ no nameif
+interface GigabitEthernet0/2.${sub}
+ vlan ${sub}
+ nameif dmz
+ security-level 50
+ ip address 10.0.2.1 255.255.255.0
+`);
+
+test('E: a link says which port and VLAN it hangs on', () => {
+  const attach = (text, name = 'dmz') => readAsa(text).links.find((link) => link.name === name).attachment;
+  assert.equal(attach(trunk()).vlan, 10);
+  assert.equal(attach(trunk(), 'inside').vlan, null);
+  assert.equal(attach(trunk()).key, attach(trunk()).key);
+  assert.notEqual(attach(trunk()).key, attach(trunk('', 20)).key);
+  assert.notEqual(attach(trunk()).key, attach(trunk().replace(' no nameif', ' no nameif\n shutdown')).key);
+  assert.notEqual(attach(trunk()).key, attach(trunk().replace(' no nameif', ' no nameif\n channel-group 1 mode active')).key);
+  assert.equal(attach(trunk()).key, attach(trunk().replace(' no nameif', ' no nameif\n description uplink')).key);
+  const svi = (ports) => attach(config(ports, 'interface Vlan5\n nameif dmz\n security-level 50\n'));
+  const port = 'interface Ethernet0/1\n switchport access vlan 5';
+  assert.equal(svi(port).vlan, null);
+  assert.notEqual(svi(port).key, svi('interface Ethernet0/2\n switchport access vlan 5').key);
+  assert.notEqual(svi(port).key, svi(`${port}\n switchport protected`).key);
+  assert.notEqual(svi(port).key, svi(`${port}\ninterface Ethernet0/3\n switchport trunk allowed vlan 4-6`).key);
+  const bundle = (member) => attach(config(`interface ${member}\n channel-group 1 mode active`, 'interface Port-channel1\n nameif dmz\n'));
+  assert.notEqual(bundle('GigabitEthernet0/3').key, bundle('GigabitEthernet0/4').key);
+  const redundant = attach(config('', 'interface Redundant1\n member-interface GigabitEthernet0/3\n nameif dmz\n'));
+  assert.ok(redundant.key.includes('GigabitEthernet0/3'));
+  assert.deepEqual(readAsa(config('', 'interface Redundant1\n member-interface GigabitEthernet0/3\n nameif dmz\n')).notUnderstood, []);
+});
+
+test('E: a bridge group is not modeled, and its key holds all its members', () => {
+  const group = (member) => readAsa(config(`interface ${member}\n bridge-group 1`, 'interface GigabitEthernet0/2\n nameif dmz\n bridge-group 1\n')).notUnderstood[0];
+  assert.equal(group('GigabitEthernet0/3').text, 'interface dmz: bridge-group …');
+  assert.notEqual(group('GigabitEthernet0/3').key, group('GigabitEthernet0/4').key);
+});
+
+test('F: how equal routes share traffic is one key with the vendor in front', () => {
+  const key = (extra) => readAsa(config(extra)).tieKey;
+  assert.ok(key('').startsWith('asa:'));
+  assert.notEqual(key(''), key('zone Z ecmp'));
+  assert.notEqual(key('router ospf 1\n maximum-paths 2'), key('router ospf 1\n maximum-paths 4'));
+});

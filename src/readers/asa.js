@@ -219,6 +219,42 @@ export function readAsa(text, { context } = {}) {
   const steering = [];
   const nameifs = new Set(blocks.flatMap((block) => block.children.map((child) => /^nameif (\S+)$/.exec(child.text)?.[1])).filter(Boolean));
 
+  // ---- what each link hangs on ----
+  const hardware = new Map(blocks.filter((each) => each.text.startsWith('interface ')).map((each) => [each.text.slice('interface '.length), each]));
+  const has = (block, pattern) => block.children.some((child) => pattern.test(child.text));
+  const inList = (list, id) => list.split(',').some((part) => { const [low, high = low] = part.split('-').map(Number); return low <= id && id <= high; });
+  const carriesVlan = (block, id) => has(block, new RegExp(`^switchport (access|trunk native) vlan ${id}$`))
+    || block.children.some((child) => inList(/^switchport trunk allowed vlan (?:add )?([\d,-]+)$/.exec(child.text)?.[1] ?? '0', id));
+  /** The devices under an interface: its parent port, the members of a bundle, bridge group or VLAN, and theirs. */
+  const devicesUnder = (device, seen = new Set()) => {
+    const block = hardware.get(device);
+    if (!block || seen.has(device)) return seen;
+    seen.add(device);
+    const members = (test) => [...hardware].filter(([, each]) => test(each)).map(([name]) => name);
+    let hit;
+    const under = block.children.flatMap((child) => /^member-interface (\S+)$/.exec(child.text)?.[1] ?? []);
+    if (device.includes('.')) under.push(device.split('.')[0]);
+    if ((hit = /^port-channel(\d+)$/i.exec(device))) under.push(...members((each) => has(each, new RegExp(`^channel-group ${hit[1]}( |$)`))));
+    if ((hit = /^bvi(\d+)$/i.exec(device))) under.push(...members((each) => has(each, new RegExp(`^bridge-group ${hit[1]}$`))));
+    if ((hit = /^vlan ?(\d+)$/i.exec(device))) under.push(...members((each) => carriesVlan(each, Number(hit[1]))));
+    // A port in a bridge group hangs together with the others in it.
+    for (const child of block.children) {
+      if ((hit = /^bridge-group (\d+)$/.exec(child.text))) under.push(...members((each) => has(each, new RegExp(`^bridge-group ${hit[1]}$`))));
+    }
+    for (const each of under) devicesUnder(each, seen);
+    return seen;
+  };
+  const attachmentOf = (device) => {
+    const devices = [...devicesUnder(device)].sort();
+    const wiring = /^(no )?(vlan|channel-group|member-interface|bridge-group|switchport|media-type|tunnel|forward)\b/;
+    // The link's own state is in "enabled"; that of a port under it decides whether the link has a wire.
+    const parts = devices.map((each) => [each, hardware.get(each).children.map((child) => child.text)
+      .filter((text) => wiring.test(text) || (each !== device && text === 'shutdown')).sort()]);
+    const vlan = hardware.get(device).children.map((child) => /^vlan (\d+)$/.exec(child.text)?.[1]).find(Boolean);
+    const lines = devices.flatMap((each) => [hardware.get(each).line, ...hardware.get(each).children.filter((child) => wiring.test(child.text)).map((child) => child.line)]);
+    return { key: `asa:${JSON.stringify(parts)}`, vlan: vlan === undefined ? null : Number(vlan), lines };
+  };
+
   for (const block of blocks.filter((each) => each.text.startsWith('interface '))) {
     const device = block.text.slice('interface '.length);
     const nameif = block.children.map((child) => /^nameif (\S+)$/.exec(child.text)?.[1]).find(Boolean);
@@ -259,12 +295,15 @@ export function readAsa(text, { context } = {}) {
         else notUnderstood(line, shown(statement, `interface ${nameif}`), 'links', statement);
       } else if (/^policy-route /.test(statement)) steering.push({ line, text: `${nameif} ${statement}` });
       else if (/^tunnel protection /.test(statement)) info.protectedTunnel = true;
+      else if (/^member-interface /.test(statement)) continue; // part of the attachment
+      else if (/^bridge-group /.test(statement)) notUnderstood(line, shown(statement, `interface ${nameif}`), 'links', [`interface ${nameif}: ${statement}`, attachmentOf(device).key]);
       else if (!INTERFACE_NO_EFFECT.test(statement) || /^vrf /.test(statement)) {
         notUnderstood(line, shown(statement, `interface ${nameif}`), 'links', `interface ${nameif}: ${statement}`);
       }
     }
     // IPv6 is off until an address or "ipv6 enable" turns it on. Cisco does not say what then happens to IPv6 that arrives.
     if (!block.children.some((child) => /^ipv6 (enable$|address )/.test(child.text))) link.carries = { 6: null };
+    link.attachment = attachmentOf(device);
     interfaces.set(nameif, info);
     firewall.links.push(link);
     definitions.set(nameif, [`interface ${device}`, ...block.children.map((child) => child.text)]);
@@ -684,6 +723,11 @@ export function readAsa(text, { context } = {}) {
       notUnderstood(line, shown(statement), 'routes', statement);
     }
   }
+
+  // How equal routes share traffic: traffic zones and their members, and the number of paths.
+  const sharing = blocks.flatMap((block) => (/^zone /.test(block.text) ? [block.text]
+    : block.children.filter((child) => /^(zone-member|maximum-paths) /.test(child.text)).map((child) => `${block.text}: ${child.text}`)));
+  firewall.tieKey = `asa:${JSON.stringify(sharing.sort())}`;
 
   if (steering.length) {
     firewall.steersTraffic = { yes: true, why: 'policy-based routing (policy-route)', key: `asa:${closure(steering.map((each) => each.text))}`, lines: steering.map((each) => each.line) };
