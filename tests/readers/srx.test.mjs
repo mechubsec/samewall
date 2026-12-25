@@ -907,3 +907,11 @@ test('policy order with dynamic applications: documented where it is, a conditio
     [['u (if tried first)', 'permit', 'srx:order:zone-before-global'], ['g t', 'drop', ''], ['u', 'permit', '']]);
   assert.deepEqual(shape(rule('u', 'deny', 'junos:SSH') + rule('t', 'deny', '', 'global')).map(([name]) => name), ['u', 'g t']);
 });
+
+test('rib-group import policies keep their order; community definitions have none', () => {
+  const list = (order) => keysOf(`${ODD}set routing-options rib-groups r import-policy [ ${order} ]\n`);
+  assert.notDeepEqual(list('p1 p2'), list('p2 p1'));
+  const a = 'set policy-options community a members 65000:1\n';
+  const b = 'set policy-options community b members 65000:2\n';
+  assert.deepEqual(keysOf(ODD + a + b), keysOf(ODD + b + a));
+});

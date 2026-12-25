@@ -1210,7 +1210,7 @@ const isRuleText = ({ tokens: [top, section, third, fourth] }) => top === 'secur
   && ((section === 'policies' && (third === 'from-zone' || third === 'global')) || (section === 'nat' && fourth === 'rule-set'));
 
 /** Words followed by the name of an entry whose place among its neighbours matters. */
-const ORDERED = words('policy rule term rule-set input-list output-list import export import-rib instance-import instance-export vrf-import vrf-export apply-groups apply-groups-except community');
+const ORDERED = words('policy rule term rule-set input-list output-list import export import-rib import-policy instance-import instance-export vrf-import vrf-export apply-groups apply-groups-except community');
 
 /** Numbers are places in an ordered list; everything else is compared as text. */
 function compareWords(a, b) {
@@ -1229,7 +1229,8 @@ function canonical(statements) {
   return statements.map(({ tokens }, index) => ({
     whole: tokens.join(' '),
     key: tokens.map((word, i) => {
-      if (!ORDERED.has(tokens[i - 1])) return word;
+      // `policy-options community` defines names in no order; only the actions under `then` have one.
+      if (!ORDERED.has(tokens[i - 1]) || (tokens[i - 1] === 'community' && !tokens.slice(0, i - 1).includes('then'))) return word;
       // A community action is a verb and a name, and the two together are the entry.
       const path = tokens.slice(0, tokens[i - 1] === 'community' ? i + 2 : i + 1).join(' ');
       if (!first.has(path)) first.set(path, index);
