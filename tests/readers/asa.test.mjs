@@ -1,0 +1,558 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { readAsa } from '../../src/readers/asa.js';
+import { ANY4, ANY6, checkModel, ReaderError, variableName } from '../../src/model.js';
+import { formatIp, formatRange, parseIp } from '../../src/ip.js';
+
+// Packet tests run once the oracle (another task) is on the branch.
+const oracle = await import('../../src/oracle.js').catch(() => null);
+const packetTest = (name, body) => test(name, { skip: !oracle && 'src/oracle.js is not on this branch yet' }, body);
+
+/** What happens to one new TCP session: 'drop', or 'link destination:port[ from source]'. */
+function outcomeOf(firewall, from, source, destination, port, { sourcePort = 40000, holds = [] } = {}) {
+  const ids = new Map(firewall.links.map((link, i) => [link.name, i]));
+  const sent = parseIp(destination);
+  const { outcome } = oracle.outcomeOf(firewall, 'left', ids, {
+    ingress: ids.get(from), egress: 0, protocol: 6, family: sent.family, source: parseIp(source).value, sourcePort,
+    destination: sent.value, destinationPort: port, conditions: new Map(holds.map((key) => [variableName('left', 'rule', { key, shared: true }), true])),
+  });
+  if (outcome.kind !== 'forward') return outcome.kind;
+  const to = formatIp({ family: sent.family, value: sent.value + outcome.destination.offset });
+  return `${firewall.links[outcome.egress].name} ${to}:${port + outcome.destination.portOffset}${outcome.source ? ` from ${outcome.source}` : ''}`;
+}
+
+const office = readFileSync(new URL('../samples/office.asa.cfg', import.meta.url), 'utf8');
+const show = (ranges) => ranges.map(formatRange);
+const ports = (match) => match.services.terms.map(({ protocol, destinationPorts, icmp }) => (icmp ? `${protocol}:icmp${icmp.type}` : destinationPorts ? `${protocol}:${destinationPorts.join('-')}` : String(protocol)));
+
+/** A small config: two interfaces plus whatever the test adds. */
+const config = (extra = '', interfaces = '') => `ASA Version 9.18(4)
+interface GigabitEthernet0/0
+ nameif outside
+ security-level 0
+ ip address 192.0.2.1 255.255.255.0
+interface GigabitEthernet0/1
+ nameif inside
+ security-level 100
+ ip address 10.0.0.1 255.255.255.0
+${interfaces}${extra}
+: end
+`;
+const dmz = `interface GigabitEthernet0/2
+ nameif dmz
+ security-level 50
+ ip address 10.0.2.1 255.255.255.0
+`;
+const rulesOf = (text, stage = 0) => readAsa(text).stages[stage].rules;
+
+test('office: links, routes, no unread and nothing not understood', () => {
+  const firewall = checkModel(readAsa(office));
+  assert.deepEqual(firewall.notUnderstood, []);
+  assert.ok(firewall.stages.every((stage) => stage.rules.every((rule) => rule.unread.length === 0)));
+  assert.equal(firewall.name, 'office');
+  assert.deepEqual(firewall.links.map((link) => [link.name, link.kind, link.addresses.length]), [['outside', 'port', 2], ['users', 'port', 2], ['servers', 'port', 1], ['guest', 'port', 1], ['vpn', 'tunnel', 0]]);
+  assert.deepEqual(firewall.routes.map((route) => [route.family, route.prefix.length, route.out, route.nextHop, route.preference]),
+    [[4, 0, 'outside', '203.0.113.1', 1], [4, 16, 'vpn', null, 1], [6, 0, 'outside', '2001:db8:ffff::1', 1]]);
+});
+
+test('office: the rules, in order, with exact ranges and services', () => {
+  const rules = rulesOf(office);
+  const summary = rules.map((rule) => [rule.name, rule.in.join(), rule.action, show(rule.match.source.ranges).join(), show(rule.match.destination.ranges).join(), ports(rule.match).join()]);
+  const all4 = '0.0.0.0/0';
+  assert.deepEqual(summary, [
+    ['OUTSIDE-IN line 1', 'outside', 'permit', all4, '10.1.20.10', '6:443-443'],
+    ['OUTSIDE-IN line 2', 'outside', 'permit', '198.51.100.128/26', '10.1.20.10', '6:22-22'],
+    ['OUTSIDE-IN line 3', 'outside', 'permit', '198.51.100.128/26', '10.1.20.20', '6:22-22'],
+    ['USERS-IN line 1', 'users', 'drop', '10.1.10.200', all4, 'any'],
+    ['USERS-IN line 2', 'users', 'permit', '10.1.10.0/24', all4, '6:80-80,6:443-443,17:443-443'],
+    ['USERS-IN line 3', 'users', 'permit', '10.1.10.0/24', all4, '6:53-53,17:53-53,17:123-123'],
+    ['USERS-IN line 4', 'users', 'permit', '10.1.10.0/24', all4, '1:icmp8'],
+    ['USERS-IN line 5', 'users', 'permit', '10.1.10.0/24', '10.1.20.10', '6:22-22,6:443-443'],
+    ['USERS-IN line 6', 'users', 'permit', '10.1.10.0/24', '10.1.20.20', '6:445-445'],
+    ['USERS-IN line 7', 'users', 'permit', '10.1.10.0/24', '10.9.0.0/16', 'any'],
+    ['USERS-IN line 8', 'users', 'permit', '2001:db8:1:10::/64', '::/0', '6:443-443'],
+    ['SERVERS-IN line 1', 'servers', 'permit', '10.1.20.16/28', '198.51.100.0/24', '6:443-443'],
+    ['GUEST-IN line 1', 'guest', 'permit', '10.1.30.0/24', all4, '6:80-80,6:443-443,6:53-53,17:53-53'],
+    ['VPN-IN line 1', 'vpn', 'permit', '10.9.0.0/16', '10.1.20.10', '6:443-443'],
+    ['VPN-IN line 2', 'vpn', 'permit', '10.9.5.0/24', '10.1.10.50-10.1.10.80', '6:3389-3389'],
+  ]);
+  assert.ok(rules.every((rule) => rule.match.destinationView === 'translated'));
+});
+
+packetTest('office: packets through NAT, access lists and reverse-path check', () => {
+  const firewall = readAsa(office);
+  const send = (from, source, destination, port, extra) => outcomeOf(firewall, from, source, destination, port, extra);
+  assert.equal(send('outside', '192.0.2.9', '203.0.113.3', 443), 'servers 10.1.20.10:443');
+  assert.equal(send('outside', '198.51.100.130', '203.0.113.3', 8443), 'servers 10.1.20.10:22');
+  assert.equal(send('outside', '192.0.2.9', '203.0.113.3', 8443), 'drop');
+  assert.equal(send('outside', '198.51.100.130', '203.0.113.4', 22), 'servers 10.1.20.20:22');
+  assert.equal(send('outside', '192.0.2.9', '10.1.20.10', 443), 'drop');
+  assert.equal(send('outside', '198.51.100.130', '10.1.20.20', 22), 'drop');
+  assert.equal(send('users', '10.1.10.5', '192.0.2.9', 443), 'outside 192.0.2.9:443 from 203.0.113.2');
+  assert.equal(send('users', '10.1.10.200', '192.0.2.9', 443), 'drop');
+  assert.equal(send('users', '10.1.10.5', '10.1.20.10', 22), 'servers 10.1.20.10:22');
+  assert.equal(send('servers', '10.1.20.17', '198.51.100.7', 443), 'outside 198.51.100.7:443 from 203.0.113.2');
+  assert.equal(send('servers', '10.1.20.10', '198.51.100.7', 443), 'drop');
+  assert.equal(send('outside', '198.51.100.130', '10.1.20.10', 22), 'drop');
+  assert.equal(send('servers', '10.1.20.20', '198.51.100.7', 443), 'outside 198.51.100.7:443 from 203.0.113.4');
+  assert.equal(send('vpn', '10.9.5.4', '10.1.10.60', 3389), 'users 10.1.10.60:3389');
+  assert.equal(send('users', '10.1.10.5', '10.9.1.1', 8080), 'vpn 10.9.1.1:8080');
+  assert.equal(send('users', '2001:db8:1:10::5', '2001:db8:beef::1', 443), 'outside 2001:db8:beef::1:443');
+});
+
+packetTest('no access list: higher to lower only; equal levels need same-security-traffic', () => {
+  const plain = readAsa(config('', dmz));
+  assert.deepEqual(plain.stages[0].otherwise, [
+    { in: ['inside'], out: ['outside', 'dmz'], action: 'permit' },
+    { in: ['dmz'], out: ['outside'], action: 'permit' },
+    { in: 'any', out: 'any', action: 'drop' },
+  ]);
+  const equal = dmz.replace('security-level 50', 'security-level 100');
+  const list = 'access-list A extended permit ip any any\naccess-group A in interface inside';
+  assert.equal(outcomeOf(readAsa(config(list, equal)), 'inside', '10.0.0.5', '10.0.2.5', 80), 'drop');
+  const allowed = `same-security-traffic permit inter-interface\n${list}`;
+  assert.equal(outcomeOf(readAsa(config(allowed, equal)), 'inside', '10.0.0.5', '10.0.2.5', 80), 'dmz 10.0.2.5:80');
+  assert.equal(outcomeOf(readAsa(config('same-security-traffic permit inter-interface', equal)), 'dmz', '10.0.2.5', '10.0.0.5', 80), 'inside 10.0.0.5:80');
+});
+
+packetTest('interface list, then global list, then deny; a global list ends the security-level permit', () => {
+  const text = config(`access-list IN extended deny tcp any any eq 22
+access-list IN extended permit tcp any any eq 80
+access-list G extended permit tcp any any eq 22
+access-list G extended permit tcp any any eq 443
+access-group IN in interface inside
+access-group G global`, dmz);
+  const firewall = readAsa(text);
+  assert.deepEqual(rulesOf(text).map((rule) => [rule.name, rule.in]), [['IN line 1', ['inside']], ['IN line 2', ['inside']], ['G line 1', 'any'], ['G line 2', 'any']]);
+  assert.deepEqual(firewall.stages[0].otherwise, [{ in: 'any', out: 'any', action: 'drop' }]);
+  const send = (from, source, port) => outcomeOf(firewall, from, source, '192.0.2.9', port);
+  assert.equal(send('inside', '10.0.0.5', 22), 'drop');
+  assert.equal(send('inside', '10.0.0.5', 80), 'outside 192.0.2.9:80');
+  assert.equal(send('inside', '10.0.0.5', 443), 'outside 192.0.2.9:443');
+  assert.equal(send('dmz', '10.0.2.5', 80), 'drop');
+  assert.equal(send('dmz', '10.0.2.5', 22), 'outside 192.0.2.9:22');
+});
+
+packetTest('outbound list is a second stage and does not touch other interfaces', () => {
+  const firewall = readAsa(config('access-list O extended permit tcp any any eq 80\naccess-group O out interface outside', dmz));
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '192.0.2.9', 80), 'outside 192.0.2.9:80');
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '192.0.2.9', 81), 'drop');
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '10.0.2.5', 81), 'dmz 10.0.2.5:81');
+});
+
+test('line numbers count remarks and inactive entries; unbound lists do nothing', () => {
+  const text = config(`access-list A remark first
+access-list A extended permit tcp any any eq 1 inactive
+access-list A extended permit tcp any any eq 2 log debugging interval 60
+access-list UNUSED extended permit ip any any
+access-group A in interface inside`);
+  assert.deepEqual(rulesOf(text).map((rule) => rule.name), ['A line 3']);
+});
+
+test('a missing access list or interface in access-group is reported', () => {
+  const firewall = readAsa(config('access-group NOPE in interface inside'));
+  assert.equal(firewall.notUnderstood.length, 1);
+  assert.equal(firewall.notUnderstood[0].scope, 'policy');
+});
+
+test('any, any4, any6, names, port operators, object groups, protocol and ICMP groups', () => {
+  const rules = rulesOf(config(`names
+name 10.0.0.7 printer
+object-group protocol TU
+ protocol-object tcp
+ protocol-object udp
+object-group icmp-type PING
+ icmp-object echo
+ icmp-object echo-reply
+object-group network INNER
+ network-object host printer
+object-group network OUTER
+ group-object INNER
+ network-object 10.0.9.0 255.255.255.0
+ network-object 2001:db8::/64
+access-list A extended permit tcp any4 any6 lt 1024
+access-list A extended permit udp object-group OUTER neq 53 any
+access-list A extended permit object-group TU host printer any range 5000 5001
+access-list A extended permit icmp any any object-group PING
+access-list A extended permit icmp6 any6 any6 echo
+access-list A extended permit 47 any any
+access-group A in interface inside`));
+  assert.deepEqual(show(rules[0].match.source.ranges), ['0.0.0.0/0']);
+  assert.deepEqual(show(rules[0].match.destination.ranges), ['::/0']);
+  assert.deepEqual(ports(rules[0].match), ['6:0-1023']);
+  assert.deepEqual(show(rules[1].match.source.ranges), ['10.0.0.7', '10.0.9.0/24', '2001:db8::/64']);
+  assert.deepEqual(rules[1].match.services.terms.map((each) => [each.sourcePorts, each.destinationPorts]), [[[0, 52], null], [[54, 65535], null]]);
+  assert.deepEqual(rules[1].match.destination.ranges, [ANY4, ANY6]);
+  assert.deepEqual(ports(rules[2].match), ['6:5000-5001', '17:5000-5001']);
+  assert.deepEqual(ports(rules[3].match), ['1:icmp8', '1:icmp0']);
+  assert.deepEqual(ports(rules[4].match), ['58:icmp128']);
+  assert.deepEqual(ports(rules[5].match), ['47']);
+});
+
+test('time range, user and fqdn narrow a rule with conditions', () => {
+  const rules = rulesOf(config(`time-range WORK
+ periodic weekdays 8:00 to 17:00
+object network SITE
+ fqdn v4 updates.example.com
+access-list A extended permit tcp user LOCAL\\alex any object SITE eq 443 time-range WORK
+access-group A in interface inside`));
+  assert.deepEqual(rules[0].match.conditions.map((list) => list[0].key), ['asa:identity:["user LOCAL\\\\alex"]', 'schedule:weekly friday=08:00-17:00;monday=08:00-17:00;thursday=08:00-17:00;tuesday=08:00-17:00;wednesday=08:00-17:00']);
+  assert.deepEqual(rules[0].match.destination.conditions.map((each) => [each.key, each.assumption]), [['fqdn:updates.example.com', true]]);
+  assert.deepEqual(rules[0].match.families, [4]);
+});
+
+test('object NAT is ordered static first, then fewest addresses, lowest address, name', () => {
+  const firewall = readAsa(config(`object network b-net
+ subnet 10.0.0.0 255.255.255.0
+ nat (inside,outside) dynamic interface
+object network z-host
+ host 10.0.0.9
+ nat (inside,outside) static 192.0.2.9
+object network y-host
+ host 10.0.0.8
+ nat (inside,outside) static 192.0.2.8
+object network a-dyn
+ host 10.0.0.3
+ nat (inside,outside) dynamic 192.0.2.3`));
+  assert.deepEqual(firewall.snat.map((rule) => rule.name), ['object nat y-host', 'object nat z-host', 'object nat a-dyn', 'object nat b-net']);
+});
+
+packetTest('manual, object, after-auto sections; identity NAT before PAT exempts', () => {
+  const firewall = readAsa(config(`object network LAN
+ subnet 10.0.0.0 255.255.255.0
+ nat (inside,outside) dynamic interface
+object network FAR
+ subnet 198.51.100.0 255.255.255.0
+route outside 0.0.0.0 0.0.0.0 192.0.2.254
+nat (inside,outside) source static LAN LAN destination static FAR FAR no-proxy-arp route-lookup
+nat (inside,outside) after-auto source dynamic any interface`));
+  assert.deepEqual(firewall.snat.map((rule) => [rule.name, rule.to.kind]), [['manual nat 1', 'none'], ['object nat LAN', 'egress-address'], ['after-auto nat 2', 'egress-address']]);
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '198.51.100.5', 80), 'outside 198.51.100.5:80');
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '203.0.113.5', 80), 'outside 203.0.113.5:80 from 192.0.2.1');
+  assert.deepEqual(firewall.dnat[0].originalOut, ['outside']);
+  assert.equal(firewall.dnat[0].forcesOut, null);
+});
+
+packetTest('twice NAT forces the egress interface, with port translation', () => {
+  const firewall = readAsa(config(`object network SRV
+ host 10.0.2.10
+object network SEEN
+ host 203.0.113.50
+object service S80
+ service tcp destination eq 80
+object service S8080
+ service tcp destination eq 8080
+access-list A extended permit tcp any host 10.0.2.10 eq 80
+access-group A in interface inside
+nat (inside,dmz) source static any any destination static SEEN SRV service S8080 S80`, dmz));
+  assert.equal(firewall.dnat[0].forcesOut, 'dmz');
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '203.0.113.50', 8080), 'dmz 10.0.2.10:80');
+});
+
+packetTest('static port translation works both ways; dynamic pool; inactive NAT is skipped', () => {
+  const firewall = readAsa(config(`object network WEB
+ host 10.0.0.10
+ nat (inside,outside) static interface service tcp 80 8080
+object network POOL
+ range 192.0.2.20 192.0.2.30
+nat (inside,outside) source dynamic any POOL inactive
+nat (inside,outside) after-auto source dynamic any pat-pool POOL round-robin
+access-list A extended permit tcp any host 10.0.0.10 eq 80
+access-group A in interface outside
+route outside 0.0.0.0 0.0.0.0 192.0.2.254`));
+  assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '192.0.2.1', 8080), 'inside 10.0.0.10:80');
+  assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.10', 80), 'drop');
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.10', '203.0.113.9', 5, { sourcePort: 80 }), 'outside 203.0.113.9:5 from 192.0.2.1');
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.11', '203.0.113.9', 5), 'outside 203.0.113.9:5 from 192.0.2.20-192.0.2.30');
+});
+
+test('sysopt permit-vpn: a condition lets tunnel traffic skip the list, unless turned off', () => {
+  const vpn = `access-list CRYPTO extended permit ip 10.0.0.0 255.255.255.0 198.51.100.0 255.255.255.0
+crypto map M 10 match address CRYPTO
+crypto map M interface outside
+access-list A extended deny ip any any
+access-group A in interface outside`;
+  const rules = rulesOf(config(vpn));
+  assert.equal(rules[0].name, 'VPN bypass on outside 1');
+  assert.deepEqual(show(rules[0].match.source.ranges), ['198.51.100.0/24']);
+  assert.deepEqual(show(rules[0].match.destination.ranges), ['10.0.0.0/24']);
+  assert.equal(rules[0].match.conditions.length, 1);
+  assert.deepEqual(rulesOf(config(`no sysopt connection permit-vpn\n${vpn}`)).map((rule) => rule.name), ['A line 1']);
+});
+
+test('routes, learned routes, policy routing, shutdown, management-only', () => {
+  const firewall = readAsa(config(`route outside 0.0.0.0 0.0.0.0 192.0.2.254 1
+route Null0 10.9.0.0 255.255.0.0
+router ospf 1
+route-map PBR permit 10`, `interface GigabitEthernet0/2
+ nameif dmz
+ security-level 50
+ shutdown
+ policy-route route-map PBR
+interface Management0/0
+ nameif mgmt
+ security-level 100
+ management-only
+ ip address dhcp setroute
+`));
+  assert.deepEqual(firewall.routes.map((route) => [route.out, route.nextHop]), [['outside', '192.0.2.254'], ['drop', null]]);
+  assert.equal(firewall.learnsRoutes.yes, true);
+  assert.equal(firewall.steersTraffic.yes, true);
+  assert.deepEqual(firewall.links.map((link) => [link.name, link.enabled, link.dynamicAddress]), [['outside', true, false], ['inside', true, false], ['dmz', false, false], ['mgmt', true, true]]);
+});
+
+test('a byte order mark, Windows line ends, a prompt and a pager read the same', () => {
+  const noisy = `\uFEFFfw1# show running-config\r\n: Saved\r\n${office.replace(/\n/g, '\r\n')}fw1# \r\n`;
+  const strip = (firewall) => JSON.stringify(firewall, (key, value) => (key === 'lines' || key === 'line' ? undefined : typeof value === 'bigint' ? String(value) : value));
+  assert.equal(strip(readAsa(noisy)), strip(readAsa(office)));
+});
+
+test('the wrong thing pasted is a ReaderError', () => {
+  for (const text of ['', '%ASA-6-302013: Built inbound TCP connection 1 for outside', office.slice(0, 1500), config().replace('9.18(4)', '8.2(5)'), 'context a\n config-url disk0:/a.cfg\n: end']) {
+    assert.throws(() => readAsa(text), ReaderError);
+  }
+});
+
+test('an undefined object makes the rule unread, not empty; odd names are just text', () => {
+  const rules = rulesOf(config(`object network __proto__
+ host 10.0.0.5
+access-list constructor extended permit ip object __proto__ any
+access-list constructor extended permit ip object toString any
+access-group constructor in interface inside`));
+  assert.deepEqual(show(rules[0].match.source.ranges), ['10.0.0.5']);
+  assert.deepEqual(rules[0].unread, []);
+  assert.equal(rules[1].unread.length, 1);
+  assert.equal(rules[1].unread[0].shared, true);
+});
+
+test('invented statements: unread in rules and objects, not understood elsewhere; keys follow definitions', () => {
+  const build = (host) => config(`object network H
+ host ${host}
+access-list A extended permit ip object H any frobnicate
+access-group A in interface inside`);
+  const key = (host) => rulesOf(build(host))[0].unread[0].key;
+  assert.equal(key('10.0.0.5'), key('10.0.0.5'));
+  assert.notEqual(key('10.0.0.5'), key('10.0.0.6'));
+  assert.equal(rulesOf(config('object network H\n host 10.0.0.5\n wobble\naccess-list A extended permit ip object H any\naccess-group A in interface inside'))[0].unread.length, 1);
+  const scopes = (extra, interfaces) => readAsa(config(extra, interfaces)).notUnderstood.map((each) => each.scope);
+  assert.deepEqual(scopes('frobnicate everything'), ['policy']);
+  assert.deepEqual(scopes('established tcp 80'), ['policy']);
+  assert.deepEqual(scopes('nat (inside,outside) source static any any wobble'), ['nat']);
+  assert.deepEqual(scopes('object network H\n host 10.0.0.5\n nat (inside,outside) static 192.0.2.9 wobble'), ['nat']);
+  assert.deepEqual(scopes('route outside 0.0.0.0 0.0.0.0 192.0.2.254 tunneled'), ['routes']);
+  assert.deepEqual(scopes('', `${dmz} frobnicate\n`), ['links']);
+});
+
+test('NAT, stages and defaults on the model', () => {
+  const firewall = readAsa(office);
+  assert.deepEqual(firewall.dnat.map((rule) => [rule.name, rule.in.join(), rule.forcesOut, rule.map.map((piece) => formatIp({ family: 4, value: piece.toLow })).join(), rule.ports.map((piece) => Number(piece.toLow)).join()]), [
+    ['object nat WEB-HTTPS (reverse)', 'outside', 'servers', '10.1.20.10', '443'],
+    ['object nat WEB-SSH (reverse)', 'outside', 'servers', '10.1.20.10', '22'],
+    ['object nat FILE-SERVER (reverse)', 'outside', 'servers', '10.1.20.20', ''],
+  ]);
+  assert.deepEqual(firewall.snat.map((rule) => [rule.name, rule.in.join(), rule.out.join(), rule.to.kind]), [
+    ['object nat WEB-HTTPS', 'servers', 'outside', 'mapped'], ['object nat WEB-SSH', 'servers', 'outside', 'mapped'], ['object nat FILE-SERVER', 'servers', 'outside', 'mapped'],
+    ['after-auto nat 1', 'users', 'outside', 'egress-address'], ['after-auto nat 2', 'servers', 'outside', 'egress-address'], ['after-auto nat 3', 'guest', 'outside', 'egress-address'],
+  ]);
+  const reversePath = firewall.stages.at(-1);
+  assert.deepEqual(reversePath.rules.filter((rule) => rule.match.dnat === 'none').map((rule) => [rule.in.join(), rule.out.join(), rule.action, show(rule.match.destination.ranges).join()]), [
+    ['outside', 'servers', 'drop', '10.1.20.10'], ['outside', 'servers', 'drop', '10.1.20.10'], ['outside', 'servers', 'drop', '10.1.20.20'], ['outside', 'users', 'drop', '10.1.10.0/24'], ['outside', 'servers', 'drop', '10.1.20.0/24'], ['outside', 'guest', 'drop', '10.1.30.0/24'],
+  ]);
+  const plain = readAsa(config('access-list O extended permit tcp any any eq 80\naccess-group O out interface outside', dmz));
+  assert.deepEqual(plain.stages[0].otherwise, [
+    { in: ['inside'], out: ['outside', 'dmz'], action: 'permit' },
+    { in: ['dmz'], out: ['outside'], action: 'permit' },
+    { in: 'any', out: 'any', action: 'drop' },
+  ]);
+  assert.deepEqual(plain.stages[1].otherwise, [{ in: 'any', out: ['outside'], action: 'drop' }, { in: 'any', out: 'any', action: 'permit' }]);
+  const global = readAsa(config('access-list G extended permit ip any any\naccess-group G global', dmz));
+  assert.deepEqual(global.stages[0].otherwise, [{ in: 'any', out: 'any', action: 'drop' }]);
+});
+
+test('time ranges are written the shared way, and one that is always on is no condition', () => {
+  const keys = (...periods) => rulesOf(config(`time-range T\n${periods.map((each) => ` ${each}`).join('\n')}\naccess-list A extended permit ip any any time-range T\naccess-group A in interface inside`))[0].match.conditions.map((list) => list[0].key);
+  assert.deepEqual(keys('periodic daily 9:00 to 17:00'), ['schedule:daily=09:00-17:00']);
+  assert.deepEqual(keys('periodic monday friday 9:00 to 17:00'), ['schedule:weekly friday=09:00-17:00;monday=09:00-17:00']);
+  assert.deepEqual(keys('absolute start 09:00 24 December 2026 end 09:00 25 December 2026'), ['schedule:once=2026/12/24@09:00-2026/12/25@09:00']);
+  assert.deepEqual(keys('periodic daily 0:00 to 23:59'), []);
+  assert.deepEqual(keys('periodic monday 8:00 to friday 17:00'), ['asa:schedule:["periodic monday 8:00 to friday 17:00"]']);
+});
+
+test('an unreadable NAT rule is the same only with the same NAT table', () => {
+  const bad = 'nat (inside,outside) source static any any wobble';
+  const other = 'nat (inside,outside) after-auto source dynamic any interface';
+  const key = (lines) => readAsa(config(lines.join('\n'))).notUnderstood[0].key;
+  assert.equal(key([bad, other]), key([bad, other]));
+  assert.notEqual(key([bad, other]), key([other, bad]));
+});
+
+test('everyday management lines are not reported, and cut-through proxy is', () => {
+  const quiet = readAsa(config(`aaa authentication ssh console LOCAL
+aaa authentication login-history
+object-group-search access-control
+asp rule-engine transactional-commit access-group
+no mac-address auto`));
+  assert.deepEqual(quiet.notUnderstood, []);
+  assert.equal(readAsa(config('aaa authentication match A inside LOCAL')).notUnderstood.length, 1);
+});
+
+const pbr = (hop) => config(`route-map PBR permit 10
+ match ip address STEER
+ set ip next-hop ${hop}
+access-list STEER extended permit ip any any`, `${dmz} policy-route route-map PBR
+`);
+
+test('C1: the policy-routing key holds the route map and its access list', () => {
+  const key = (text) => readAsa(text).steersTraffic.key;
+  assert.equal(key(pbr('10.0.2.2')), key(pbr('10.0.2.2')));
+  assert.notEqual(key(pbr('10.0.2.2')), key(pbr('10.0.2.9')));
+  assert.notEqual(key(pbr('10.0.2.2')), key(pbr('10.0.2.2').replace('permit ip any any', 'permit tcp any any')));
+});
+
+test('C2: the vpn-filter key holds the filter it names', () => {
+  const key = (entry) => readAsa(config(`access-list F extended ${entry}
+group-policy GP attributes
+ vpn-filter value F`)).notUnderstood[0].key;
+  assert.equal(key('permit ip any any'), key('permit ip any any'));
+  assert.notEqual(key('permit ip any any'), key('deny ip any any'));
+});
+
+test('C3: words in a NAT description are not keywords', () => {
+  const other = 'nat (inside,outside) after-auto source dynamic any interface';
+  const names = (first) => readAsa(config(`object network S
+ host 10.0.0.5
+object network M
+ host 192.0.2.9
+${first}
+${other}`)).snat.map((rule) => rule.name);
+  assert.deepEqual(names('nat (inside,outside) source static S M description replaces the inactive one'), ['manual nat 1', 'after-auto nat 2']);
+  assert.deepEqual(names('nat (inside,outside) source static S M description not after-auto anymore'), ['manual nat 1', 'after-auto nat 2']);
+});
+
+test('I1: VRF routes and VRF interfaces are reported, never dropped in silence', () => {
+  const red = dmz.replace(' nameif dmz', ' vrf red\n nameif dmz');
+  const text = config('route vrf red dmz 0.0.0.0 0.0.0.0 10.0.2.2', red);
+  assert.deepEqual(readAsa(text, { context: 'red' }).notUnderstood.map((each) => [each.scope, each.text]), [['links', 'interface dmz: vrf red'], ['routes', 'route vrf red dmz 0.0.0.0 0.0.0.0 10.0.2.2']]);
+  assert.equal(readAsa(config('route vrf red dmz 0.0.0.0 0.0.0.0 10.0.2.2', dmz)).notUnderstood[0].scope, 'routes');
+});
+
+test('I2: trailing words are not accepted', () => {
+  const unread = (lines) => rulesOf(config(`object network H
+ host 10.0.0.5
+${lines}
+access-group A in interface inside`))[0].unread.length;
+  const ace = (rest) => unread(`access-list A extended permit ip any any ${rest}`);
+  assert.equal(ace('log'), 0);
+  assert.equal(ace('log warnings interval 30'), 0);
+  assert.equal(ace('log disable'), 0);
+  assert.equal(ace('log frobnicate'), 1);
+  assert.equal(ace('log interval 30 wob'), 1);
+  for (const member of ['network-object host 10.0.0.5 wob', 'network-object 10.0.0.0 255.0.0.0 wob', 'network-object object H wob', 'group-object INNER wob']) {
+    assert.equal(unread(`object-group network INNER
+ network-object host 10.0.0.6
+object-group network G
+ ${member}
+access-list A extended permit ip object-group G any`), 1, member);
+  }
+  assert.equal(unread('object-group protocol P\n protocol-object tcp wob\naccess-list A extended permit object-group P any any'), 1);
+  assert.equal(unread('object service S\n service tcp destination eq 80 destination eq 81\naccess-list A extended permit object S any any'), 1);
+  assert.equal(unread('object network inactive\n host 10.0.0.7\naccess-list A extended permit ip any object inactive'), 0);
+});
+
+test('I3: an unknown block keeps the names at the end of its lines in the key', () => {
+  const key = (host) => readAsa(config(`object network H
+ host ${host}
+frobnicate
+ use H
+ use more`)).notUnderstood[0].key;
+  assert.notEqual(key('10.0.0.5'), key('10.0.0.6'));
+});
+
+test('I4, note 8 and proxy ARP are listed as not compared', () => {
+  const firewall = readAsa(config(`same-security-traffic permit intra-interface
+clock timezone JST 9
+time-range T
+ periodic daily 9:00 to 17:00
+object network S
+ host 10.0.0.5
+ nat (inside,outside) static 192.0.2.9 no-proxy-arp`));
+  assert.deepEqual(firewall.notCompared.map((each) => each.what).sort(), ['proxy ARP', 'the clock and time zone, which decide when schedules apply', 'traffic that leaves by the link it came in on (same-security-traffic permit intra-interface)']);
+  assert.deepEqual(firewall.notCompared.find((each) => each.what.startsWith('the clock')).lines, [11]);
+});
+
+test('I5: a destination rule further down is still checked against the rules above it', () => {
+  const firewall = readAsa(config(`object network SRV
+ host 10.0.0.8
+ nat (inside,outside) static 192.0.2.8
+object network P
+ host 192.0.2.50
+object network S
+ host 10.0.0.8
+nat (outside,inside) after-auto source static any any destination static P S`));
+  const check = firewall.stages.at(-1).rules.find((rule) => rule.name === 'reverse path object nat SRV (after untranslation)');
+  assert.ok(check.match.dnat.includes('after-auto nat 1 (destination)'));
+  assert.equal(check.action, 'drop');
+  assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '192.0.2.50', 80), 'drop');
+});
+
+test('I7: passing the reverse-path check after unidirectional twice NAT is a condition', () => {
+  const firewall = readAsa(config(`object network P
+ host 192.0.2.50
+object network S
+ host 10.0.0.8
+nat (outside,inside) source static any any destination static P S unidirectional`));
+  const rules = firewall.stages.slice(-2).toReversed().flatMap((stage) => stage.rules);
+  assert.deepEqual(rules.map((rule) => [rule.action, rule.match.dnat, rule.match.conditions.flat().map((each) => [each.key, each.shared])]), [
+    ['permit', ['manual nat 1 (destination)'], [['asa:unidirectional passes the reverse-path check', true]]],
+    ['drop', ['manual nat 1 (destination)'], []],
+    ['drop', 'none', [['asa:unidirectional rules take part in the reverse-path check of other sessions', true]]],
+  ]);
+});
+
+test('note 7: a server session from a statically mapped port gets the mapped address', () => {
+  const firewall = readAsa(config(`route outside 0.0.0.0 0.0.0.0 192.0.2.254
+object network WEB
+ host 10.0.0.8
+ nat (inside,outside) static 192.0.2.3 service tcp https https
+nat (inside,outside) after-auto source dynamic any interface`));
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.8', '203.0.113.9', 443, { sourcePort: 443 }), 'outside 203.0.113.9:443 from 192.0.2.3');
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.8', '203.0.113.9', 443), 'outside 203.0.113.9:443 from 192.0.2.1');
+});
+
+test('crypto selectors are compared with the address on the wire, before NAT', () => {
+  const rules = rulesOf(config(`access-list CRYPTO extended permit ip 192.0.2.8 255.255.255.255 198.51.100.0 255.255.255.0
+crypto map M 10 match address CRYPTO
+crypto map M interface outside`));
+  assert.equal(rules[0].match.destinationView, 'original');
+});
+
+test('R1: a shared key follows the interfaces named in (inside,outside)', () => {
+  const key = (address) => readAsa(config(`object network L
+ host 10.0.0.5
+nat (inside,outside) source dynamic L MISSING interface`).replace('192.0.2.1 255', `${address} 255`)).notUnderstood[0].key;
+  assert.equal(key('192.0.2.1'), key('192.0.2.1'));
+  assert.notEqual(key('192.0.2.1'), key('192.0.2.2'));
+});
+
+packetTest('R2: an identity unidirectional rule counts in other sessions only under the condition', () => {
+  const firewall = readAsa(config(`object network D
+ host 10.0.2.5
+ nat (dmz,inside) static 10.0.0.77
+nat (dmz,inside) source static D D unidirectional`, dmz));
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '10.0.2.5', 80), 'drop');
+  assert.equal(outcomeOf(firewall, 'inside', '10.0.0.5', '10.0.2.5', 80, { holds: ['asa:unidirectional rules take part in the reverse-path check of other sessions'] }), 'dmz 10.0.2.5:80');
+});
+
+packetTest('R4: passing its own check does not skip the checks of later rules', () => {
+  const firewall = readAsa(config(`object network T
+ host 10.0.0.9
+ nat (inside,outside) static 192.0.2.9
+access-list A extended permit ip any any
+access-group A in interface outside
+nat (outside,inside) source static any any unidirectional`));
+  const holds = ['asa:unidirectional passes the reverse-path check'];
+  assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.9', 80, { holds }), 'drop');
+  assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.8', 80, { holds }), 'inside 10.0.0.8:80');
+  assert.equal(outcomeOf(firewall, 'outside', '203.0.113.9', '10.0.0.8', 80), 'drop');
+});
