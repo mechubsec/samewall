@@ -2,6 +2,8 @@
 
 import { readFileSync } from 'node:fs';
 
+import { compareFirewalls } from '../src/compare.js';
+
 import { evaluate } from '../src/evaluate.js';
 import { pairLinks, parseMap } from '../src/links.js';
 import { PORT_PROTOCOLS, outcomeKey } from '../src/model.js';
@@ -414,3 +416,102 @@ export const REWRITES = new Map([
     ];
   }],
 ]);
+
+// ---- Conditions, learned routes and IP versions ----
+
+// Each edit of a base, and the change of one rule from permit to deny. Gives [name, old, new, the report's `when`].
+const scheduled = 'set security policies from-zone vpn to-zone dmz policy hq-app';
+const onSrx = (name, lines, when) => (text) => {
+  const old = edit(text, [[`${scheduled} then permit`, `${lines}\n${scheduled} then permit`]]);
+  return [name, old, edit(old, [[`${scheduled} then permit`, `${scheduled} then deny`]]), when];
+};
+
+/** A PAN-OS or FortiGate rule's text, changed inside. */
+const within = (text, start, end, changes) => {
+  const found = block(text.slice(text.indexOf(start)), start, end);
+  return edit(text, [[found, edit(found, changes)]]);
+};
+const panosRule = (text, changes) => within(text, '<entry name="hq-app">\n              <from>', '</entry>\n', changes);
+const onPanos = (name, prepare, when) => (text) => {
+  const old = prepare(text);
+  return [name, old, panosRule(old, [['<action>allow', '<action>drop']]), when];
+};
+const onFortigate = (name, prepare, when) => (text) => {
+  const old = prepare(text);
+  return [name, old, within(old, 'set name "hq-app"', '    next\n', [['set action accept', 'set action deny']]), when];
+};
+const fortiRule = (text, changes) => within(text, 'set name "hq-app"', '    next\n', changes);
+const asaLine = 'access-list VPN-IN extended permit tcp object HQ-NET object APP-SERVER eq https';
+const onAsa = (name, line, extra, when) => (text) => {
+  const old = edit(text, [[asaLine, line], ['object network USERS-LAN\n', `${extra}object network USERS-LAN\n`]]);
+  return [name, old, edit(old, [[line, line.replace('extended permit', 'extended deny')]]), when];
+};
+
+/** A rule for one application, user or schedule, changed from permit to deny. */
+export const CONDITIONAL = new Map([
+  ['office.srx.set', [
+    onSrx('application', `${scheduled} match dynamic-application junos:SSL`, 'application junos:SSL'),
+    onSrx('user', `${scheduled} match source-identity alice`, 'user alice'),
+    onSrx('schedule', `${scheduled} scheduler-name office\nset schedulers scheduler office daily start-time 09:00:00 stop-time 17:00:00`, 'schedule office'),
+  ]],
+  ['office.fortigate.conf', [
+    onFortigate('application', (text) => fortiRule(text, [['set name "hq-app"', 'set name "hq-app"\n        set internet-service enable\n        set internet-service-name "Google-Web"']]), 'internet-service Google-Web'),
+    onFortigate('user', (text) => edit(fortiRule(text, [['set name "hq-app"', 'set name "hq-app"\n        set users "alice"']]),
+      [['config firewall vip\n', 'config user local\n    edit "alice"\n        set type password\n    next\nend\nconfig firewall vip\n']]), 'users alice'),
+    onFortigate('schedule', (text) => edit(fortiRule(text, [['set schedule "always"', 'set schedule "office"']]),
+      [['config firewall vip\n', 'config firewall schedule recurring\n    edit "office"\n        set day monday\n        set start 09:00\n        set end 17:00\n    next\nend\nconfig firewall vip\n']]), 'schedule office'),
+  ]],
+  ['office.panos.xml', [
+    onPanos('application', (text) => panosRule(text, [['<application><member>any</member>', '<application><member>facebook-base</member>']]), 'application facebook-base'),
+    // A named user can only be matched where the source zone identifies users.
+    onPanos('user', (text) => edit(panosRule(text, [['<source-user><member>any</member>', '<source-user><member>corp\\alice</member>']]),
+      [['<entry name="vpn"><network>', '<entry name="vpn"><enable-user-identification>yes</enable-user-identification><network>']]), 'user corp\\alice'),
+    onPanos('schedule', (text) => edit(panosRule(text, [['<action>', '<schedule>office</schedule>\n              <action>']]),
+      [['<service>\n          <entry name="tcp-22">', '<schedule><entry name="office"><schedule-type><recurring><daily><member>09:00-17:00</member></daily></recurring></schedule-type></entry></schedule>\n          <service>\n          <entry name="tcp-22">']]), 'schedule office'),
+  ]],
+  // An ASA access list has no application match.
+  ['office.asa.cfg', [
+    onAsa('user', asaLine.replace('permit tcp ', 'permit tcp user LOCAL\\alice '), '', 'user LOCAL\\alice'),
+    onAsa('schedule', `${asaLine} time-range OFFICE`, 'time-range OFFICE\n periodic daily 09:00 to 17:00\n', 'time range OFFICE'),
+  ]],
+]);
+
+/**
+ * Each sample with BGP added: [the config, a change of the neighbor, a change of the default route's preference].
+ */
+export const LEARNING = new Map([
+  ['office.srx.set', (text) => {
+    const base = `${text}set protocols bgp group up type external\nset protocols bgp group up neighbor 203.0.113.1 peer-as 65001\n`;
+    return [base, edit(base, [['neighbor 203.0.113.1 peer-as', 'neighbor 203.0.113.4 peer-as']]),
+      edit(base, [['next-hop 203.0.113.1\n', 'next-hop 203.0.113.1\nset routing-options static route 0.0.0.0/0 preference 200\n']])];
+  }],
+  ['office.fortigate.conf', (text) => {
+    const base = `${text}config router bgp\n    set as 65000\n    config neighbor\n        edit "203.0.113.1"\n            set remote-as 65001\n        next\n    end\nend\n`;
+    return [base, edit(base, [['edit "203.0.113.1"', 'edit "203.0.113.4"']]),
+      edit(base, [['set gateway 203.0.113.1\n', 'set gateway 203.0.113.1\n        set distance 200\n']])];
+  }],
+  ['office.panos.xml', (text) => {
+    const base = edit(text, [['<routing-table>', '<protocol><bgp><enable>yes</enable><peer-group><entry name="g"><peer><entry name="p"><peer-address><ip>203.0.113.1</ip></peer-address><peer-as>65001</peer-as></entry></peer></entry></peer-group></bgp></protocol>\n            <routing-table>']]);
+    const hop = '<nexthop><ip-address>203.0.113.1</ip-address></nexthop>';
+    return [base, edit(base, [['<ip>203.0.113.1</ip>', '<ip>203.0.113.4</ip>']]), edit(base, [[hop, `${hop}<admin-dist>200</admin-dist>`]])];
+  }],
+  ['office.asa.cfg', (text) => {
+    const base = edit(text, [['timeout xlate 3:00:00', 'router bgp 65000\n address-family ipv4 unicast\n  neighbor 203.0.113.1 remote-as 65001\n exit-address-family\ntimeout xlate 3:00:00']]);
+    return [base, edit(base, [['neighbor 203.0.113.1 remote-as', 'neighbor 203.0.113.4 remote-as']]),
+      edit(base, [['0.0.0.0 0.0.0.0 203.0.113.1 1', '0.0.0.0 0.0.0.0 203.0.113.1 200']])];
+  }],
+]);
+
+// ---- Shared by the system test files ----
+
+/** SAMEWALL_LONG=1: every place and many more packets. */
+export const LONG = process.env.SAMEWALL_LONG === '1';
+
+/** Compare two config texts. */
+export const compare = (left, right, mapText = '') => compareFirewalls(readConfig(left), readConfig(right), { mapText });
+
+/** A report as a failure message. */
+export const summary = (report) => [report.verdict, report.headline, ...report.blockers, ...report.differences.map((each) => each.text), ...report.unsure.map((each) => each.text)].join('\n');
+
+/** Up to `count` items spread evenly over the list; all of them in the long run. */
+export const spread = (list, count) => (LONG ? list : list.filter((_, index) => index % Math.ceil(list.length / count) === 0));
