@@ -271,7 +271,6 @@ export function readPanos(text, { context } = {}) {
   const router = wantedRouter === undefined ? vsysRouters[0] : vsysRouters.find((each) => each.entry === wantedRouter);
   if (wantedRouter !== undefined && !router) throw new ReaderError(`There is no virtual router ${wantedRouter} in ${vsys.entry}.`);
   const elsewhere = new Set(vsysRouters.filter((each) => each !== router).flatMap((each) => members(child(each, 'interface'))));
-  if (elsewhere.size) firewall.notCompared.push({ what: 'traffic through the other virtual routers', lines: [] });
   const routed = new Set(members(child(router, 'interface')));
 
   const learned = [];
@@ -347,7 +346,7 @@ export function readPanos(text, { context } = {}) {
     for (const each of entries(at(router, `routing-table/${table}/static-route`))) {
       const place = `route ${each.entry}`;
       const installed = child(each, 'route-table')?.children[0]?.name;
-      if (installed === 'multicast' || installed === 'no-install') continue;
+      if (installed === 'multicast' || installed === 'no-install' || at(each, 'nexthop/next-vr')) continue;
       onlyKnown(each, words('destination interface nexthop metric admin-dist route-table path-monitor bfd'), 'routes', place);
       if (at(each, 'path-monitor/enable')?.text === 'yes') firewall.notCompared.push({ what: `path monitoring of route ${each.entry}`, lines: [each.line] });
       const prefix = parsePrefix(addressText(child(each, 'destination')?.text));
@@ -564,7 +563,41 @@ export function readPanos(text, { context } = {}) {
   const memberLists = (node, fields, problems) => {
     for (const field of fields) unknownFields(child(node, field) ?? { children: [] }, words('member'), problems);
   };
-  const unreadList = (node, place, problems) => problems.map(({ why, missing }) => unreadEntry(node.line, why, place, node, !missing));
+  // ---- what lies outside the chosen router: other virtual routers, and other vsys behind external zones
+  const otherRouters = vsysRouters.filter((each) => each !== router);
+  const awayLines = new Map(otherRouters.map((each) => [`virtual router ${each.entry}`, [each.line]]));
+  const zoneAway = new Map();
+  for (const [zone, node] of zoneNodes) {
+    const external = members(at(node, 'network/external')).length > 0;
+    if (external) awayLines.set(`external zone ${zone}`, [node.line]);
+    zoneAway.set(zone, [
+      ...otherRouters.filter((each) => members(child(each, 'interface')).some((name) => zoneOf.get(name) === zone)).map((each) => `virtual router ${each.entry}`),
+      ...(external ? [`external zone ${zone}`] : []),
+    ]);
+  }
+  /** Where a zone list reaches: inside the chosen router, and which places outside it. */
+  const reach = (zones) => {
+    if (zones.includes('any')) return { inside: true, away: [...awayLines.keys()] };
+    return { inside: zones.some((zone) => zoneLinks.get(zone)?.length), away: zones.flatMap((zone) => zoneAway.get(zone) ?? []) };
+  };
+  const crossed = new Map();
+  /**
+   * Record a rule that reaches outside the chosen router. ends: [from, to] reaches, one pair per way the rule can match.
+   * Returns whether any part of the rule lies inside.
+   */
+  function place(node, kind, scope, ends) {
+    const crosses = ends.some(([from, to]) => (from.inside && to.away.length) || (to.inside && from.away.length));
+    const inside = crosses || ends.some(([from, to]) => from.inside && to.inside);
+    const away = new Set(ends.flatMap(([from, to]) => [...from.away, ...to.away]));
+    if (crosses) {
+      // The position is part of the key, so that swapping two such rules does not look the same.
+      const position = (crossed.get(kind) ?? 0) + 1;
+      crossed.set(kind, position);
+      lost(scope, node, `${kind} ${position} between routers`, `${kind} rule ${node.entry} also matches traffic to or from another virtual router or vsys`);
+    } else if (!inside) away.forEach((name) => awayLines.get(name).push(node.line));
+    return inside || !away.size;
+  }
+  const unreadList = (node, place_, problems) => problems.map(({ why, missing }) => unreadEntry(node.line, why, place_, node, !missing));
 
   // Group membership is defined here (and in the directory), so it is part of what "user x" means.
   const groupDefinitions = deepAll(scopes.flatMap((scope) => [child(scope, 'group-mapping'), child(scope, 'local-user-database')]).filter(Boolean));
@@ -673,6 +706,10 @@ export function readPanos(text, { context } = {}) {
         type === 'intrazone' ? zoneLinks.get(zone) ?? [] : [...new Set(to.filter((other) => other !== zone).flatMap((other) => zoneLinks.get(other) ?? []))]]);
     } else pairs = [[name, linksOf(fromZones, problems), linksOf(toZones, problems)]];
 
+    const zonesUsed = fromZones.includes('any') || toZones.includes('any') ? [...zoneNodes.keys()] : [...fromZones, ...toZones];
+    place(node, 'security', 'policy', type === 'intrazone'
+      ? (fromZones.includes('any') ? zonesUsed : fromZones).map((zone) => [reach([zone]), reach([zone])])
+      : [[reach(fromZones), reach(toZones)]]);
     const unread = unreadList(node, `rule ${name}`, problems);
     // A rule that could not be read may match anything, so it must not be narrowed by its zones.
     if (unread.length) pairs = [[name, 'any', 'any']];
@@ -730,6 +767,7 @@ export function readPanos(text, { context } = {}) {
       match.services = { terms: [], conditions: [], negated: false };
       service(serviceName, match.services.terms, problems);
     }
+    place(node, 'NAT', 'nat', [[reach(members(child(node, 'from'))), reach(members(child(node, 'to')))]]);
     const from = linksOf(members(child(node, 'from')), problems);
     let toLinks = linksOf(members(child(node, 'to')), problems);
     const toInterface = child(node, 'to-interface')?.text ?? 'any';
@@ -832,6 +870,10 @@ export function readPanos(text, { context } = {}) {
   }
 
   // ---- other rulebases
+  const reachLinks = (names_) => ({
+    inside: names_.some((each) => linkNames.has(each)),
+    away: otherRouters.filter((each) => members(child(each, 'interface')).some((each_) => names_.includes(each_))).map((each) => `virtual router ${each.entry}`),
+  });
   const steering = [];
   for (const scope of [vsys, pushedVsys, pushed, shared, pushedShared].filter(Boolean)) {
     for (const book of RULEBASES) {
@@ -846,7 +888,22 @@ export function readPanos(text, { context } = {}) {
         if (unplaced && active.length) lost('policy', each, book, `shared ${each.name} rules`);
         else if (read) onlyKnown(each, words('rules'), 'policy', each.name);
         else if (!each.children.length || (!active.length && child(each, 'rules'))) continue;
-        else if (each.name === 'pbf' || each.name === 'sdwan') steering.push(...active);
+        else if (each.name === 'sdwan') {
+          for (const entry of active) if (place(entry, 'SD-WAN', 'policy', [[reach(members(child(entry, 'from'))), reach(members(child(entry, 'to')))]])) steering.push(entry);
+        } else if (each.name === 'pbf') {
+          for (const entry of active) {
+            const zones = members(at(entry, 'from/zone'));
+            const interfaces = members(at(entry, 'from/interface'));
+            const from = interfaces.length ? reachLinks(interfaces) : reach(zones.length ? zones : ['any']);
+            const egress = at(entry, 'action/forward/egress-interface')?.text;
+            let to = egress ? reachLinks([egress]) : { inside: from.inside, away: [] };
+            if (at(entry, 'action/forward-to-vsys')) to = { inside: false, away: [`vsys ${at(entry, 'action/forward-to-vsys').text}`] };
+            for (const name of to.away) if (!awayLines.has(name)) awayLines.set(name, []);
+            place(entry, 'PBF', 'policy', [[from, to]]);
+            // It steers traffic here only if it can take traffic that arrives here.
+            if (from.inside) steering.push(entry);
+          }
+        }
         else if (each.name === 'dos') firewall.notCompared.push(...active.map((entry) => ({ what: `DoS rule ${entry.entry}`, lines: [entry.line, entry.end] })));
         else if (['qos', 'decryption'].includes(each.name)) firewall.notCompared.push({ what: `${each.name} rules`, lines: [each.line] });
         else lost('policy', each, book, `${each.name} rules`);
@@ -865,6 +922,32 @@ export function readPanos(text, { context } = {}) {
     const used = [...usedSchedules].map((name) => objects.get('schedule').get(name)).filter(Boolean);
     firewall.notCompared.push({ what: 'the clock and time zone, which decide when schedules apply', lines: (zone ? [zone] : used).map((each) => each.line) });
   }
+
+  // ---- traffic between routers: the routes that carry it, and the default rules that judge it
+  for (const each of routers) {
+    for (const route of ['ip', 'ipv6'].flatMap((table) => entries(at(each, `routing-table/${table}/static-route`)))) {
+      const target = at(route, 'nexthop/next-vr')?.text;
+      if (target === undefined || (each !== router && target !== router?.entry)) continue;
+      const found = unreadEntry(route.line, `static route ${route.entry} of ${each.entry} to virtual router ${target}`, 'next-vr', route);
+      const other = routers.find((one) => one.entry === (each === router ? target : each.entry));
+      firewall.notUnderstood.push({ ...found, key: found.key + (other ? deep(other) : ''), scope: 'routes' });
+    }
+  }
+  if (otherRouters.length) {
+    for (const each of vsysRouters) {
+      for (const profile of ['redist-profile', 'redist-profile-ipv6'].flatMap((kind) => entries(at(each, `protocol/${kind}`)))) {
+        lost('routes', profile, `redistribution ${each.entry}`, `redistribution profile ${profile.entry} of virtual router ${each.entry}`);
+      }
+    }
+  }
+  if (awayLines.size && firewall.links.some((link) => link.zone !== null)) {
+    const defaults = `intrazone ${intrazone}, interzone ${otherwise.at(-1).action}`;
+    firewall.notUnderstood.push({
+      line: vsys.line, scope: 'policy', shared: true, key: `panos:defaults between routers:${defaults}`,
+      text: `default rules for traffic to or from another virtual router or vsys: ${defaults}`,
+    });
+  }
+  for (const [name, lines] of awayLines) firewall.notCompared.push({ what: `${name}, compare it on its own`, lines });
 
   // ---- Panorama
   const server = (node) => node && (node.name.startsWith('panorama-server') || node.children.some(server));
