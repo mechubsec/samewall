@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { readPanos } from '../../src/readers/panos.js';
+import { readConfig } from '../../src/readers/index.js';
+import { compareFirewalls } from '../../src/compare.js';
+import { toJson, toMarkdown, toText } from '../../src/report.js';
 import { ANY4, ANY6, ReaderError, checkModel } from '../../src/model.js';
 import { formatRange, formatIp, parseIp, rangeOf } from '../../src/ip.js';
 import { outcomeOf } from '../../src/oracle.js';
@@ -421,13 +424,13 @@ test('minor findings', () => {
   assert.equal(unread({ source: m('panw-nonsense') })[0].shared, false);
   assert.ok(unread({ source: m('k') }, '', { objects: `<address-group><entry name="k"><static>${m('10.0.0.1')}</static></entry></address-group>`, root: `<shared><address>${object('k', 'ip-netmask', '10.0.0.2')}</address></shared>` }).length);
   const port = read(config({ nat: natRule('n', '<destination-translation><translated-address>10.0.0.9</translated-address><translated-port>abc</translated-port></destination-translation>', { destination: m('192.0.2.9') }) }));
-  assert.ok(port.dnat[0].unread.some((each) => each.text === 'translated-port abc'));
+  assert.ok(port.dnat[0].unread.some((each) => each.text === 'translated-port …'));
   assert.deepEqual(read(config({ routes: '<entry name="x"><destination>10.9.0.0/16</destination><interface>ethernet1/1</interface><metric>x</metric></entry>' })).notUnderstood.map((each) => each.scope), ['routes']);
   const bi = '<source-translation><static-ip><translated-address>192.0.2.10</translated-address><bi-directional>yes</bi-directional></static-ip></source-translation>';
   assert.equal(read(config({ nat: natRule('x', bi, { source: m('10.0.0.10') }) + natRule('x (reverse)', '') })).dnat.length, 3);
   assert.equal(read(config({ rules: rule('x', { from: m('a', 'b') }, '<rule-type>intrazone</rule-type>') + rule('x [a]') })).stages[0].rules.length, 3);
   assert.deepEqual(read(config({ root: `<shared><rulebase><security><rules>${rule('s')}</rules></security></rulebase></shared>` })).notUnderstood.map((each) => each.scope), ['policy']);
-  assert.ok(read(config({ eth: '<entry name="ethernet1/3"><layer3><units><entry name="ethernet1/3.5"><tag>5</tag></entry></units></layer3></entry>', zones: '<entry name="c"><network><layer3><member>ethernet1/3.5</member></layer3></network></entry>' })).notCompared.some((each) => each.what === 'VLAN tag 5 of ethernet1/3.5'));
+  assert.ok(read(config({ eth: '<entry name="ethernet1/3"><layer3><units><entry name="ethernet1/3.5"><tag>5</tag></entry></units></layer3></entry>', zones: '<entry name="c"><network><layer3><member>ethernet1/3.5</member></layer3></network></entry>' })).notCompared.some((each) => each.what === 'VLAN tag of ethernet1/3.5'));
   assert.equal(read(config({ network: '<tunnel><global-protect-satellite><entry name="s"/></global-protect-satellite></tunnel>' })).learnsRoutes.yes, true);
   const v6route = '<virtual-router><entry name="default"><interface><member>ethernet1/1</member><member>ethernet1/2</member></interface><routing-table><ipv6><static-route><entry name="v6"><destination>2001:db8::/32</destination><interface>ethernet1/1</interface></entry></static-route></ipv6></routing-table></entry></virtual-router>';
   const negated = config({ rules: rule('r', { source: m('10.0.0.1') }, '<negate-source>yes</negate-source>') }).replace(/<virtual-router>.*<\/virtual-router>/, v6route);
@@ -769,4 +772,162 @@ test('ordinary optional settings are all understood', () => {
 test('an unknown route-table value is still reported', () => {
   const routes = '<entry name="x"><destination>10.9.0.0/16</destination><interface>ethernet1/1</interface><route-table><frob/></route-table></entry>';
   assert.deepEqual(read(config({ routes })).notUnderstood.map((each) => each.scope), ['routes']);
+});
+
+const switched = ({ kind = 'virtual-wire', tags = '10', pair = ['ethernet1/5', 'ethernet1/6'], vlanPort = 'ethernet1/6', unitTag = '10' } = {}) => config({
+  eth: `<entry name="ethernet1/5"><${kind}><units><entry name="ethernet1/5.1"><tag>${unitTag}</tag></entry></units></${kind}></entry><entry name="ethernet1/6"><${kind}/></entry>`,
+  network: kind === 'layer2'
+    ? `<vlan><entry name="v10"><interface>${m('ethernet1/5', vlanPort)}</interface></entry></vlan>`
+    : `<virtual-wire><entry name="vw"><interface1>${pair[0]}</interface1><interface2>${pair[1]}</interface2><tag-allowed>${tags}</tag-allowed></entry></virtual-wire>`,
+  zones: `<entry name="v"><network><${kind}>${m('ethernet1/5', 'ethernet1/6')}</${kind}></network></entry>`,
+});
+const linkBlockers = (options) => read(switched(options)).notUnderstood.filter((each) => each.scope === 'links').map((each) => each.key).sort();
+
+test('virtual-wire and layer 2 settings are in the key of the blocker', () => {
+  assert.notDeepEqual(linkBlockers(), linkBlockers({ tags: '0-4094' }));
+  assert.notDeepEqual(linkBlockers(), linkBlockers({ pair: ['ethernet1/6', 'ethernet1/5'] }));
+  assert.notDeepEqual(linkBlockers({ kind: 'layer2' }), linkBlockers({ kind: 'layer2', vlanPort: 'ethernet1/9' }));
+  assert.notDeepEqual(linkBlockers({ kind: 'layer2' }), linkBlockers({ kind: 'layer2', unitTag: '11' }));
+  assert.deepEqual(linkBlockers(), linkBlockers());
+});
+
+const MARK = 'zzSECRETzz';
+/** Everything a person can be shown about one config: what the report prints from a reader. */
+function shown(text) {
+  try {
+    const firewall = readPanos(text);
+    const rules = [...firewall.stages.flatMap((stage) => stage.rules), ...firewall.dnat, ...firewall.snat];
+    return JSON.stringify([firewall.notUnderstood.map((each) => each.text), rules.flatMap((each) => each.unread.map((u) => u.text)), firewall.notCompared,
+      rules.flatMap((each) => [each.match.source, each.match.destination, each.match.services].flatMap((part) => part.conditions.map((c) => c.label))),
+      rules.flatMap((each) => each.match.conditions.flat().map((c) => c.label)), firewall.learnsRoutes.why, firewall.links.map((link) => link.name)]);
+  } catch (error) {
+    return error.message;
+  }
+}
+
+test('no config value is ever shown', () => {
+  const secrets = [
+    `<mgt-config><users><entry name="x"><phash>${MARK}</phash></entry></users></mgt-config>`,
+    `<frob-key>${MARK}</frob-key>`,
+    `<frob-key value="${MARK}"/>`,
+    `<frob-key><inner>${MARK}</inner></frob-key>`,
+  ];
+  const lines = office.split('\n');
+  for (let at = 1; at < lines.length; at++) {
+    for (const secret of secrets) {
+      const output = shown([...lines.slice(0, at), secret, ...lines.slice(at)].join('\n'));
+      assert.ok(!output.includes(MARK), `line ${at} ${secret}\n${output.split('\n').find((each) => each.includes(MARK))}`);
+    }
+    // In place of each value, and in XML that breaks in the middle of a secret.
+    const replaced = lines[at - 1].replace(/>([^<>\s][^<>]*)<\/(action|type|rule-type|disabled|negate-source|translated-port|destination|metric|admin-dist|ip-netmask|port|enable)>/, `>${MARK}</$2>`);
+    for (const broken of [replaced, `<phash>ab<${MARK}>cd</phash>`, `<phash>ab</${MARK}>cd</phash>`, `<phash>ab&${MARK};</phash>`, `<phash>${MARK}<x/></phash>`]) {
+      const output = shown([...lines.slice(0, at - 1), broken, ...lines.slice(at)].join('\n'));
+      // A value that is a name of something (an address a rule refers to) may be shown.
+      if (broken === replaced && /<(destination|ip-netmask)>/.test(broken)) continue;
+      assert.ok(!output.includes(MARK), `line ${at} ${broken}\n${output.split('\n').find((each) => each.includes(MARK))}`);
+    }
+  }
+  // Through the report itself, for a value in an unknown statement of a rule.
+  const changed = office.replace('<action>allow</action>', `<action>allow</action><frob-key>${MARK}</frob-key>`);
+  const report = compareFirewalls(readConfig(office), readConfig(changed), { texts: { left: office, right: changed } });
+  assert.ok(![toText(report), toMarkdown(report), toJson(report)].join('').includes(MARK));
+});
+
+const attached = ({ tag = '10', member = 'ethernet1/7', vlanPort = 'ethernet1/5', description = '' } = {}) => read(config({
+  eth: `<entry name="ethernet1/3"><layer3><units><entry name="ethernet1/3.5"><tag>${tag}</tag><comment>${description}</comment></entry></units></layer3></entry>
+<entry name="ethernet1/5"><layer2><units><entry name="ethernet1/5.1"><tag>30</tag></entry></units></layer2></entry><entry name="ethernet1/6"><layer2/></entry>
+<entry name="${member}"><aggregate-group>ae1</aggregate-group></entry>`,
+  network: `<vlan><entry name="v30"><interface>${m(vlanPort === 'ethernet1/5' ? 'ethernet1/5.1' : vlanPort)}</interface><virtual-interface><interface>vlan.3</interface></virtual-interface></entry></vlan>`,
+  zones: `<entry name="c"><network><layer3>${m('ethernet1/3.5', 'ae1', 'vlan.3')}</layer3></network></entry>`,
+}).replace('</ethernet>', '</ethernet><aggregate-ethernet><entry name="ae1"><layer3/></entry></aggregate-ethernet><vlan><units><entry name="vlan.3"/></units></vlan>'));
+const attachment = (options, name) => attached(options).links.find((link) => link.name === name).attachment;
+
+test('a link says which wire and VLAN it hangs on', () => {
+  assert.equal(attachment({}, 'ethernet1/3.5').vlan, 10);
+  assert.notEqual(attachment({}, 'ethernet1/3.5').key, attachment({ tag: '11' }, 'ethernet1/3.5').key);
+  assert.equal(attachment({}, 'ethernet1/3.5').key, attachment({ description: 'other words' }, 'ethernet1/3.5').key);
+  assert.equal(attachment({}, 'ethernet1/1').vlan, null);
+  assert.notEqual(attachment({}, 'ae1').key, attachment({ member: 'ethernet1/8' }, 'ae1').key);
+  assert.equal(attachment({}, 'vlan.3').vlan, 30);
+  assert.notEqual(attachment({}, 'vlan.3').key, attachment({ vlanPort: 'ethernet1/6' }, 'vlan.3').key);
+  assert.ok(attachment({}, 'ethernet1/1').lines.length > 0);
+});
+
+test('how equal routes share traffic is in tieKey', () => {
+  const key = (ecmp) => read(config().replace('<routing-table>', `${ecmp}<routing-table>`)).tieKey;
+  const weighted = (weight) => `<ecmp><enable>yes</enable><algorithm><weighted-round-robin><interface><entry name="ethernet1/1"><weight>${weight}</weight></entry></interface></weighted-round-robin></algorithm></ecmp>`;
+  assert.notEqual(key(weighted(10)), key(weighted(20)));
+  assert.notEqual(key(weighted(10)), key(''));
+  assert.equal(key(''), key('<ecmp><enable>no</enable></ecmp>'));
+  assert.ok(key('').startsWith('panos:'));
+});
+
+const withRules = (...rules) => config({ rules: rules.map(([name, apps, service = 'any']) => rule(name, { application: m(...apps), service: m(service) })).join('') });
+const verdict = (left, right) => compareFirewalls(readConfig(left), readConfig(right), { texts: { left, right } }).verdict;
+
+test('ping beside other applications is a protocol match of its own', () => {
+  for (const service of ['any', 'application-default']) {
+    const together = withRules(['r', ['ssl', 'ping'], service]);
+    assert.equal(verdict(together, withRules(['p', ['ping'], service], ['s', ['ssl'], service])), 'same');
+    assert.equal(verdict(together, withRules(['p', ['ping']], ['r', ['ssl', 'ping'], service])), 'same');
+  }
+  const [ping, ssl] = read(withRules(['r', ['ssl', 'ping']])).stages[0].rules;
+  assert.deepEqual([ping.match.services.terms.map((term) => term.icmp.type), ping.match.conditions], [[8], []]);
+  assert.deepEqual(ssl.match.conditions.map((any) => any.map((each) => each.key)), [['app:https']]);
+  // With ports listed, ping matches nothing.
+  assert.deepEqual(read(withRules(['r', ['ping'], 'service-http'])).stages[0].rules[0].match.services.terms, []);
+});
+
+test('an application that is an IP protocol never matches another protocol', () => {
+  const rules = read(withRules(['r', ['gre', 'icmp', 'ssl']])).stages[0].rules;
+  assert.deepEqual(rules.map((each) => [each.match.services.terms.map((term) => term.protocol), each.match.conditions.flat().map((c) => Boolean(c.real))]), [
+    [[47], [false]], [[1], [false]], [['any'], [true]],
+  ]);
+  const deny = rule('d', { service: m('service-http'), action: 'deny' });
+  assert.equal(verdict(config({ rules: rule('r', { application: m('icmp') }) }), config({ rules: deny + rule('r', { application: m('icmp') }) })), 'same');
+});
+
+test('settings that can touch transit packets are listed as not compared', () => {
+  const listed = (more) => read(config(more)).notCompared.map((each) => each.what);
+  const port = (body) => ({ eth: `<entry name="ethernet1/3"><layer3><ip><entry name="10.3.0.1/24"/></ip>${body}</layer3></entry>`, zones: `<entry name="c"><network><layer3>${m('ethernet1/3')}</layer3></network></entry>` });
+  const inRouter = (more, body) => config(more).replace('<routing-table>', `${body}<routing-table>`);
+  for (const [body, what] of [
+    ['<mtu>1400</mtu>', 'MTU'], ['<adjust-tcp-mss><enable>yes</enable></adjust-tcp-mss>', 'TCP MSS'], ['<arp><entry name="10.3.0.9"/></arp>', 'static ARP'],
+    ['<ndp-proxy><enabled>yes</enabled></ndp-proxy>', 'NDP proxy'], ['<bonjour><enable>yes</enable></bonjour>', 'Bonjour'],
+  ]) assert.ok(listed(port(body)).some((each) => each.startsWith(what)), what);
+  assert.ok(read(inRouter({}, '<multicast><enable>yes</enable></multicast>')).notCompared.some((each) => each.what === 'multicast routing'));
+  const route = '<entry name="x"><destination>10.9.0.0/16</destination><interface>ethernet1/1</interface><bfd><profile>default</profile></bfd></entry>';
+  assert.ok(listed({ routes: route }).includes('BFD on route x'));
+  assert.ok(listed({ network: '<dhcp><interface><entry name="ethernet1/2"><relay><ip><enabled>yes</enabled></ip></relay></entry></interface></dhcp>' }).includes('DHCP relay'));
+  assert.ok(listed({ network: '<qos><interface/></qos>' }).includes('QoS on interfaces'));
+  assert.ok(read(config().replace('</deviceconfig>', '<setting><session><tcp-reject-non-syn>no</tcp-reject-non-syn></session></setting></deviceconfig>')).notCompared.some((each) => each.what === 'device setting session'));
+  assert.ok(listed({ vsys: '<global-protect><global-protect-gateway/></global-protect>' }).includes('GlobalProtect'));
+  assert.ok(listed({ rules: rule('q', {}, '<qos><marking><ip-dscp>ef</ip-dscp></marking></qos>') }).includes('QoS marking on rule q'));
+});
+
+test('a setting that decides whether a rule applies or what a name means is read', () => {
+  const ha = '<high-availability><enabled>yes</enabled><group><mode><active-active><device-id>0</device-id></active-active></mode></group></high-availability>';
+  const bound = (value) => config({ nat: natRule('n', `<active-active-device-binding>${value}</active-active-device-binding>`) }).replace('</deviceconfig>', `${ha}</deviceconfig>`);
+  assert.equal(read(bound('1')).dnat[0].unread.length, 1);
+  assert.deepEqual(read(bound('both')).dnat[0].unread, []);
+  const group = (user) => read(config({ rules: rule('r', { 'source-user': m('staff') }), vsys: `<local-user-database><user-group><entry name="staff"><user>${m(user)}</user></entry></user-group></local-user-database>` })).stages[0].rules[0].match.conditions[0][0].key;
+  assert.notEqual(group('ann'), group('bob'));
+});
+
+test('system settings with no known effect are named, never skipped in silence', () => {
+  const device = `<deviceconfig><system><hostname>fw</hostname><timezone>UTC</timezone><panorama><local-panorama/></panorama><ntp-servers><x>s3cret</x></ntp-servers></system>
+<setting><session/><zip><enable>s3cret</enable></zip><management><idle-timeout>5</idle-timeout></management></setting>
+<high-availability><enabled>yes</enabled></high-availability></deviceconfig>`;
+  const found = read(config().replace('<deviceconfig><system></system></deviceconfig>', device)).notCompared.filter((each) => each.what.startsWith('system settings'));
+  assert.deepEqual(found.map((each) => [each.what, each.lines.length]), [['system settings: system/ntp-servers, setting/zip, setting/management, high-availability/enabled', 3]]);
+  assert.deepEqual(read(office).notCompared.filter((each) => each.what.startsWith('system settings')), []);
+});
+
+test('a saved active-active section does nothing when high availability is off', () => {
+  // An absent element is not known to mean off, so the section still counts.
+  for (const [enabled, unread] of [['<enabled>no</enabled>', 0], ['', 1]]) {
+    const ha = `<high-availability>${enabled}<group><mode><active-active><device-id>0</device-id></active-active></mode></group></high-availability>`;
+    const text = config({ nat: natRule('n', '<active-active-device-binding>1</active-active-device-binding>') }).replace('</deviceconfig>', `${ha}</deviceconfig>`);
+    assert.equal(read(text).dnat[0].unread.length, unread);
+  }
 });
