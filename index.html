@@ -1,0 +1,682 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-uM7zA4bp3SYE/jMju3ERYk9+mIp7rdtskTqtoLTpPco='; worker-src blob:; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>samewall: do these two firewalls treat every packet the same?</title>
+<link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjAgMTIwIiByb2xlPSJpbWciIGFyaWEtbGFiZWw9Ik1lY2h1YiBtYXJrIj4KICA8IS0tIFRoZSBsZXR0ZXIgTSBkcmF3biBhcyBhIG5ldHdvcmsgdG9wb2xvZ3k6IGZpdmUgbm9kZXMsIGZvdXIgbGlua3MsIGh1YiBhdCBjZW50ZXIuIC0tPgogIDxkZWZzPgogICAgPGxpbmVhckdyYWRpZW50IGlkPSJtZXNoIiB4MT0iMCIgeTE9IjAiIHgyPSIwIiB5Mj0iMSI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iIzRERDBDOCIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMwRDk0ODgiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgPC9kZWZzPgogIDxwYXRoIGQ9Ik0xOCw5NiBMMTgsMzIgTDYwLDc0IEwxMDIsMzIgTDEwMiw5NiIKICAgICAgICBmaWxsPSJub25lIiBzdHJva2U9InVybCgjbWVzaCkiIHN0cm9rZS13aWR0aD0iNyIKICAgICAgICBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KICA8Y2lyY2xlIGN4PSIxOCIgIGN5PSI5NiIgcj0iNyIgIGZpbGw9IiM0REQwQzgiLz4KICA8Y2lyY2xlIGN4PSIxOCIgIGN5PSIzMiIgcj0iNyIgIGZpbGw9IiM0REQwQzgiLz4KICA8Y2lyY2xlIGN4PSIxMDIiIGN5PSIzMiIgcj0iNyIgIGZpbGw9IiM0REQwQzgiLz4KICA8Y2lyY2xlIGN4PSIxMDIiIGN5PSI5NiIgcj0iNyIgIGZpbGw9IiM0REQwQzgiLz4KICA8Y2lyY2xlIGN4PSI2MCIgIGN5PSI3NCIgcj0iMTEiIGZpbGw9IiMwRDk0ODgiLz4KICA8Y2lyY2xlIGN4PSI2MCIgIGN5PSI3NCIgcj0iNS41IiBmaWxsPSIjQjdGNUYwIi8+Cjwvc3ZnPgo=">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #F5F6F8; --panel: #FFFFFF; --field: #FFFFFF; --border: #CDD3DB; --control: #6B7280;
+    --text: #12151C; --muted: #475060; --accent: #005B5A; --on-accent: #FFFFFF; --mortar: #C3D2D3;
+    --ok: #005B5A; --bad: #B4232C; --warn: #7A5200;
+    --sans: "Geist", "Inter", system-ui, sans-serif;
+    --mono: "Geist Mono", "JetBrains Mono", ui-monospace, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0B0D12; --panel: #12151C; --field: #171A22; --border: #262B38; --control: #6B7280;
+      --text: #F8F9FA; --muted: #9AA2AD; --accent: #4DD0C8; --on-accent: #0B0D12; --mortar: #04191A;
+      --ok: #4DD0C8; --bad: #F87171; --warn: #FBBF24;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; min-width: 0; }
+  body { background: var(--bg); color: var(--text); font: 16px/1.5 var(--sans); overflow-wrap: anywhere; }
+  header, main, footer { max-width: 1120px; margin: 0 auto; padding: 16px; }
+  header { padding-top: 24px; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand img { width: 40px; height: 40px; }
+  h1 { font-size: 32px; line-height: 1.1; letter-spacing: -.035em; }
+  h2 { font-size: 20px; letter-spacing: -.02em; margin-bottom: 8px; }
+  h3 { font-size: 18px; margin-bottom: 12px; }
+  h4 { font-size: 14px; color: var(--muted); }
+  p { max-width: 72ch; }
+  .endorse { color: var(--accent); margin: 8px 0; }
+  .muted, footer { color: var(--muted); font-size: 14px; }
+  main { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); }
+  .panes { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }
+  section, .pane { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .pane-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; justify-content: space-between; margin-bottom: 8px; }
+  label { font-weight: 600; }
+  textarea, select, button, input { font: inherit; color: var(--text); }
+  textarea { display: block; width: 100%; height: 150px; padding: 8px; font: 13px/1.5 var(--mono); white-space: pre; background: var(--field); border: 1px solid var(--control); border-radius: 8px; resize: vertical; }
+  input[type="file"] { max-width: 100%; margin-top: 8px; font-size: 14px; color: var(--muted); }
+  input::file-selector-button { font: inherit; color: var(--text); background: transparent; border: 1px solid var(--control); border-radius: 8px; min-height: 36px; padding: 4px 12px; margin-right: 8px; cursor: pointer; }
+  select { width: 100%; min-height: 44px; padding: 6px 8px; background: var(--field); border: 1px solid var(--control); border-radius: 8px; }
+  .info { font-size: 14px; color: var(--muted); }
+  .info.error { color: var(--text); border-left: 4px solid var(--bad); padding-left: 8px; width: 100%; }
+  .context { display: block; margin-top: 8px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  button { min-height: 44px; padding: 8px 16px; background: transparent; border: 1px solid var(--control); border-radius: 8px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+  #status { margin-top: 8px; font-size: 14px; color: var(--muted); }
+  #copy-text { margin-top: 8px; }
+  [hidden] { display: none !important; }
+  #result { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 14px; }
+  th, td { text-align: left; vertical-align: middle; padding: 4px 8px 4px 0; border-bottom: 1px solid var(--border); font-weight: 400; }
+  thead th { color: var(--muted); }
+  .how { color: var(--muted); }
+  .how.unpaired { color: var(--warn); font-weight: 600; }
+  .verdict { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; border-left: 8px solid var(--warn); padding: 4px 0 4px 16px; }
+  .verdict .big { font-size: clamp(32px, 7vw, 52px); font-weight: 700; letter-spacing: -.035em; line-height: 1.1; color: var(--warn); white-space: nowrap; }
+  .verdict p { font-size: 18px; flex: 1 1 280px; }
+  .verdict.same { border-color: var(--ok); } .verdict.same .big { color: var(--ok); }
+  .verdict.different { border-color: var(--bad); } .verdict.different .big { color: var(--bad); }
+  .key { display: flex; flex-wrap: wrap; gap: 4px 20px; list-style: none; font-size: 14px; margin: 8px 0; }
+  .wall { display: flex; flex-wrap: wrap; gap: 5px; background: var(--mortar); padding: 5px; border-radius: 6px; }
+  .wall .brick { flex: 1 1 150px; display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 52px; border: 2px solid transparent; border-radius: 2px; padding: 6px 10px; font: 500 14px/1.3 var(--mono); background: #005B5A; color: #fff; }
+  .wall .brick.d { background: #B4232C; }
+  .wall .brick.q { background: #FBBF24; color: #12151C; }
+  .brick .sign { font-size: 20px; font-weight: 700; }
+  .wall .brick[aria-pressed="true"] { border-color: #fff; outline: 3px solid var(--text); outline-offset: 0; }
+  .wall .brick:focus-visible { outline: 3px solid var(--text); outline-offset: 3px; }
+  #added-block { margin-top: 12px; }
+  #added-block h3 { font-size: 14px; color: var(--muted); margin: 0; }
+  #added-block .wall { max-width: 640px; margin-top: 4px; }
+  .hidden-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .item + .item { border-top: 1px solid var(--border); margin-top: 20px; padding-top: 20px; }
+  .tag { font-weight: 700; color: var(--bad); }
+  .tag.q { color: var(--warn); }
+  .sentence { font-size: 18px; font-weight: 600; line-height: 1.4; margin: 4px 0 12px; }
+  dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; font-size: 14px; margin-bottom: 8px; }
+  dt { color: var(--muted); }
+  dd { font-family: var(--mono); }
+  .sides { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); margin-top: 12px; }
+  .result-line { margin-bottom: 6px; }
+  pre { font: 13px/1.5 var(--mono); white-space: pre-wrap; background: var(--field); border: 1px solid var(--border); border-radius: 8px; padding: 8px; max-height: 260px; overflow: auto; }
+  .rest h3 { font-size: 15px; margin: 12px 0 4px; }
+  .rest ul { padding-left: 20px; font-size: 14px; }
+  @media (max-width: 520px) {
+    dl { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    dd { margin-bottom: 8px; }
+    section, .pane { padding: 12px; }
+    textarea { height: 110px; }
+    /* the pickers need the full width: each link becomes a small block */
+    table, tbody, tr, th, td { display: block; width: 100%; }
+    thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    tr { border-bottom: 1px solid var(--border); padding: 8px 0; }
+    th, td { border: 0; padding: 2px 0; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjAgMTIwIiByb2xlPSJpbWciIGFyaWEtbGFiZWw9Ik1lY2h1YiBtYXJrIj4KICA8IS0tIFRoZSBsZXR0ZXIgTSBkcmF3biBhcyBhIG5ldHdvcmsgdG9wb2xvZ3k6IGZpdmUgbm9kZXMsIGZvdXIgbGlua3MsIGh1YiBhdCBjZW50ZXIuIC0tPgogIDxkZWZzPgogICAgPGxpbmVhckdyYWRpZW50IGlkPSJtZXNoIiB4MT0iMCIgeTE9IjAiIHgyPSIwIiB5Mj0iMSI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iIzRERDBDOCIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMwRDk0ODgiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgPC9kZWZzPgogIDxwYXRoIGQ9Ik0xOCw5NiBMMTgsMzIgTDYwLDc0IEwxMDIsMzIgTDEwMiw5NiIKICAgICAgICBmaWxsPSJub25lIiBzdHJva2U9InVybCgjbWVzaCkiIHN0cm9rZS13aWR0aD0iNyIKICAgICAgICBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KICA8Y2lyY2xlIGN4PSIxOCIgIGN5PSI5NiIgcj0iNyIgIGZpbGw9IiM0REQwQzgiLz4KICA8Y2lyY2xlIGN4PSIxOCIgIGN5PSIzMiIgcj0iNyIgIGZpbGw9IiM0REQwQzgiLz4KICA8Y2lyY2xlIGN4PSIxMDIiIGN5PSIzMiIgcj0iNyIgIGZpbGw9IiM0REQwQzgiLz4KICA8Y2lyY2xlIGN4PSIxMDIiIGN5PSI5NiIgcj0iNyIgIGZpbGw9IiM0REQwQzgiLz4KICA8Y2lyY2xlIGN4PSI2MCIgIGN5PSI3NCIgcj0iMTEiIGZpbGw9IiMwRDk0ODgiLz4KICA8Y2lyY2xlIGN4PSI2MCIgIGN5PSI3NCIgcj0iNS41IiBmaWxsPSIjQjdGNUYwIi8+Cjwvc3ZnPgo=">
+      <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjAgMTIwIiByb2xlPSJpbWciIGFyaWEtbGFiZWw9Ik1lY2h1YiBtYXJrIj4KICA8IS0tIExpZ2h0LWJhY2tncm91bmQgdmFyaWFudDogZGVlcCB0ZWFsIHBlciB0aGUgYnJhbmQgcnVsZSB0aGF0IHRoZSBwcmltYXJ5CiAgICAgICAoYnJpZ2h0KSBtYXJrIG5ldmVyIHNpdHMgb24gYmFja2dyb3VuZHMgbGlnaHRlciB0aGFuICMxNzFBMjIuIC0tPgogIDxwYXRoIGQ9Ik0xOCw5NiBMMTgsMzIgTDYwLDc0IEwxMDIsMzIgTDEwMiw5NiIKICAgICAgICBmaWxsPSJub25lIiBzdHJva2U9IiMwRDk0ODgiIHN0cm9rZS13aWR0aD0iNyIKICAgICAgICBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KICA8Y2lyY2xlIGN4PSIxOCIgIGN5PSI5NiIgcj0iNyIgIGZpbGw9IiMwRDk0ODgiLz4KICA8Y2lyY2xlIGN4PSIxOCIgIGN5PSIzMiIgcj0iNyIgIGZpbGw9IiMwRDk0ODgiLz4KICA8Y2lyY2xlIGN4PSIxMDIiIGN5PSIzMiIgcj0iNyIgIGZpbGw9IiMwRDk0ODgiLz4KICA8Y2lyY2xlIGN4PSIxMDIiIGN5PSI5NiIgcj0iNyIgIGZpbGw9IiMwRDk0ODgiLz4KICA8Y2lyY2xlIGN4PSI2MCIgIGN5PSI3NCIgcj0iMTEiIGZpbGw9IiMwMDVCNUEiLz4KICA8Y2lyY2xlIGN4PSI2MCIgIGN5PSI3NCIgcj0iNS41IiBmaWxsPSIjQjdGNUYwIi8+Cjwvc3ZnPgo=" alt="mechub mark">
+    </picture>
+    <h1>samewall</h1>
+  </div>
+  <p class="endorse">a mechub project — do these two firewalls treat every packet the same?</p>
+  <p>Paste your old config and your new one, then press Compare. An invented example is loaded: a FortiGate and the Juniper SRX that replaced it.</p>
+  <p class="muted">Everything runs in this page: nothing you paste is stored or sent anywhere.</p>
+</header>
+<main>
+  <noscript><p>This page needs JavaScript.</p></noscript>
+  <div>
+    <div class="panes">
+      <div class="pane">
+        <div class="pane-head"><label for="left-text">Old config</label><span id="left-info" class="info"></span></div>
+        <textarea id="left-text" spellcheck="false" autocomplete="off" placeholder="Paste or drop the old config"></textarea>
+        <input type="file" id="left-file" aria-label="Open the old config from a file">
+        <label class="context" id="left-context-row" hidden>Which part of the old config? <select id="left-context"></select></label>
+      </div>
+      <div class="pane">
+        <div class="pane-head"><label for="right-text">New config</label><span id="right-info" class="info"></span></div>
+        <textarea id="right-text" spellcheck="false" autocomplete="off" placeholder="Paste or drop the new config"></textarea>
+        <input type="file" id="right-file" aria-label="Open the new config from a file">
+        <label class="context" id="right-context-row" hidden>Which part of the new config? <select id="right-context"></select></label>
+      </div>
+    </div>
+    <div class="controls">
+      <button type="button" id="compare" class="primary">Compare</button>
+      <button type="button" id="stop" disabled>Stop</button>
+      <button type="button" id="swap">Swap sides</button>
+      <button type="button" id="example">Load the example</button>
+      <button type="button" id="copy" disabled>Copy report</button>
+    </div>
+    <p id="status" role="status"></p>
+    <textarea id="copy-text" aria-label="The report as Markdown" readonly hidden></textarea>
+  </div>
+
+  <div id="result" hidden>
+    <section aria-labelledby="links-title">
+      <h2 id="links-title">Which link is which</h2>
+      <table>
+        <thead><tr><th scope="col">Old</th><th scope="col">New</th><th scope="col">Paired by</th></tr></thead>
+        <tbody id="links"></tbody>
+      </table>
+    </section>
+
+    <div id="verdict" class="verdict">
+      <h2 class="big"><span id="verdict-sign" aria-hidden="true"></span> <span id="verdict-word"></span></h2>
+      <p id="headline"></p>
+    </div>
+
+    <section aria-labelledby="wall-title">
+      <h2 id="wall-title">The wall</h2>
+      <p>One brick for each rule in the old config. Choose a brick to see what happens to its traffic.</p>
+      <ul class="key"><li><b>=</b> same</li><li><b>≠</b> different</li><li><b>?</b> can’t tell</li></ul>
+      <div class="wall" id="wall" role="group" aria-label="Old rules"></div>
+      <p class="muted" id="tally"></p>
+      <div id="added-block">
+        <h3>Behind a difference, but no old rule: new rules, or no rule at all</h3>
+        <div class="wall" id="added" role="group" aria-label="New rules and other differences"></div>
+      </div>
+    </section>
+
+    <section id="detail" aria-label="The chosen brick"></section>
+
+    <section class="rest" aria-labelledby="rest-title">
+      <h2 id="rest-title">What could not be judged, and what was not compared</h2>
+      <div id="unsure-block"><h3>Can’t tell</h3><ul id="unsure"></ul></div>
+      <div id="blockers-block"><h3>Why the answer cannot be “same”</h3><ul id="blockers"></ul></div>
+      <div id="assumptions-block"><h3>Assumed</h3><ul id="assumptions"></ul></div>
+      <div id="unread-block"><h3>Lines not understood</h3><ul id="unread"></ul></div>
+      <div id="skipped-block"><h3>Not compared</h3><ul id="skipped"></ul></div>
+      <p class="muted" id="checked"></p>
+    </section>
+  </div>
+</main>
+<footer>
+  <p>Unofficial community project, not affiliated with Cisco, Fortinet, HPE, Juniper or Palo Alto Networks. MIT license.</p>
+</footer>
+<script type="text/plain" id="engine">"'use strict';\nconst __compare_js = (() => {\n/** Compare two firewalls. Placeholder until its own task replaces this file. */\nfunction compareFirewalls() {\n  throw new Error('The comparison is not built yet.');\n}\n\nreturn { compareFirewalls };\n})();\nconst __readers_index_js = (() => {\nfunction readConfig() { throw new Error('The readers are not built yet.'); }\nreturn { readConfig };\n})();\nconst __report_js = (() => {\nfunction toMarkdown() { return ''; }\nreturn { toMarkdown };\n})();\nconst __worker_js = (() => {\n// The engine side of the page. It runs in a Web Worker, so the page stays responsive and Stop can end it.\nconst { compareFirewalls } = __compare_js;\nconst { readConfig } = __readers_index_js;\nconst { toMarkdown } = __report_js;\n\nself.onmessage = ({ data }) => {\n  let side = null;\n  try {\n    const [left, right] = ['left', 'right'].map((each) => {\n      side = each;\n      const { text, context } = data[each];\n      const firewall = readConfig(text, { context });\n      self.postMessage({ type: 'read', side, vendor: firewall.vendor, rules: firewall.stages.reduce((sum, stage) => sum + stage.rules.length, 0) });\n      return firewall;\n    });\n    side = null;\n    const onProgress = (progress) => self.postMessage({ type: 'progress', text: typeof progress === 'string' ? progress : '' });\n    const report = compareFirewalls(left, right, { mapText: data.mapText, onProgress });\n    self.postMessage({ type: 'report', report, markdown: toMarkdown(report) });\n  } catch (error) {\n    self.postMessage({ type: 'error', side, message: String(error?.message ?? error), contexts: error?.contexts ?? [] });\n  }\n};\n\nreturn {  };\n})();\n"</script>
+<script>
+'use strict';
+const __example_js = (() => {
+// An invented branch office, as a FortiGate config and as the SRX config that replaced it.
+// Two mistakes are planted in the SRX one: rule users-dns lost DNS over TCP, and the printer address is a /24, not one host.
+
+const interfaces = [
+  ['wan1', '203.0.113.2 255.255.255.252'],
+  ['internal1', '10.20.10.1 255.255.255.0'],
+  ['internal2', '10.20.20.1 255.255.255.0'],
+  ['dmz', '10.20.30.1 255.255.255.0'],
+];
+
+const addresses = [
+  ['users-net', '10.20.10.0 255.255.255.0'],
+  ['guest-net', '10.20.20.0 255.255.255.0'],
+  ['dns-server', '10.20.30.53 255.255.255.255'],
+  ['web-server', '10.20.30.80 255.255.255.255'],
+  ['mail-server', '10.20.30.25 255.255.255.255'],
+  ['printer', '10.20.30.90 255.255.255.255'],
+  ['admin-pc', '10.20.10.10 255.255.255.255'],
+];
+
+// name, from, to, source, destination, services, action
+const policies = [
+  ['users-web', 'internal1', 'wan1', 'users-net', 'all', ['HTTP', 'HTTPS'], 'accept'],
+  ['users-dns', 'internal1', 'dmz', 'users-net', 'dns-server', ['DNS'], 'accept'],
+  ['users-intranet', 'internal1', 'dmz', 'users-net', 'web-server', ['HTTPS'], 'accept'],
+  ['users-mail', 'internal1', 'dmz', 'users-net', 'mail-server', ['SMTP'], 'accept'],
+  ['users-print', 'internal1', 'dmz', 'users-net', 'printer', ['HTTPS'], 'accept'],
+  ['users-ping', 'internal1', 'wan1', 'users-net', 'all', ['PING'], 'accept'],
+  ['admin-ssh', 'internal1', 'dmz', 'admin-pc', 'all', ['SSH'], 'accept'],
+  ['guest-web', 'internal2', 'wan1', 'guest-net', 'all', ['HTTP', 'HTTPS'], 'accept'],
+  ['guest-dns', 'internal2', 'wan1', 'guest-net', 'all', ['DNS'], 'accept'],
+  ['dns-out', 'dmz', 'wan1', 'dns-server', 'all', ['DNS'], 'accept'],
+  ['mail-out', 'dmz', 'wan1', 'mail-server', 'all', ['SMTP'], 'accept'],
+  ['time-out', 'dmz', 'wan1', 'all', 'all', ['NTP'], 'accept'],
+];
+
+const quoted = (names) => names.map((name) => `"${name}"`).join(' ');
+
+/** The old firewall. */
+const EXAMPLE_LEFT = [
+  '#config-version=FGT60F-7.4.4-FW-build2662-240514:opmode=0:vdom=0:user=admin',
+  'config system global',
+  '    set hostname "branch-old"',
+  'end',
+  'config system interface',
+  ...interfaces.flatMap(([name, address]) => [`    edit "${name}"`, '        set vdom "root"', `        set ip ${address}`, '    next']),
+  'end',
+  'config firewall address',
+  ...addresses.flatMap(([name, subnet]) => [`    edit "${name}"`, `        set subnet ${subnet}`, '    next']),
+  'end',
+  'config firewall policy',
+  ...policies.flatMap(([name, from, to, source, destination, services, action], index) => [
+    `    edit ${index + 1}`,
+    `        set name "${name}"`,
+    `        set srcintf "${from}"`,
+    `        set dstintf "${to}"`,
+    `        set srcaddr "${source}"`,
+    `        set dstaddr "${destination}"`,
+    `        set action ${action}`,
+    '        set schedule "always"',
+    `        set service ${quoted(services)}`,
+    ...(to === 'wan1' ? ['        set nat enable'] : []),
+    '    next',
+  ]),
+  'end',
+  'config router static',
+  '    edit 1',
+  '        set gateway 203.0.113.1',
+  '        set device "wan1"',
+  '    next',
+  'end',
+  '',
+].join('\n');
+
+const ports = { wan1: 0, internal1: 1, internal2: 2, dmz: 3 };
+const zones = { wan1: 'untrust', internal1: 'users', internal2: 'guest', dmz: 'dmz' };
+const applications = { HTTP: ['junos-http'], HTTPS: ['junos-https'], DNS: ['junos-dns-udp', 'junos-dns-tcp'], SMTP: ['junos-smtp'], PING: ['junos-icmp-ping'], SSH: ['junos-ssh'], NTP: ['junos-ntp'] };
+const slash = { '255.255.255.252': 30, '255.255.255.0': 24, '255.255.255.255': 32 };
+const prefix = (text) => {
+  const [address, mask] = text.split(' ');
+  return `${address}/${slash[mask]}`;
+};
+
+/** The new firewall. */
+const EXAMPLE_RIGHT = [
+  'set system host-name branch-new',
+  ...interfaces.flatMap(([name, address]) => [
+    `set interfaces ge-0/0/${ports[name]} unit 0 family inet address ${prefix(address)}`,
+    `set security zones security-zone ${zones[name]} interfaces ge-0/0/${ports[name]}.0`,
+  ]),
+  ...addresses.map(([name, subnet]) => `set security address-book global address ${name} ${name === 'printer' ? '10.20.30.0/24' : prefix(subnet)}`),
+  ...policies.flatMap(([name, from, to, source, destination, services]) => {
+    const rule = `set security policies from-zone ${zones[from]} to-zone ${zones[to]} policy ${name}`;
+    return [
+      `${rule} match source-address ${source === 'all' ? 'any-ipv4' : source}`,
+      `${rule} match destination-address ${destination === 'all' ? 'any-ipv4' : destination}`,
+      ...services.flatMap((service) => applications[service])
+        .filter((application) => !(name === 'users-dns' && application === 'junos-dns-tcp'))
+        .map((application) => `${rule} match application ${application}`),
+      `${rule} then permit`,
+    ];
+  }),
+  ...['users', 'guest', 'dmz'].flatMap((zone) => [
+    `set security nat source rule-set ${zone}-out from zone ${zone}`,
+    `set security nat source rule-set ${zone}-out to zone untrust`,
+    `set security nat source rule-set ${zone}-out rule all match source-address 0.0.0.0/0`,
+    `set security nat source rule-set ${zone}-out rule all then source-nat interface`,
+  ]),
+  'set routing-options static route 0.0.0.0/0 next-hop 203.0.113.1',
+  '',
+].join('\n');
+
+return { EXAMPLE_LEFT, EXAMPLE_RIGHT };
+})();
+const __ui_js = (() => {
+// The page. Everything from a config or a report reaches the DOM through textContent; nothing is stored or sent.
+const { EXAMPLE_LEFT, EXAMPLE_RIGHT } = __example_js;
+
+const $ = (id) => document.getElementById(id);
+const SIDES = ['left', 'right'];
+const VENDORS = { srx: 'Juniper SRX', fortigate: 'FortiGate', panos: 'PAN-OS', asa: 'Cisco ASA' };
+const VERDICTS = { same: ['=', 'Same'], different: ['≠', 'Different'], 'cannot-tell': ['?', 'Can’t tell'] };
+const KINDS = { opened: 'now allowed', closed: 'now blocked', changed: 'handled differently' };
+const WORDS = { d: ['≠', 'different'], q: ['?', 'can’t tell'], s: ['=', 'same'] };
+const QUOTE_LIMIT = 40;
+
+const state = { worker: null, map: new Map(), texts: { left: [], right: [] }, report: null, markdown: '', refocus: undefined };
+
+function element(tag, text = '', className = '') {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function group(tag, className, ...children) {
+  const node = element(tag, '', className);
+  node.append(...children.filter(Boolean));
+  return node;
+}
+
+const say = (text) => { $('status').textContent = text; };
+
+// ---- running ----
+
+function stopWorker() {
+  state.worker?.terminate();
+  state.worker = null;
+  $('stop').disabled = true;
+}
+
+// Any change to the input removes the old answer: a verdict must never sit next to text it was not computed from.
+function forget(message) {
+  stopWorker();
+  state.report = null;
+  state.markdown = '';
+  $('result').hidden = true;
+  $('copy').disabled = true;
+  $('copy-text').hidden = true;
+  say(message);
+}
+
+function changed(side) {
+  forget('The configs changed. Press Compare.');
+  state.map.clear();
+  $(`${side}-info`).textContent = '';
+  $(`${side}-context-row`).hidden = true;
+  $(`${side}-context`).replaceChildren();
+}
+
+function compare() {
+  forget('Comparing…');
+  const request = { mapText: [...state.map].map(([left, right]) => `${left} = ${right ?? 'none'}`).join('\n') };
+  for (const side of SIDES) {
+    const text = $(`${side}-text`).value;
+    state.texts[side] = text.split(/\r?\n/);
+    request[side] = { text, context: $(`${side}-context`).value || undefined };
+    $(`${side}-info`).textContent = '';
+    $(`${side}-info`).className = 'info';
+  }
+  const source = JSON.parse($('engine').textContent);
+  const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+  try {
+    state.worker = new Worker(url);
+  } catch (error) {
+    say(`This browser did not start the comparison: ${error.message}`);
+    return;
+  }
+  state.worker.onmessage = ({ data }) => receive(data);
+  state.worker.onerror = (event) => {
+    stopWorker();
+    say(`The comparison stopped with an error: ${event.message || 'the worker did not start'}`);
+  };
+  state.worker.postMessage(request);
+  $('stop').disabled = false;
+}
+
+function receive(data) {
+  if (data.type === 'read') {
+    $(`${data.side}-info`).textContent = `${VENDORS[data.vendor] ?? data.vendor}, ${data.rules} ${data.rules === 1 ? 'rule' : 'rules'}`;
+    return;
+  }
+  if (data.type === 'progress') {
+    if (data.text) say(`Comparing… ${data.text}`);
+    return;
+  }
+  stopWorker();
+  if (data.type === 'error') {
+    failed(data);
+    return;
+  }
+  state.report = data.report;
+  state.markdown = data.markdown;
+  $('copy').disabled = false;
+  show(data.report);
+}
+
+function failed({ side, message, contexts }) {
+  if (!side) {
+    say(`No answer. ${message}`);
+    return;
+  }
+  const which = side === 'left' ? 'old' : 'new';
+  $(`${side}-info`).textContent = message;
+  $(`${side}-info`).className = 'info error';
+  if (contexts.length) {
+    const prompt = element('option', 'Choose one…');
+    prompt.value = '';
+    $(`${side}-context`).replaceChildren(prompt, ...contexts.map((name) => {
+      const option = element('option', name);
+      option.value = name;
+      return option;
+    }));
+    $(`${side}-context-row`).hidden = false;
+  }
+  say(`No answer. The ${which} config: ${message}`);
+}
+
+// ---- the answer ----
+
+function show(report) {
+  const [sign, word] = VERDICTS[report.verdict] ?? VERDICTS['cannot-tell'];
+  $('verdict').className = `verdict ${report.verdict}`;
+  $('verdict-sign').textContent = sign;
+  $('verdict-word').textContent = word;
+  $('headline').textContent = report.headline;
+  showLinks(report);
+  showWall(report);
+  showRest(report);
+  $('result').hidden = false;
+  // A changed pairing reruns the comparison; put the keyboard back on the same picker, now that it is visible again.
+  [...$('links').querySelectorAll('select')].find((picker) => picker.dataset.left === state.refocus)?.focus();
+  state.refocus = undefined;
+  say(`Done. ${word}. ${report.headline}`);
+}
+
+function showLinks(report) {
+  const rightNames = report.links.map((row) => row.right).filter(Boolean);
+  const how = { map: 'your choice', name: 'same name', subnet: 'same subnet', gone: 'gone on purpose' };
+  $('links').replaceChildren(...report.links.map((row) => {
+    const note = row.how === null ? '? not paired' : how[row.how] ?? row.how;
+    const noteCell = element('td', note, row.how === null ? 'how unpaired' : 'how');
+    if (row.left === null) return group('tr', '', element('td', 'not in the old config', 'muted'), element('td', row.right), noteCell);
+    const picker = element('select');
+    picker.setAttribute('aria-label', `New link for old link ${row.left}`);
+    const choices = [...(row.how === null ? [['', 'not paired']] : []), ...rightNames.map((name) => [name, name]), [null, 'none, gone on purpose']];
+    for (const [value, label] of choices) {
+      const option = element('option', label);
+      option.value = value === null ? 'gone:' : `link:${value}`;
+      option.selected = row.how === null ? value === '' : value === row.right;
+      picker.append(option);
+    }
+    picker.addEventListener('change', () => {
+      const name = picker.value.slice('link:'.length);
+      if (picker.value === 'gone:') state.map.set(row.left, null);
+      else if (name) state.map.set(row.left, name);
+      else state.map.delete(row.left);
+      state.refocus = row.left;
+      compare();
+    });
+    picker.dataset.left = row.left;
+    return group('tr', '', element('th', row.left), group('td', '', picker), noteCell);
+  }));
+}
+
+// Which rule of one side an item names, as an index into that side's list, or -1.
+function ruleOf(rules, decided) {
+  if (decided.rule === null) return -1;
+  const exact = rules.findIndex((rule) => rule.name === decided.rule && rule.lines[0] === decided.lines[0]);
+  return exact >= 0 ? exact : rules.findIndex((rule) => rule.name === decided.rule);
+}
+
+// One brick per old rule, then one per new rule (or "no rule") for items that no old rule decided.
+function bricksOf(report) {
+  const bricks = report.left.rules.map((rule) => ({ rule, side: 'left', items: [] }));
+  const extra = new Map();
+  const items = [...report.differences.map((item) => ({ item, sure: true })), ...report.unsure.map((item) => ({ item, sure: false }))];
+  for (const entry of items) {
+    const old = ruleOf(report.left.rules, entry.item.left);
+    if (old >= 0) {
+      bricks[old].items.push(entry);
+      continue;
+    }
+    const added = ruleOf(report.right.rules, entry.item.right);
+    if (!extra.has(added)) extra.set(added, { rule: added >= 0 ? report.right.rules[added] : null, side: 'right', items: [] });
+    extra.get(added).items.push(entry);
+  }
+  // A brick may only say "=" when the report leaves no room for that rule to be affected.
+  let doubt = '';
+  if (items.some(({ item }) => item.count > 1)) doubt = 'A difference stands for several rules and names only one of them, so this rule cannot be cleared.';
+  if (items.some(({ item }) => item.truncated)) doubt = 'The list of differences was cut short, so this rule cannot be cleared.';
+  if (report.links.some((row) => row.how === null)) doubt = 'A link is not paired, so this rule cannot be cleared.';
+  if (report.verdict !== 'same' && !items.length) doubt = 'The result as a whole is not "same". See the reasons below.';
+  for (const brick of [...bricks, ...extra.values()]) {
+    if (brick.items.some((entry) => entry.sure)) brick.state = 'd';
+    else if (brick.items.length || doubt) brick.state = 'q';
+    else brick.state = 's';
+    brick.doubt = brick.items.length ? '' : doubt;
+  }
+  return { old: bricks, added: [...extra.values()] };
+}
+
+function showWall(report) {
+  const { old, added } = bricksOf(report);
+  const all = [...old, ...added];
+  const draw = (brick) => {
+    const [sign, word] = WORDS[brick.state];
+    const button = element('button', '', `brick ${brick.state}`);
+    button.type = 'button';
+    button.setAttribute('aria-pressed', 'false');
+    const mark = element('span', sign, 'sign');
+    mark.setAttribute('aria-hidden', 'true');
+    button.append(mark, element('span', brick.rule?.name ?? 'no rule'), element('span', `, ${word}`, 'hidden-text'));
+    button.addEventListener('click', () => {
+      select(button, brick);
+      say(`Showing ${brick.rule?.name ?? 'no rule'}, ${word}. Details follow the wall.`);
+    });
+    brick.button = button;
+    return button;
+  };
+  $('wall').replaceChildren(...old.map(draw));
+  $('added').replaceChildren(...added.map(draw));
+  $('added-block').hidden = !added.length;
+  const count = (letter) => old.filter((brick) => brick.state === letter).length;
+  $('tally').textContent = `${old.length} old rules: ${count('s')} same, ${count('d')} different, ${count('q')} can’t tell.`;
+  const first = all.find((brick) => brick.state === 'd') ?? all.find((brick) => brick.state === 'q') ?? all[0];
+  if (first) select(first.button, first);
+  else $('detail').replaceChildren();
+}
+
+function quote(side, lines) {
+  if (!lines.length) return null;
+  const shown = lines.slice(0, QUOTE_LIMIT).map((number) => `${String(number).padStart(4)}  ${state.texts[side][number - 1] ?? ''}`);
+  if (lines.length > QUOTE_LIMIT) shown.push(`      … ${lines.length - QUOTE_LIMIT} more lines`);
+  const block = element('pre', shown.join('\n'));
+  block.tabIndex = 0;
+  block.setAttribute('aria-label', `Lines from the ${side === 'left' ? 'old' : 'new'} config`);
+  return block;
+}
+
+function sideBlock(title, side, decided) {
+  return group('div', 'side', element('h4', title), element('p', decided.result, 'result-line'), quote(side, decided.lines));
+}
+
+function itemBlock({ item, sure }) {
+  const kind = KINDS[item.kind] ?? item.kind;
+  const tag = element('p', sure ? `≠ ${kind[0].toUpperCase()}${kind.slice(1)}` : `? Can’t tell. It may be ${kind}`, `tag ${sure ? 'd' : 'q'}`);
+  const facts = element('dl');
+  const { example } = item;
+  const rows = [
+    ['From', `${item.sources.join(', ')} on ${item.from.join(', ')}`],
+    ['To', `${item.destinations.join(', ')} on ${item.to.join(', ')}`],
+    ['Service', item.services.join(', ')],
+    ['Example packet', `${example.protocol} from ${example.source} port ${example.sourcePort} to ${example.destination} port ${example.destinationPort}, in on ${example.from}, out on ${example.to}`],
+    ['Depends on', (item.why ?? []).join(', ')],
+  ];
+  for (const [name, value] of rows) if (value) facts.append(element('dt', name), element('dd', value));
+  const notes = [
+    !item.exact && 'The lists above are wider than the real set. The example packet is exact.',
+    item.truncated && 'The list of differences was cut short here.',
+    item.count > 1 && `This stands for ${item.count} cases with the same cause.`,
+    item.unlikelySource && 'Unlikely source: the routes place these addresses behind another link.',
+  ].filter(Boolean);
+  return group('article', 'item', tag, element('p', item.text, 'sentence'), facts,
+    ...notes.map((note) => element('p', note, 'muted')),
+    group('div', 'sides', sideBlock('Old firewall', 'left', item.left), sideBlock('New firewall', 'right', item.right)));
+}
+
+function select(button, brick) {
+  for (const other of document.querySelectorAll('.brick')) other.setAttribute('aria-pressed', String(other === button));
+  const [sign, word] = WORDS[brick.state];
+  const where = brick.side === 'left' ? 'Old rule' : 'New rule';
+  const title = element('h3', `${sign} ${brick.rule ? `${where} ${brick.rule.name}` : 'Not tied to a rule'}: ${word}`);
+  const body = brick.items.map(itemBlock);
+  if (!body.length) {
+    body.push(element('p', brick.doubt || 'No difference was found for the traffic this rule decides.'));
+    if (brick.rule) body.push(quote(brick.side, brick.rule.lines));
+  }
+  $('detail').replaceChildren(title, ...body.filter(Boolean));
+}
+
+function showRest(report) {
+  const side = (name) => (name === 'left' ? 'old' : 'new');
+  const fill = (id, lines) => {
+    $(id).replaceChildren(...lines.map((line) => element('li', line)));
+    $(`${id}-block`).hidden = !lines.length;
+  };
+  fill('unsure', report.unsure.map((item) => item.text));
+  fill('blockers', report.blockers);
+  fill('assumptions', report.assumptions);
+  fill('unread', report.notUnderstood.map((each) => `${side(each.side)} config, line ${each.line}: ${each.text}`));
+  fill('skipped', report.notCompared.map((each) => `${side(each.side)} config: ${each.what}${each.lines.length ? ` (line ${each.lines.join(', ')})` : ''}`));
+  $('checked').textContent = `${report.checked} single packets were also worked out one by one, to check the answer.`;
+}
+
+// ---- controls ----
+
+async function load(side, file) {
+  if (!file) return;
+  try {
+    $(`${side}-text`).value = await file.text();
+    changed(side);
+  } catch {
+    say('That file could not be read.');
+  }
+}
+
+function loadExample() {
+  for (const side of SIDES) changed(side);
+  $('left-text').value = EXAMPLE_LEFT;
+  $('right-text').value = EXAMPLE_RIGHT;
+  compare();
+}
+
+for (const side of SIDES) {
+  const area = $(`${side}-text`);
+  area.addEventListener('input', () => changed(side));
+  area.addEventListener('dragover', (event) => event.preventDefault());
+  area.addEventListener('drop', (event) => {
+    if (!event.dataTransfer.files.length) return;
+    event.preventDefault();
+    load(side, event.dataTransfer.files[0]);
+  });
+  $(`${side}-file`).addEventListener('change', (event) => {
+    load(side, event.target.files[0]);
+    event.target.value = '';
+  });
+  $(`${side}-context`).addEventListener('change', compare);
+}
+
+$('compare').addEventListener('click', compare);
+$('stop').addEventListener('click', () => {
+  forget('Stopped. There is no answer.');
+  $('compare').focus();
+});
+$('swap').addEventListener('click', () => {
+  const hadAnswer = Boolean(state.report || state.worker);
+  const [left, right] = SIDES.map((side) => ({ text: $(`${side}-text`).value, options: [...$(`${side}-context`).children], context: $(`${side}-context`).value, hidden: $(`${side}-context-row`).hidden }));
+  for (const [side, from] of [['left', right], ['right', left]]) {
+    changed(side);
+    $(`${side}-text`).value = from.text;
+    $(`${side}-context`).replaceChildren(...from.options);
+    $(`${side}-context`).value = from.context;
+    $(`${side}-context-row`).hidden = from.hidden;
+  }
+  if (hadAnswer) compare();
+  else say('Swapped.');
+});
+$('example').addEventListener('click', loadExample);
+$('copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(state.markdown);
+    say('Report copied as Markdown.');
+  } catch {
+    $('copy-text').value = state.markdown;
+    $('copy-text').hidden = false;
+    $('copy-text').select();
+    say('The browser did not allow copying. The report is selected below: copy it by hand.');
+  }
+});
+
+loadExample();
+
+return {  };
+})();
+</script>
+</body>
+</html>
