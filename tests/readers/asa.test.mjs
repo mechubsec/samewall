@@ -993,3 +993,9 @@ access-group A in interface inside`))[0].match.destination.conditions[0].key;
   assert.notEqual(fqdn('dns domain-lookup outside\n'), fqdn(''));
   assert.equal(fqdn('dns domain-lookup outside\n'), 'fqdn:www.example.com');
 });
+
+test('the distance or tracking of a learned route on an interface is not passed over', () => {
+  for (const line of ['dhcp client route distance 10', 'dhcp client route track 1', 'pppoe client route distance 10', 'pppoe client route track 1']) {
+    assert.deepEqual(readAsa(config('', `${dmz} ${line}\n`)).notUnderstood.map((each) => each.scope), ['routes'], line);
+  }
+});

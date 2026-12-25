@@ -296,6 +296,7 @@ export function readAsa(text, { context } = {}) {
       } else if (/^policy-route /.test(statement)) steering.push({ line, text: `${nameif} ${statement}` });
       else if (/^tunnel protection /.test(statement)) info.protectedTunnel = true;
       else if (/^member-interface /.test(statement)) continue; // part of the attachment
+      else if (/^(dhcp|pppoe) client route /.test(statement)) notUnderstood(line, shown(statement, `interface ${nameif}`), 'routes', `interface ${nameif}: ${statement}`);
       else if (/^bridge-group /.test(statement)) notUnderstood(line, shown(statement, `interface ${nameif}`), 'links', [`interface ${nameif}: ${statement}`, attachmentOf(device).key]);
       else if (!INTERFACE_NO_EFFECT.test(statement) || /^vrf /.test(statement)) {
         notUnderstood(line, shown(statement, `interface ${nameif}`), 'links', `interface ${nameif}: ${statement}`);
