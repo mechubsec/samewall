@@ -315,7 +315,6 @@ export function readPanos(text, { context } = {}) {
   }
   const ipv6Firewalling = at(device, 'deviceconfig/setting/session/ipv6-firewalling');
   const ipv6Off = Boolean(ipv6Firewalling) && ipv6Firewalling.text !== 'yes';
-  if (ipv6Off) lost('policy', ipv6Firewalling, 'session');
   skip(network, NO_EFFECT_NETWORK);
   if (entries(child(network, 'logical-router')).length) lost('routes', child(network, 'logical-router'), 'network', 'logical router (advanced routing) is not read');
 
@@ -335,6 +334,10 @@ export function readPanos(text, { context } = {}) {
   const wired = !ownNames.some((name) => routedNames.has(name))
     && ([...zoneNodes.values()].some((node) => listIn(find(find(node, 'network'), 'virtual-wire')).some(Boolean))
       || physical.some((port) => find(port, 'virtual-wire') && ownNames.includes(port.entry)));
+  // For a wire the documentation says what this does: IPv6 crosses without a look at the rules. For layer 3 it does not say.
+  const ipv6Passes = wired && ipv6Firewalling?.text === 'no';
+  if (ipv6Passes) whole(ipv6Firewalling);
+  else if (ipv6Off) lost('policy', ipv6Firewalling, 'session');
 
   const zoneOf = new Map();
   const wireZoned = new Set(); // interfaces listed in a virtual-wire zone
@@ -514,7 +517,7 @@ export function readPanos(text, { context } = {}) {
   for (const name of zoneOf.keys()) if (!linkNames.has(name) && !elsewhere.has(name)) lost('links', zoneNodes.get(zoneOf.get(name)), 'zone', `interface ${name} of a zone was not read`);
 
   // ---- virtual wires: what arrives on one end leaves by the other, with no route lookup
-  const multicastRules = [];
+  const passes = []; // what crosses a wire without a look at the security rules
   const wires = wired ? entries(child(network, 'virtual-wire')) : [];
   const endsOf = new Map(wires.map((each) => [each, ['interface1', 'interface2'].map((name) => child(each, name)?.text)]));
   const wiresOn = new Map();
@@ -556,14 +559,15 @@ export function readPanos(text, { context } = {}) {
         });
       }
     }
-    // Unless multicast firewalling is on, multicast crosses without a look at the security rules.
+    const pass = (what, match) => passes.push({
+      name: `virtual wire ${wireNode.entry}: ${what}`, lines, in: [...ends], out: [...ends], match, action: 'permit', snat: null, unread: [], builtIn: true,
+    });
+    // Unless multicast firewalling is on, multicast crosses without a look at the security rules. So does IPv6 with IPv6 firewalling off.
     if (!multicastJudged) {
       const groups = ['224.0.0.0/4', 'ff00::/8'].map((each) => rangeOf(parsePrefix(each)));
-      multicastRules.push({
-        name: `virtual wire ${wireNode.entry}: multicast`, lines, in: [...ends], out: [...ends],
-        match: { ...anyMatch(), destination: { ranges: groups, conditions: [], negated: false } }, action: 'permit', snat: null, unread: [],
-      });
+      pass('multicast', { ...anyMatch(), destination: { ranges: groups, conditions: [], negated: false } });
     }
+    if (ipv6Passes) pass('IPv6', { ...anyMatch(), families: [6] });
     whole(wireNode);
   }
   // A packet that arrives on a port in no wire is dropped. That is from the documentation alone, so it is also reported.
@@ -926,7 +930,7 @@ export function readPanos(text, { context } = {}) {
   const usedSchedules = new Set();
 
   const ruleNames = new Set();
-  const rules = multicastRules.map((each) => ({ ...each, name: claim(ruleNames, each.name) }));
+  const rules = passes.map((each) => ({ ...each, name: claim(ruleNames, each.name) }));
   for (const { node, name } of collect('security')) {
     if (child(node, 'disabled')?.text === 'yes') {
       whole(node);

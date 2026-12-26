@@ -51,6 +51,7 @@ import { formatRange, widthOf } from './ip.js';
  * @property {'permit'|'drop'} action
  * @property {SourceTranslation|null} snat  only for vendors that set it in the rule; null: use firewall.snat
  * @property {Unread[]} unread  not empty: the rule may match any packet and may do either
+ * @property {boolean} [builtIn]  true: not a rule of the config but something the firewall does by itself; not counted for people
  *
  * @typedef {{low: bigint, high: bigint, toLow: bigint}} Piece  low..high becomes toLow onwards, one to one
  *

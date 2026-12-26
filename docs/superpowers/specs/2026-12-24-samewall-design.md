@@ -228,7 +228,7 @@ Behavior that each reader must get right:
 
 A PAN-OS config that names a Panorama server but holds no pushed rules is incomplete. The reader says so, asks for the merged config, and marks the whole policy as not understood.
 
-A PAN-OS vsys that has virtual wires and no layer 3 link is read as wires: each direction is a `dnat` entry that translates nothing and forces the way out, so no route is looked up. Unless multicast firewalling is on, a first rule permits multicast across the wire. NAT, PBF and SD-WAN rules there, subinterfaces and `tag-allowed` are not understood. A vsys with both wires and layer 3 links is read as before. This follows the vendor documentation and was not checked on a device.
+A PAN-OS vsys that has virtual wires and no layer 3 link is read as wires: each direction is a `dnat` entry that translates nothing and forces the way out, so no route is looked up. Unless multicast firewalling is on, a first rule permits multicast across the wire; with IPv6 firewalling off, another permits IPv6. NAT, PBF and SD-WAN rules there, subinterfaces and `tag-allowed` are not understood. A vsys with both wires and layer 3 links is read as before. This follows the vendor documentation and was not checked on a device.
 
 FortiGate's `match-vip` behavior changed between FortiOS releases. The reader follows the version in the config header. If the version is missing or not covered by its table, it uses a condition.
 

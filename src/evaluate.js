@@ -629,10 +629,13 @@ export function evaluate(sets, firewall, side, linkTable, family) {
   }
 
   // Sources the routes put behind the ingress link; anything unsettled counts.
-  const likelySources = () => anyOf(lookup('source').map((each) => {
+  // With no route and no address at all (virtual wires), every address that can be a source counts.
+  const placesSources = firewall.learnsRoutes.yes || firewall.routes.length > 0 || firewall.links.some((link) => link.addresses.length > 0);
+  const hosts = (family === 4 ? ['1.0.0.0', '223.255.255.255'] : ['2000::', 'febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff']).map((each) => parseIp(each).value);
+  const likelySources = () => (placesSources ? anyOf(lookup('source').map((each) => {
     if (each.kind === 'settled') return and(is('ingress', each.id), each.set);
     return each.kind === 'drop' ? EMPTY : each.set;
-  }));
+  })) : sets.range('source', ...hosts));
 
   return {
     outcomes: [...byKey].map(([key, { outcome, list }]) => ({ key, outcome, set: anyOf(list) })),

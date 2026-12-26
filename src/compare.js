@@ -1243,6 +1243,7 @@ function buildReport(context, left, right, map, contexts) {
         name: rule.name,
         lines: rule.lines,
         action: rule.action,
+        ...(rule.builtIn ? { builtIn: true } : {}),
         compared: meets(rule.in, (id) => paired.has(id)) && meets(rule.out, (id) => id !== undefined),
       })),
     };

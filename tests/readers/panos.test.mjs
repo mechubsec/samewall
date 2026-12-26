@@ -1028,11 +1028,31 @@ test('virtual wire: multicast passes the rules by unless multicast firewalling i
   assert.deepEqual(send(read(wired({ rules: ALL_DENY, ...on })), p1, '192.0.2.5', '224.0.0.251'), ['drop', null, 'none']);
 });
 
-test('virtual wire: tag-allowed, NAT, PBF and IPv6 firewalling off block only when the sides differ', () => {
+test('virtual wire: with IPv6 firewalling off, IPv6 passes the rules by', () => {
+  const off = { ipv6: 'no' };
+  assert.equal(verdictOf({ rules: ALL_ALLOW, ...off }, { rules: ALL_DENY, ...off }), 'different');
+  assert.equal(verdictOf({ rules: ALL_DENY }, { rules: ALL_DENY, ...off }), 'different');
+  const only6 = rule('no6', { from: m('any'), to: m('any'), destination: m('2001:db8::1'), action: 'deny' });
+  assert.equal(verdictOf({ rules: only6 + ALL_ALLOW }, { rules: ALL_ALLOW }), 'different');
+  assert.equal(verdictOf({ rules: only6 + ALL_ALLOW, ...off }, { rules: ALL_ALLOW, ...off }), 'same');
+  const firewall = read(wired({ rules: ALL_DENY, wires: wires(MULTICAST_ON), ...off }));
+  assert.deepEqual(send(firewall, p1, '2001:db8::5', '2001:db8:1::7'), ['forward', p2, 'virtual wire left: IPv6']);
+  assert.deepEqual(send(firewall, p1, '192.0.2.5', '198.51.100.7'), ['drop', null, 'none']);
+});
+
+test('virtual wire: the report counts the rules of the config, and calls no source unlikely for want of routes', () => {
+  const report = compareWired({}, { rules: WEB.replace('allow', 'deny') });
+  assert.match(toText(report), /old: .*\(panos, 2 rules\)/);
+  assert.equal(report.left.rules.filter((each) => !each.builtIn).length, read(wired()).stages[0].rules.length - 2);
+  assert.ok(report.differences.every((each) => !each.unlikelySource));
+  assert.doesNotMatch(toText(report), /unlikely source|tcp 0\./);
+});
+
+test('virtual wire: tag-allowed, NAT, PBF and an odd IPv6 firewalling value block only when the sides differ', () => {
   const nat = natRule('out', '<source-translation><dynamic-ip-and-port><translated-address><member>192.0.2.9</member></translated-address></dynamic-ip-and-port></source-translation>', { from: m('in1'), to: m('out1') });
   const nat2 = natRule('other', '', { from: m('in2'), to: m('out2') });
   const pbf = '<pbf><rules><entry name="p"><from><zone><member>in1</member></zone></from><action><discard/></action></entry></rules></pbf>';
-  for (const change of [{ wires: wires('<tag-allowed>100</tag-allowed>') }, { nat }, { rulebase: pbf }, { rulebase: pbf.replaceAll('pbf>', 'sdwan>') }, { ipv6: 'no' }, { wires: wires('<x-odd>1</x-odd>') }]) {
+  for (const change of [{ wires: wires('<tag-allowed>100</tag-allowed>') }, { nat }, { rulebase: pbf }, { rulebase: pbf.replaceAll('pbf>', 'sdwan>') }, { ipv6: 'maybe' }, { wires: wires('<x-odd>1</x-odd>') }]) {
     const label = JSON.stringify(change);
     assert.equal(verdictOf({}, change), 'cannot-tell', label);
     assert.equal(verdictOf(change, {}), 'cannot-tell', label);
