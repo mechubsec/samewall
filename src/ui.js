@@ -195,7 +195,7 @@ function showLinks(report) {
 function bricksFor(rules, side) {
   const byLines = new Map();
   const at = rules.map((rule, index) => {
-    const key = rule.lines.length ? rule.lines.join(',') : `#${index}`;
+    const key = rule.lines.length && !rule.builtIn ? rule.lines.join(',') : `#${index}`;
     if (!byLines.has(key)) byLines.set(key, { rule, side, items: [], indexes: [] });
     byLines.get(key).indexes.push(index);
     return byLines.get(key);
@@ -236,7 +236,9 @@ function bricksOf(report) {
     else brick.state = why ? 'n' : 's';
     brick.doubt = brick.items.length ? '' : why;
   }
-  return { old: old.all, added: [...added] };
+  // What a firewall does by itself is no rule of the config: it is shown only where an item names it.
+  const builtIn = (brick) => brick.rule?.builtIn;
+  return { old: old.all.filter((brick) => !builtIn(brick)), added: [...old.all.filter((brick) => builtIn(brick) && brick.items.length), ...added] };
 }
 
 function showWall(report) {
@@ -410,7 +412,7 @@ function select(button, brick) {
   for (const other of document.querySelectorAll('.brick')) other.setAttribute('aria-pressed', String(other === button));
   if (brick.wall) tabStop(brick.wall, button);
   const [sign, word] = WORDS[brick.state];
-  const where = brick.side === 'left' ? 'Old rule' : 'New rule';
+  const where = brick.rule?.builtIn ? 'Built in:' : brick.side === 'left' ? 'Old rule' : 'New rule';
   const title = element('h3', `${sign} ${brick.rule ? `${where} ${brick.rule.name}` : 'Not tied to a rule'}: ${word}`);
   const body = brick.items.slice(0, ITEM_LIMIT).map(itemBlock);
   if (brick.items.length > ITEM_LIMIT) body.push(element('p', `${brick.items.length - ITEM_LIMIT} more for this rule: use Copy report to read them all.`, 'muted'));

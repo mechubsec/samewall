@@ -315,25 +315,54 @@ export function readPanos(text, { context } = {}) {
   }
   const ipv6Firewalling = at(device, 'deviceconfig/setting/session/ipv6-firewalling');
   const ipv6Off = Boolean(ipv6Firewalling) && ipv6Firewalling.text !== 'yes';
-  if (ipv6Off) lost('policy', ipv6Firewalling, 'session');
   skip(network, NO_EFFECT_NETWORK);
   if (entries(child(network, 'logical-router')).length) lost('routes', child(network, 'logical-router'), 'network', 'logical router (advanced routing) is not read');
 
+  // A vsys with virtual wires and no layer 3 link of its own. Looked at without marking, so that any other vsys is read as before.
+  const find = (node, name) => node?.children.find((each) => each.name === name);
+  const listIn = (node) => (node ? (node.children.length ? node.children : [node]).map((each) => each.text) : []);
+  const ownNames = [
+    ...listIn(find(find(find(vsys, 'import'), 'network'), 'interface')),
+    ...[...zoneNodes.values()].flatMap((node) => (find(node, 'network')?.children ?? []).flatMap(listIn)),
+  ];
+  const portsOfType = (name) => find(find(network, 'interface'), name)?.children ?? [];
+  const physical = ['ethernet', 'aggregate-ethernet'].flatMap(portsOfType);
+  const routedNames = new Set([
+    ...physical.filter((port) => find(port, 'layer3')).flatMap((port) => [port, ...find(find(port, 'layer3'), 'units')?.children ?? []]),
+    ...['tunnel', 'vlan', 'loopback'].flatMap((name) => find(find(find(network, 'interface'), name), 'units')?.children ?? []),
+  ].map((each) => each.entry));
+  const wired = !ownNames.some((name) => routedNames.has(name))
+    && ([...zoneNodes.values()].some((node) => listIn(find(find(node, 'network'), 'virtual-wire')).some(Boolean))
+      || physical.some((port) => find(port, 'virtual-wire') && ownNames.includes(port.entry)));
+  // For a wire the documentation says what this does: IPv6 crosses without a look at the rules. For layer 3 it does not say.
+  const ipv6Passes = wired && ipv6Firewalling?.text === 'no';
+  if (ipv6Passes) whole(ipv6Firewalling);
+  else if (ipv6Off) lost('policy', ipv6Firewalling, 'session');
+
   const zoneOf = new Map();
+  const wireZoned = new Set(); // interfaces listed in a virtual-wire zone
   for (const [zone, node] of zoneNodes) {
     skip(node, ZONE_IDENTIFICATION);
     for (const each of child(node, 'network')?.children ?? []) {
       if (each.name === 'zone-protection-profile') firewall.notCompared.push({ what: `zone protection on zone ${zone}`, lines: [each.line] });
       if (NO_EFFECT_ZONE_NETWORK.has(each.name)) whole(each);
       else if (each.name === 'layer3') members(see(each)).forEach((name) => zoneOf.set(name, zone));
+      else if (wired && each.name === 'virtual-wire') {
+        for (const name of members(see(each))) {
+          zoneOf.set(name, zone);
+          wireZoned.add(name);
+        }
+      }
       else if (['virtual-wire', 'layer2', 'tap', 'tunnel', 'external'].includes(each.name)) {
         if (members(see(each)).length) lost('links', each, `zone ${zone}`, `zone ${zone} is a ${each.name} zone`);
       }
     }
   }
   // Traffic a virtual wire or a VLAN forwards is not read, so everything that decides where it goes is in a blocker's key.
-  const forwards = [...zoneNodes.values()].some((node) => ['virtual-wire', 'layer2'].some((kind) => members(child(child(node, 'network'), kind)).length));
-  for (const name of ['virtual-wire', 'vlan']) {
+  // Where the wires are read, they are dealt with below, one by one.
+  const unreadKinds = wired ? ['layer2'] : ['virtual-wire', 'layer2'];
+  const forwards = [...zoneNodes.values()].some((node) => unreadKinds.some((kind) => members(child(child(node, 'network'), kind)).length));
+  for (const name of wired ? ['vlan'] : ['virtual-wire', 'vlan']) {
     const section = child(network, name);
     if (!forwards) whole(section);
     else for (const each of section?.children ?? []) lost('links', each, `network ${name}`);
@@ -365,7 +394,6 @@ export function readPanos(text, { context } = {}) {
   const addressText = (name) => at(objects.get('address').get(name), 'ip-netmask')?.text ?? name;
 
   const interfaces = child(network, 'interface');
-  const find = (node, name) => node?.children.find((each) => each.name === name);
   const tagOf = (node) => Number(find(node, 'tag')?.text) || null;
   /** Which wire and VLAN an interface hangs on. port: the physical or aggregate port; null for one that has no port. */
   function attachment(node, port) {
@@ -436,12 +464,33 @@ export function readPanos(text, { context } = {}) {
     if (link.enabled && !routed.has(name)) lost('links', node, 'unrouted', `interface ${name} is in no virtual router`);
   }
 
+  const wirePorts = new Map(); // interface name -> its port, for the ports in virtual-wire mode
+  function addWireLink(port, mode) {
+    const name = port.entry;
+    const down = child(port, 'link-state')?.text === 'down';
+    const link = { name, zone: zoneOf.get(name) ?? null, kind: 'port', addresses: [], dynamicAddress: false, enabled: !down, lines: [port.line] };
+    link.attachment = attachment(port, port);
+    firewall.links.push(link);
+    wirePorts.set(name, port);
+    for (const each of see(mode).children) {
+      if (each.name === 'lldp' || each.name === 'netflow-profile') whole(each);
+      else if (each.name !== 'units') lost('links', each, `interface ${name}`);
+      else if (entries(see(each)).length) lost('links', each, `interface ${name}`, `subinterfaces of ${name}`);
+      else whole(each);
+    }
+  }
+
   // A port that is not part of this vsys, or not a layer 3 one, has nothing to read.
   const unused = (port) => {
     for (const each of port?.children ?? []) if (each.name !== 'units') whole(each);
   };
   for (const name of ['ethernet', 'aggregate-ethernet']) {
     for (const port of entries(child(interfaces, name))) {
+      const wireMode = wired ? child(port, 'virtual-wire') : undefined;
+      if (wireMode && imported.has(port.entry)) {
+        addWireLink(port, wireMode);
+        continue;
+      }
       const layer3 = child(port, 'layer3');
       const down = child(port, 'link-state')?.text === 'down';
       const units = entries(child(layer3, 'units'));
@@ -463,9 +512,68 @@ export function readPanos(text, { context } = {}) {
       else whole(unit);
     }
   }
-  if (!firewall.links.length) throw new ReaderError('No layer 3 interface was found for this vsys, so there is nothing to compare.');
+  if (!firewall.links.length) throw new ReaderError('No layer 3 interface and no virtual wire was found for this vsys, so there is nothing to compare.');
   const linkNames = new Set(firewall.links.map((link) => link.name));
   for (const name of zoneOf.keys()) if (!linkNames.has(name) && !elsewhere.has(name)) lost('links', zoneNodes.get(zoneOf.get(name)), 'zone', `interface ${name} of a zone was not read`);
+
+  // ---- virtual wires: what arrives on one end leaves by the other, with no route lookup
+  const passes = []; // what crosses a wire without a look at the security rules
+  const wires = wired ? entries(child(network, 'virtual-wire')) : [];
+  const endsOf = new Map(wires.map((each) => [each, ['interface1', 'interface2'].map((name) => child(each, name)?.text)]));
+  const wiresOn = new Map();
+  for (const name of [...endsOf.values()].flat()) wiresOn.set(name, (wiresOn.get(name) ?? 0) + 1);
+  const hasUnits = (port) => entries(at(port, 'virtual-wire/units')).length > 0;
+  for (const [wireNode, ends] of endsOf) {
+    // A wire of another vsys.
+    if (!ends.some((name) => imported.has(name))) {
+      whole(wireNode);
+      continue;
+    }
+    if (ends[0] === ends[1] || !ends.every((name) => wirePorts.has(name) && wiresOn.get(name) === 1 && !hasUnits(wirePorts.get(name)))) {
+      lost('links', wireNode, 'virtual wire', `virtual wire ${wireNode.entry}: an interface is missing, is not a virtual-wire port of this vsys, is in two wires or has subinterfaces`);
+      continue;
+    }
+    // The wire's name is in no key and no text of a key, so that renaming a wire changes nothing.
+    const place = `virtual wire between ${[...ends].sort().join(' and ')}`;
+    if (!ends.every((name) => wireZoned.has(name))) lost('links', wireNode, place, `an interface of the ${place} is in no virtual-wire zone`);
+    let multicastJudged = false;
+    for (const each of wireNode.children) {
+      if (each.name === 'interface1' || each.name === 'interface2' || each.name === 'link-state-pass-through') whole(each);
+      else if (each.name === 'tag-allowed') {
+        if (each.text === '0' && !each.children.length) whole(each);
+        else lost('links', each, place, `tag-allowed … on the ${place}`);
+      } else if (each.name === 'multicast-firewalling') {
+        const [enable, ...more] = see(each).children;
+        if (!more.length && (!enable || (enable.name === 'enable' && ['yes', 'no'].includes(enable.text)))) {
+          multicastJudged = enable?.text === 'yes';
+          whole(each);
+        } else lost('links', each, place, `multicast-firewalling … on the ${place}`);
+      } else if (each.name !== 'description' && each.name !== 'comment') lost('links', each, place);
+    }
+    const lines = [wireNode.line, wireNode.end];
+    for (const [from, to] of [ends, [ends[1], ends[0]]]) {
+      for (const family of [4, 6]) {
+        firewall.dnat.push({
+          name: `virtual wire ${wireNode.entry}: from ${from} IPv${family}`, lines, in: [from], originalOut: 'any',
+          match: anyMatch(), family, map: [], ports: [], forcesOut: to, unread: [],
+        });
+      }
+    }
+    const pass = (what, match) => passes.push({
+      name: `virtual wire ${wireNode.entry}: ${what}`, lines, in: [...ends], out: [...ends], match, action: 'permit', snat: null, unread: [], builtIn: true,
+    });
+    // Unless multicast firewalling is on, multicast crosses without a look at the security rules. So does IPv6 with IPv6 firewalling off.
+    if (!multicastJudged) {
+      const groups = ['224.0.0.0/4', 'ff00::/8'].map((each) => rangeOf(parsePrefix(each)));
+      pass('multicast', { ...anyMatch(), destination: { ranges: groups, conditions: [], negated: false } });
+    }
+    if (ipv6Passes) pass('IPv6', { ...anyMatch(), families: [6] });
+    whole(wireNode);
+  }
+  // A packet that arrives on a port in no wire is dropped. That is from the documentation alone, so it is also reported.
+  for (const [name, port] of wirePorts) {
+    if (!wiresOn.has(name)) lost('links', port, 'interface', `interface ${name} is in no virtual wire`);
+  }
 
   // ---- routes
   // Other routers are compared on their own; what reaches across is reported below.
@@ -821,8 +929,8 @@ export function readPanos(text, { context } = {}) {
   const hipNames = new Set(scopes.flatMap((scope) => [...entries(at(scope, 'profiles/hip-objects')), ...entries(at(scope, 'profiles/hip-profiles'))]).map((each) => each.entry));
   const usedSchedules = new Set();
 
-  const rules = [];
   const ruleNames = new Set();
+  const rules = passes.map((each) => ({ ...each, name: claim(ruleNames, each.name) }));
   for (const { node, name } of collect('security')) {
     if (child(node, 'disabled')?.text === 'yes') {
       whole(node);
@@ -847,7 +955,8 @@ export function readPanos(text, { context } = {}) {
     for (const list of [match.source, match.destination]) {
       // Whether a negated list of one IP version matches the other version is not documented.
       const families = new Set(list.ranges.map((range) => range.family));
-      const inUse = [...firewall.links.flatMap((link) => link.addresses), ...firewall.routes];
+      // A virtual wire has no addresses and carries both versions.
+      const inUse = wired ? [{ family: 4 }, { family: 6 }] : [...firewall.links.flatMap((link) => link.addresses), ...firewall.routes];
       if (list.negated && families.size < 2 && inUse.some((each) => !families.has(each.family))) {
         problems.push({ why: 'negated address list with only one IP version' });
       }
@@ -991,6 +1100,14 @@ export function readPanos(text, { context } = {}) {
   for (const { node, name: wanted } of collect('nat')) {
     if (child(node, 'disabled')?.text === 'yes') {
       whole(node);
+      continue;
+    }
+    // NAT depends on where the untranslated packet would go, which is not modelled for a wire. The position and the HA
+    // setup are in the key: swapping two rules, or binding them to a device, changes what they do.
+    if (wired) {
+      natNames.add(wanted);
+      const ha = activeActive ? wire(at(device, 'deviceconfig/high-availability')) : '';
+      lost('nat', node, `virtual wire nat ${natNames.size}${ha}`, `NAT rule ${node.entry} on a virtual wire`);
       continue;
     }
     const problems = [];
@@ -1181,11 +1298,15 @@ export function readPanos(text, { context } = {}) {
       }
     }
   }
-  if (steering.length) {
+  // SD-WAN path choice also depends on what each link and its profile say.
+  const steeringLinks = () => [child(network, 'sdwan-interface-profile'), ...linkSettings(child(network, 'interface'))].filter(Boolean).map(wire).join('');
+  if (wired) {
+    // A wire looks up no route, so steering would have no effect in the model: each rule has to block instead.
+    steering.forEach((each, i) => lost('policy', each, `virtual wire steering ${i + 1}${steeringLinks()}`, `PBF or SD-WAN rule ${each.entry} on a virtual wire`));
+  } else if (steering.length) {
     firewall.steersTraffic = {
       yes: true, why: 'policy-based forwarding or SD-WAN rules',
-      // SD-WAN path choice also depends on what each link and its profile say.
-      key: steering.map(deep).join('') + [child(network, 'sdwan-interface-profile'), ...linkSettings(child(network, 'interface'))].filter(Boolean).map(wire).join(''),
+      key: steering.map(deep).join('') + steeringLinks(),
       lines: steering.map((each) => each.line),
     };
   }

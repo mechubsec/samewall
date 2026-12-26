@@ -4,7 +4,7 @@ import { readConfig } from './readers/index.js';
 import { toMarkdown } from './report.js';
 
 // One config rule can be several model rules with the same lines; people count it once.
-const countRules = (firewall) => new Set(firewall.stages.flatMap((stage) => stage.rules).map((rule) => rule.lines.join() || rule.name)).size;
+const countRules = (firewall) => new Set(firewall.stages.flatMap((stage) => stage.rules).filter((rule) => !rule.builtIn).map((rule) => rule.lines.join() || rule.name)).size;
 
 self.onmessage = ({ data }) => {
   let side = null;

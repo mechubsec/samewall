@@ -8,6 +8,7 @@ import { toJson, toMarkdown, toText } from '../../src/report.js';
 import { ANY4, ANY6, ReaderError, checkModel } from '../../src/model.js';
 import { formatRange, formatIp, parseIp, rangeOf } from '../../src/ip.js';
 import { outcomeOf } from '../../src/oracle.js';
+import { firstDifference, oracleDisagreements } from '../mutate.mjs';
 
 const office = readFileSync(new URL('../samples/office.panos.xml', import.meta.url), 'utf8');
 const read = (text, options) => checkModel(readPanos(text, options));
@@ -930,4 +931,188 @@ test('a saved active-active section does nothing when high availability is off',
     const text = config({ nat: natRule('n', '<active-active-device-binding>1</active-active-device-binding>') }).replace('</deviceconfig>', `${ha}</deviceconfig>`);
     assert.equal(read(text).dnat[0].unread.length, unread);
   }
+});
+
+// ---- virtual wires ----
+
+const wireZones = ['in1', 'out1', 'in2', 'out2'];
+const zonesOf = (ports) => wireZones.map((zone, i) => `<entry name="${zone}"><network><virtual-wire>${m(...(ports[i] ?? []))}</virtual-wire></network></entry>`).join('');
+const wireEntry = (name, one, two, extra = '') => `<entry name="${name}">${one ? `<interface1>${one}</interface1>` : ''}${two ? `<interface2>${two}</interface2>` : ''}${extra}</entry>`;
+const wirePort = (name, extra = '', inside = '<lldp><enable>no</enable></lldp>') => `<entry name="${name}"><virtual-wire>${inside}</virtual-wire>${extra}</entry>`;
+const [p1, p2, p3, p4] = ['ethernet1/1', 'ethernet1/2', 'ethernet1/3', 'ethernet1/4'];
+const WEB = [rule('web', { from: m('in1'), to: m('out1'), service: m('service-https') }), rule('back', { from: m('out2'), to: m('in2') })].join('');
+const ALL_ALLOW = rule('all', { from: m('any'), to: m('any') });
+const ALL_DENY = rule('none', { from: m('any'), to: m('any'), action: 'deny' });
+
+/** Two virtual wires between four ports, one zone per port. */
+function wired({
+  rules = WEB, nat = '', rulebase = '', system = '', ipv6 = '', interfaces = '',
+  ports = [p1, p2, p3, p4].map((name) => wirePort(name)).join(''),
+  wires = wireEntry('left', p1, p2) + wireEntry('right', p3, p4),
+  zones = [[p1], [p2], [p3], [p4]], extraZones = '', imported = [p1, p2, p3, p4],
+} = {}) {
+  return `<config><devices><entry name="localhost.localdomain">
+<deviceconfig><system>${system}</system>${ipv6 && `<setting><session><ipv6-firewalling>${ipv6}</ipv6-firewalling></session></setting>`}</deviceconfig>
+<network><interface><ethernet>${ports}</ethernet>${interfaces}</interface><virtual-wire>${wires}</virtual-wire></network>
+<vsys><entry name="vsys1">
+<import><network><interface>${m(...imported)}</interface></network></import>
+<zone>${zonesOf(zones)}${extraZones}</zone>
+<rulebase><security><rules>${rules}</rules></security><nat><rules>${nat}</rules></nat>${rulebase}</rulebase>
+</entry></vsys></entry></devices></config>`;
+}
+const compareWired = (one = {}, two = {}) => compareFirewalls(read(wired(one)), read(wired(two)));
+const verdictOf = (one, two) => compareWired(one, two).verdict;
+const MULTICAST_ON = '<multicast-firewalling><enable>yes</enable></multicast-firewalling>';
+const wires = (extra = '', extra2 = extra) => wireEntry('left', p1, p2, extra) + wireEntry('right', p3, p4, extra2);
+
+/** The outcome of one packet by the oracle, ingress and egress as link names. */
+function send(firewall, ingress, source, destination, extra = {}) {
+  const ids = new Map(firewall.links.map((link, i) => [link.name, i]));
+  const family = parseIp(source).family;
+  const { outcome, rule: by } = outcomeOf(firewall, 'left', ids, {
+    ingress: ids.get(ingress), egress: 0, family, protocol: 6, source: parseIp(source).value, sourcePort: 40000,
+    destination: parseIp(destination).value, destinationPort: 443, conditions: new Map(), ...extra,
+  });
+  return [outcome.kind, outcome.egress === null ? null : firewall.links[outcome.egress].name, by];
+}
+
+test('virtual wire: two wires, four zones', () => {
+  const firewall = read(wired());
+  clean(firewall);
+  assert.deepEqual(firewall.links.map((link) => [link.name, link.zone, link.kind, link.addresses.length, link.enabled, Boolean(link.attachment), link.carries]),
+    [[p1, 'in1'], [p2, 'out1'], [p3, 'in2'], [p4, 'out2']].map(([name, zone]) => [name, zone, 'port', 0, true, true, undefined]));
+  assert.deepEqual(firewall.dnat.map((each) => [each.in.join(), each.family, each.forcesOut, each.map.length, each.ports.length]),
+    [[p1, p2], [p2, p1], [p3, p4], [p4, p3]].flatMap(([from, to]) => [4, 6].map((family) => [from, family, to, 0, 0])));
+  assert.deepEqual(firewall.stages[0].rules.map((each) => each.name), ['virtual wire left: multicast', 'virtual wire right: multicast', 'web', 'back']);
+});
+
+test('virtual wire: a packet leaves by the partner, IPv4 and IPv6, and never by the other wire', () => {
+  const firewall = read(wired({ rules: ALL_ALLOW }));
+  for (const [from, to] of [[p1, p2], [p2, p1], [p3, p4], [p4, p3]]) {
+    assert.deepEqual(send(firewall, from, '192.0.2.5', '198.51.100.7'), ['forward', to, 'all']);
+    assert.deepEqual(send(firewall, from, '2001:db8::5', '2001:db8:1::7'), ['forward', to, 'all']);
+  }
+  const judged = read(wired());
+  assert.deepEqual(send(judged, p1, '2001:db8::5', '2001:db8:1::7'), ['forward', p2, 'web']);
+  assert.deepEqual(send(judged, p1, '2001:db8::5', '2001:db8:1::7', { destinationPort: 22 }), ['drop', null, null]);
+});
+
+test('virtual wire: same against itself, and what does not decide where a packet goes', () => {
+  const report = compareWired();
+  assert.equal(report.verdict, 'same', report.headline);
+  assert.equal(verdictOf({}, { wires: wireEntry('one', p1, p2) + wireEntry('two', p3, p4) }), 'same');
+  assert.equal(verdictOf({}, { wires: wires('<description>x</description><link-state-pass-through><enable>yes</enable></link-state-pass-through>') }), 'same');
+  assert.equal(verdictOf({}, { wires: wires('<tag-allowed>0</tag-allowed><multicast-firewalling><enable>no</enable></multicast-firewalling>') }), 'same');
+});
+
+test('virtual wire: differences, with the rule and the links', () => {
+  const report = compareWired({}, { rules: WEB.replace('allow', 'deny') });
+  assert.equal(report.verdict, 'different');
+  const [{ left, right, from, to }] = report.differences;
+  assert.deepEqual([left.result, right.result, from, to], ['allowed by web', 'dropped by web', [p1], [p2]]);
+  for (const text of [toText(report), toMarkdown(report), toJson(report)]) assert.doesNotMatch(text, /translat|destination-nat/i);
+  assert.notEqual(verdictOf({}, { wires: wireEntry('left', p1, p4) + wireEntry('right', p3, p2) }), 'same');
+  assert.equal(verdictOf({ rules: ALL_ALLOW }, { rules: ALL_ALLOW, wires: wireEntry('left', p1, p4) + wireEntry('right', p3, p2) }), 'different');
+  assert.equal(verdictOf({}, { zones: [[p3], [p2], [p1], [p4]] }), 'different');
+  assert.equal(verdictOf({}, { ports: wirePort(p1, '<link-state>down</link-state>') + [p2, p3, p4].map((name) => wirePort(name)).join('') }), 'different');
+});
+
+test('virtual wire: multicast passes the rules by unless multicast firewalling is on', () => {
+  const on = { wires: wires(MULTICAST_ON) };
+  assert.equal(verdictOf({ rules: ALL_DENY }, { rules: ALL_DENY, ...on }), 'different');
+  assert.equal(verdictOf({ rules: ALL_ALLOW }, { rules: ALL_ALLOW, ...on }), 'same');
+  const firewall = read(wired({ rules: ALL_DENY }));
+  assert.deepEqual(send(firewall, p1, '192.0.2.5', '224.0.0.251'), ['forward', p2, 'virtual wire left: multicast']);
+  assert.deepEqual(send(firewall, p4, '2001:db8::5', 'ff02::fb'), ['forward', p3, 'virtual wire right: multicast']);
+  assert.deepEqual(send(firewall, p1, '192.0.2.5', '198.51.100.7'), ['drop', null, 'none']);
+  assert.deepEqual(send(read(wired({ rules: ALL_DENY, ...on })), p1, '192.0.2.5', '224.0.0.251'), ['drop', null, 'none']);
+});
+
+test('virtual wire: with IPv6 firewalling off, IPv6 passes the rules by', () => {
+  const off = { ipv6: 'no' };
+  assert.equal(verdictOf({ rules: ALL_ALLOW, ...off }, { rules: ALL_DENY, ...off }), 'different');
+  assert.equal(verdictOf({ rules: ALL_DENY }, { rules: ALL_DENY, ...off }), 'different');
+  const only6 = rule('no6', { from: m('any'), to: m('any'), destination: m('2001:db8::1'), action: 'deny' });
+  assert.equal(verdictOf({ rules: only6 + ALL_ALLOW }, { rules: ALL_ALLOW }), 'different');
+  assert.equal(verdictOf({ rules: only6 + ALL_ALLOW, ...off }, { rules: ALL_ALLOW, ...off }), 'same');
+  const firewall = read(wired({ rules: ALL_DENY, wires: wires(MULTICAST_ON), ...off }));
+  assert.deepEqual(send(firewall, p1, '2001:db8::5', '2001:db8:1::7'), ['forward', p2, 'virtual wire left: IPv6']);
+  assert.deepEqual(send(firewall, p1, '192.0.2.5', '198.51.100.7'), ['drop', null, 'none']);
+});
+
+test('virtual wire: the report counts the rules of the config, and calls no source unlikely for want of routes', () => {
+  const report = compareWired({}, { rules: WEB.replace('allow', 'deny') });
+  assert.match(toText(report), /old: .*\(panos, 2 rules\)/);
+  assert.equal(report.left.rules.filter((each) => !each.builtIn).length, read(wired()).stages[0].rules.length - 2);
+  assert.ok(report.differences.every((each) => !each.unlikelySource));
+  assert.doesNotMatch(toText(report), /unlikely source|tcp 0\./);
+});
+
+test('virtual wire: tag-allowed, NAT, PBF and an odd IPv6 firewalling value block only when the sides differ', () => {
+  const nat = natRule('out', '<source-translation><dynamic-ip-and-port><translated-address><member>192.0.2.9</member></translated-address></dynamic-ip-and-port></source-translation>', { from: m('in1'), to: m('out1') });
+  const nat2 = natRule('other', '', { from: m('in2'), to: m('out2') });
+  const pbf = '<pbf><rules><entry name="p"><from><zone><member>in1</member></zone></from><action><discard/></action></entry></rules></pbf>';
+  for (const change of [{ wires: wires('<tag-allowed>100</tag-allowed>') }, { nat }, { rulebase: pbf }, { rulebase: pbf.replaceAll('pbf>', 'sdwan>') }, { ipv6: 'maybe' }, { wires: wires('<x-odd>1</x-odd>') }]) {
+    const label = JSON.stringify(change);
+    assert.equal(verdictOf({}, change), 'cannot-tell', label);
+    assert.equal(verdictOf(change, {}), 'cannot-tell', label);
+    assert.equal(verdictOf(change, change), 'same', label);
+  }
+  assert.equal(verdictOf({ nat: nat + nat2 }, { nat: nat2 + nat }), 'cannot-tell');
+});
+
+test('virtual wire: what is not read is never same as a plain config', () => {
+  const rest = [p2, p3, p4].map((name) => wirePort(name)).join('');
+  const sub = '<units><entry name="ethernet1/1.100"><tag>100</tag></entry></units>';
+  const odd = [
+    { ports: wirePort(p1, '', sub) + rest },
+    { wires: wireEntry('left', p1, 'ethernet1/9') + wireEntry('right', p3, p4) },
+    { wires: wireEntry('left', p1) + wireEntry('right', p3, p4) },
+    { wires: wireEntry('left', p1, p1) + wireEntry('right', p3, p4) },
+    { wires: wires() + wireEntry('third', p1, p4) },
+    { wires: wireEntry('right', p3, p4) },
+    { imported: [p1, p3, p4], zones: [[p1], [], [p3], [p4]] },
+    { zones: [[p1], [], [p3], [p4]] },
+    { wires: wires(`<multicast-firewalling><enable>maybe</enable></multicast-firewalling>`) },
+    { extraZones: '<entry name="t"><network><tap><member>ethernet1/7</member></tap></network></entry>' },
+    { extraZones: '<entry name="t"><network><external><member>vsys2</member></external></network></entry>' },
+    { extraZones: '<entry name="t"><network><layer2><member>ethernet1/7</member></layer2></network></entry>' },
+  ];
+  for (const change of odd) {
+    for (const rules of [WEB, ALL_ALLOW, ALL_DENY]) {
+      assert.notEqual(verdictOf({ rules }, { rules, ...change }), 'same', JSON.stringify(change));
+      assert.notEqual(verdictOf({ rules, ...change }, { rules }), 'same', JSON.stringify(change));
+    }
+  }
+});
+
+test('virtual wire: a negated list of one IP version is not trusted', () => {
+  const firewall = read(wired({ rules: rule('r', { from: m('any'), to: m('any'), source: m('192.0.2.0/24') }, '<negate-source>yes</negate-source>') }));
+  assert.match(firewall.stages[0].rules.at(-1).unread[0].text, /negated/);
+});
+
+test('virtual wire beside a layer 3 interface: read as before', () => {
+  const firewall = read(config({ eth: wirePort(p3) + wirePort(p4), network: `<virtual-wire>${wireEntry('vw', p3, p4)}</virtual-wire>`, zones: zonesOf([[p3], [p4]]) }));
+  assert.deepEqual(firewall.links.map((link) => link.name), [p1, p2]);
+  assert.deepEqual(firewall.dnat, []);
+  assert.deepEqual(firewall.stages[0].rules, []);
+  assert.ok(firewall.notUnderstood.some((each) => each.text === 'zone in1 is a virtual-wire zone'));
+});
+
+test('virtual wire: oracle, sets and report agree', () => {
+  const rules = [
+    rule('web', { from: m('in1'), to: m('out1'), source: m('192.0.2.0/24'), service: m('service-https') }),
+    rule('no-host', { from: m('in1'), to: m('out1'), source: m('192.0.2.5'), action: 'deny' }),
+    rule('v6', { from: m('out1'), to: m('in1'), source: m('2001:db8::/32'), destination: m('any') }),
+    rule('mc', { from: m('in2'), to: m('out2'), destination: m('224.0.0.0/8'), action: 'deny' }),
+    rule('back', { from: m('out2'), to: m('in2') }),
+  ].join('');
+  const one = wired({ rules });
+  const two = wired({ rules: rules.replace('192.0.2.0/24', '192.0.2.0/25'), wires: wires('', MULTICAST_ON) });
+  assert.deepEqual(oracleDisagreements(one, 2000).wrong, []);
+  assert.deepEqual(oracleDisagreements(two, 2000).wrong, []);
+  assert.equal(firstDifference(read(one), read(one), '', 2000), null);
+  assert.equal(compareFirewalls(read(one), read(one)).verdict, 'same');
+  assert.notEqual(firstDifference(read(one), read(two), '', 2000), null);
+  assert.equal(compareFirewalls(read(one), read(two)).verdict, 'different');
 });

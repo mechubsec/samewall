@@ -133,7 +133,10 @@ The report names addresses, interfaces and rules, but never quotes config lines,
 
 - Policy matching of the SRX reader was compared with one real device, a vSRX running Junos 23.4R2-S5.5: 309 `show security match-policies` queries, all agree.
   Forwarding and NAT were not checked there.
-- The FortiGate, PAN-OS and ASA readers follow the vendor documentation. They have not been checked on a device.
+- Rule matching of the PAN-OS reader was compared with one real device, a PA-VM running PAN-OS 12.1.5 with ten simple rules: 119 `test security-policy-match` queries.
+  In 97 the device named the same rule and action. In 22 no rule matched, as predicted; the device does not say what its default rules then do.
+  Applications, users, external lists, NAT, routing and forwarding were not checked there.
+- The FortiGate and ASA readers follow the vendor documentation. They have not been checked on a device.
 - The comparison was tested with thousands of random pairs of firewalls against a separate, simpler engine that works packet by packet. No pair was called "same" when a packet differed.
 - The GitHub check was tried on one real pull request: a changed config failed it with a comment, and undoing the change turned it green.
 - The page was tested in Chromium only.

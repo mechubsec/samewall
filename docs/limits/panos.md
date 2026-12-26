@@ -3,6 +3,23 @@
 Input is the running config as XML of one firewall. On a Panorama-managed firewall it must be the merged config
 (`show config merged`). Panorama's own config is refused.
 
+## Virtual wires
+
+This follows the vendor documentation. On a device, only the match of security rules by the zones of a wire was checked,
+not the forwarding, multicast or IPv6 behaviour below.
+
+- Read only where the vsys has no layer 3, VLAN, loopback or tunnel interface of its own. A wire joins two plain
+  ethernet or aggregate-ethernet ports: what arrives on one leaves by the other, with no route lookup, and the
+  security rules judge it by the two zones.
+- Unless multicast firewalling is on for the wire, multicast (224.0.0.0/4, ff00::/8) crosses without a look at the
+  security rules. With IPv6 firewalling off, so does IPv6. The report shows this as the rule
+  `virtual wire NAME: multicast` or `virtual wire NAME: IPv6`; it is not counted among the rules of the config.
+- Not understood (never "same" unless identical on both sides): a vsys with both virtual wires and layer 3
+  interfaces; subinterfaces; `tag-allowed` other than 0; a wire with a missing, foreign or non-virtual-wire
+  interface; an interface in two wires, in no wire (packets there are taken to be dropped) or in no virtual-wire
+  zone; layer 2, tap and external zones; every enabled NAT, PBF and SD-WAN rule, with its position.
+- Traffic that is not IP is not compared.
+
 ## Read as a condition, or not understood
 
 - `ping` and `ping6` are matched as ICMP, in a match of their own when other applications stand beside them.
@@ -13,7 +30,8 @@ Input is the running config as XML of one firewall. On a Panorama-managed firewa
 - App-ID, custom applications, application filters, users, HIP, URL categories, device objects, regions, external
   lists, FQDN and wildcard addresses, dynamic address groups and schedules are conditions.
 - Not understood (never "same" unless identical on both sides): logical routers (advanced routing), application
-  override, authentication and tunnel-inspection rules, tap and external zones, virtual-wire and layer 2 zones
+  override, authentication and tunnel-inspection rules, tap and external zones, layer 2 zones and, beside layer 3
+  interfaces, virtual-wire zones
   (their key holds the virtual wires, VLAN objects, switched ports and subinterface tags),
   NAT64, NPTv6, dynamic destination translation, destination translation to several addresses, translated port over
   256 or more ports, static source NAT for more than one source range.
