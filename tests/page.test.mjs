@@ -213,3 +213,25 @@ test('the rule the report names leads, and rules on one path are not called alte
   assert.match(page.$('blame').querySelector('button').textContent, /OUT line 2/);
   assert.doesNotMatch(page.$('detail').textContent, /one of 2 rules/);
 });
+
+// One virtual wire, all on one line: what the wire does by itself then has the same line as the rule.
+const wire = (destination, { multicast = 'no', action = 'allow' } = {}) => {
+  const list = (value) => `<member>${value}</member>`;
+  const port = (name) => `<entry name="${name}"><virtual-wire/></entry>`;
+  const zone = (name, port) => `<entry name="${name}"><network><virtual-wire>${list(port)}</virtual-wire></network></entry>`;
+  return `<config><devices><entry name="localhost.localdomain"><network><interface><ethernet>${port('ethernet1/1')}${port('ethernet1/2')}</ethernet></interface><virtual-wire><entry name="w"><interface1>ethernet1/1</interface1><interface2>ethernet1/2</interface2><multicast-firewalling><enable>${multicast}</enable></multicast-firewalling></entry></virtual-wire></network><vsys><entry name="vsys1"><zone>${zone('out', 'ethernet1/1')}${zone('in', 'ethernet1/2')}</zone><rulebase><security><rules><entry name="dns"><from>${list('in')}</from><to>${list('out')}</to><source>${list('any')}</source><destination>${list(destination)}</destination><application>${list('any')}</application><service>${list('any')}</service><action>${action}</action></entry></rules></security></rulebase></entry></vsys></entry></devices></config>`;
+};
+
+test('what a virtual wire does by itself is no brick of the wall, unless a difference names it', () => {
+  const page = openPage();
+  page.compare(wire('192.0.2.53'), wire('192.0.2.54'));
+  assert.deepEqual(page.bricks().map(({ name, state }) => [name, state]), [['dns', 'd']]);
+  assert.match(page.$('tally').textContent, /^1 old rule: 0 same, 1 different/);
+  assert.doesNotMatch(page.$('blame').textContent + page.$('detail').querySelector('h3').textContent, /multicast/);
+
+  page.compare(wire('192.0.2.53'), wire('192.0.2.53', { multicast: 'yes' }));
+  assert.deepEqual(page.bricks().map(({ name }) => name), ['dns']);
+  assert.deepEqual(page.bricks('added').map(({ name, state }) => [name, state]), [['virtual wire w: multicast', 'd']]);
+  assert.match(page.$('detail').querySelector('h3').textContent, /Built in: virtual wire w: multicast: different/);
+  assert.match(page.$('tally').textContent, /^1 old rule: /);
+});

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Q3wKpUpWmBnJ8ngphnsAAdkbxivn9Vw40OAzfT6IdDs='; worker-src blob:; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Pl9QdNXOLXOvEyHU4H5c0Fzomgdk58cktI7uqa/hAu8='; worker-src blob:; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>samewall: do these two firewalls treat every packet the same?</title>
 <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjAgMTIwIiByb2xlPSJpbWciIGFyaWEtbGFiZWw9Ik1lY2h1YiBtYXJrIj4KICA8IS0tIFRoZSBsZXR0ZXIgTSBkcmF3biBhcyBhIG5ldHdvcmsgdG9wb2xvZ3k6IGZpdmUgbm9kZXMsIGZvdXIgbGlua3MsIGh1YiBhdCBjZW50ZXIuIC0tPgogIDxkZWZzPgogICAgPGxpbmVhckdyYWRpZW50IGlkPSJtZXNoIiB4MT0iMCIgeTE9IjAiIHgyPSIwIiB5Mj0iMSI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iIzRERDBDOCIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMwRDk0ODgiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgPC9kZWZzPgogIDxwYXRoIGQ9Ik0xOCw5NiBMMTgsMzIgTDYwLDc0IEwxMDIsMzIgTDEwMiw5NiIKICAgICAgICBmaWxsPSJub25lIiBzdHJva2U9InVybCgjbWVzaCkiIHN0cm9rZS13aWR0aD0iNyIKICAgICAgICBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KICA8Y2lyY2xlIGN4PSIxOCIgIGN5PSI5NiIgcj0iNyIgIGZpbGw9IiM0REQwQzgiLz4KICA8Y2lyY2xlIGN4PSIxOCIgIGN5PSIzMiIgcj0iNyIgIGZpbGw9IiM0REQwQzgiLz4KICA8Y2lyY2xlIGN4PSIxMDIiIGN5PSIzMiIgcj0iNyIgIGZpbGw9IiM0REQwQzgiLz4KICA8Y2lyY2xlIGN4PSIxMDIiIGN5PSI5NiIgcj0iNyIgIGZpbGw9IiM0REQwQzgiLz4KICA8Y2lyY2xlIGN4PSI2MCIgIGN5PSI3NCIgcj0iMTEiIGZpbGw9IiMwRDk0ODgiLz4KICA8Y2lyY2xlIGN4PSI2MCIgIGN5PSI3NCIgcj0iNS41IiBmaWxsPSIjQjdGNUYwIi8+Cjwvc3ZnPgo=">
@@ -754,7 +754,7 @@ function showLinks(report) {
 function bricksFor(rules, side) {
   const byLines = new Map();
   const at = rules.map((rule, index) => {
-    const key = rule.lines.length ? rule.lines.join(',') : `#${index}`;
+    const key = rule.lines.length && !rule.builtIn ? rule.lines.join(',') : `#${index}`;
     if (!byLines.has(key)) byLines.set(key, { rule, side, items: [], indexes: [] });
     byLines.get(key).indexes.push(index);
     return byLines.get(key);
@@ -795,7 +795,9 @@ function bricksOf(report) {
     else brick.state = why ? 'n' : 's';
     brick.doubt = brick.items.length ? '' : why;
   }
-  return { old: old.all, added: [...added] };
+  // What a firewall does by itself is no rule of the config: it is shown only where an item names it.
+  const builtIn = (brick) => brick.rule?.builtIn;
+  return { old: old.all.filter((brick) => !builtIn(brick)), added: [...old.all.filter((brick) => builtIn(brick) && brick.items.length), ...added] };
 }
 
 function showWall(report) {
@@ -969,7 +971,7 @@ function select(button, brick) {
   for (const other of document.querySelectorAll('.brick')) other.setAttribute('aria-pressed', String(other === button));
   if (brick.wall) tabStop(brick.wall, button);
   const [sign, word] = WORDS[brick.state];
-  const where = brick.side === 'left' ? 'Old rule' : 'New rule';
+  const where = brick.rule?.builtIn ? 'Built in:' : brick.side === 'left' ? 'Old rule' : 'New rule';
   const title = element('h3', `${sign} ${brick.rule ? `${where} ${brick.rule.name}` : 'Not tied to a rule'}: ${word}`);
   const body = brick.items.slice(0, ITEM_LIMIT).map(itemBlock);
   if (brick.items.length > ITEM_LIMIT) body.push(element('p', `${brick.items.length - ITEM_LIMIT} more for this rule: use Copy report to read them all.`, 'muted'));
