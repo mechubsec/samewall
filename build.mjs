@@ -57,8 +57,7 @@ export function build(overrides = {}) {
   // Function replacers: the inserted text must not be read as $-patterns.
   return read('src/page.html')
     .replace('__CSP__', () => policy)
-    .replaceAll('__MARK_DARK__', () => mark('mechub-mark.svg'))
-    .replaceAll('__MARK_LIGHT__', () => mark('mechub-mark-light.svg'))
+    .replaceAll('__MARK__', () => mark('mechub-mark.svg'))
     .replace('/*__ENGINE__*/', () => engine)
     .replace('/*__SCRIPT__*/', () => script);
 }

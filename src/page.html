@@ -5,21 +5,21 @@
 <meta http-equiv="Content-Security-Policy" content="__CSP__">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>samewall: do these two firewalls treat every packet the same?</title>
-<link rel="icon" href="__MARK_DARK__">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http%3A//www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='82' fill='%23111110'/%3E%3Cpath  fill='%23ff6429' d='M0 0H90L180 102 270 0H360L180 205Z M0 26L80 117V276H0Z M360 26L280 117V276H360Z' transform='translate(58 104) scale(1.1)'/%3E%3C/svg%3E">
 <style>
   :root {
     color-scheme: light dark;
-    --bg: #F5F6F8; --panel: #FFFFFF; --field: #FFFFFF; --border: #CDD3DB; --control: #6B7280;
-    --text: #12151C; --muted: #475060; --accent: #005B5A; --on-accent: #FFFFFF; --mortar: #C3D2D3;
-    --ok: #005B5A; --bad: #B4232C; --warn: #7A5200;
+    --bg: #f6f3eb; --panel: #fffefa; --field: #fffefa; --border: #d4d0c6; --control: #817e75;
+    --text: #111110; --muted: #52514d; --accent: #ba3909; --accent-fill: #ff6429; --on-accent: #111110; --mortar: #d4d0c6;
+    --ok: #17703a; --bad: #b4112f; --warn: #6b5d00;
     --sans: "Geist", "Inter", system-ui, sans-serif;
     --mono: "Geist Mono", "JetBrains Mono", ui-monospace, monospace;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #0B0D12; --panel: #12151C; --field: #171A22; --border: #262B38; --control: #6B7280;
-      --text: #F8F9FA; --muted: #9AA2AD; --accent: #4DD0C8; --on-accent: #0B0D12; --mortar: #04191A;
-      --ok: #4DD0C8; --bad: #F87171; --warn: #FBBF24;
+      --bg: #111110; --panel: #1b1b19; --field: #282724; --border: #393834; --control: #696860;
+      --text: #f6f3eb; --muted: #bcbab2; --accent: #ff803f; --mortar: #111110;
+      --ok: #5fd38d; --bad: #ff5c6c; --warn: #f2d21b;
     }
   }
   * { box-sizing: border-box; margin: 0; padding: 0; min-width: 0; }
@@ -27,7 +27,7 @@
   header, main, footer { max-width: 1120px; margin: 0 auto; padding: 16px; }
   header { padding-bottom: 8px; }
   .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
-  .brand img { width: 40px; height: 40px; }
+  .brand img { width: 40px; height: auto; }
   h1 { font-size: 32px; line-height: 1.1; letter-spacing: -.035em; }
   h2 { font-size: 20px; letter-spacing: -.02em; margin-bottom: 8px; }
   h3 { font-size: 18px; margin-bottom: 12px; }
@@ -56,7 +56,7 @@
   button { min-height: 44px; padding: 8px 16px; background: transparent; border: 1px solid var(--control); border-radius: 8px; cursor: pointer; }
   button:hover:not(:disabled) { border-color: var(--accent); }
   button:disabled { opacity: .45; cursor: default; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+  button.primary { background: var(--accent-fill); border-color: var(--accent-fill); color: var(--on-accent); font-weight: 600; }
   :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
   #status { margin-top: 4px; font-size: 14px; color: var(--muted); }
   #copy-text { margin-top: 8px; }
@@ -83,10 +83,10 @@
   .verdict.different { border-color: var(--bad); } .verdict.different .big { color: var(--bad); }
   .key { display: flex; flex-wrap: wrap; gap: 4px 20px; list-style: none; font-size: 14px; margin: 8px 0; }
   .wall { display: flex; flex-wrap: wrap; gap: 5px; background: var(--mortar); padding: 5px; border-radius: 6px; }
-  .wall .brick { flex: 1 1 150px; display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 52px; border: 2px solid transparent; border-radius: 2px; padding: 6px 10px; font: 500 14px/1.3 var(--mono); background: #005B5A; color: #fff; }
-  .wall .brick.d { background: #B4232C; }
-  .wall .brick.q { background: #FBBF24; color: #12151C; }
-  .wall .brick.n { background: #4B5563; border: 2px dashed #fff; }
+  .wall .brick { flex: 1 1 150px; display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 52px; border: 2px solid transparent; border-radius: 2px; padding: 6px 10px; font: 500 14px/1.3 var(--mono); background: #17703a; color: #fff; }
+  .wall .brick.d { background: #b4112f; }
+  .wall .brick.q { background: #f2d21b; color: #111110; }
+  .wall .brick.n { background: #52514d; border: 2px dashed #fff; }
   .wall .brick.x { background: var(--panel); color: var(--text); border: 2px dotted var(--control); }
   #show-outside { margin-top: 8px; }
   #outside { margin-top: 8px; }
@@ -115,7 +115,7 @@
   @media (max-width: 520px) {
     header, main, footer { padding-left: 10px; padding-right: 10px; }
     h1 { font-size: 26px; }
-    .brand img { width: 30px; height: 30px; }
+    .brand img { width: 30px; }
     header p, .verdict p { font-size: 14px; }
     .endorse { width: 100%; }
     dl { grid-template-columns: minmax(0, 1fr); gap: 0; }
@@ -135,10 +135,7 @@
 <body>
 <header>
   <div class="brand">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="__MARK_DARK__">
-      <img src="__MARK_LIGHT__" alt="mechub mark">
-    </picture>
+    <img src="__MARK__" alt="mechub mark">
     <h1>samewall</h1>
     <p class="endorse">a mechub project — do these two firewalls treat every packet the same?</p>
   </div>
