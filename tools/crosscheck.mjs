@@ -52,6 +52,66 @@ function readAny(text, vendor) {
   }
 }
 
+/**
+ * The converter's PAN-OS samples mostly name interfaces in zones and never define them, which no firewall exports and
+ * samewall refuses. Define the missing ones, so that their rules are still counted.
+ */
+function withInterfaces(text) {
+  if (/<interface>\s*<ethernet>/.test(text)) return text;
+  const named = new Set([...text.matchAll(/<member>(ethernet\d+\/\d+)<\/member>/g)].map((match) => match[1]));
+  const entries = [...named].map((name, index) => `<entry name="${name}"><layer3><ip><entry name="10.250.${index}.1/24"/></ip></layer3></entry>`);
+  const block = `<interface><ethernet>${entries.join('')}</ethernet></interface>`;
+  // Zones and routing protocols have a <network> of their own; the device's holds these.
+  return text.replace(/<network>(?=\s*<(?:profiles|virtual-router)>)/, (tag) => tag + block);
+}
+
+/** Read every context: theirs counts the whole file, ours one context at a time. */
+function readAll(text, vendor) {
+  try {
+    return [readConfig(text, { vendor })];
+  } catch (error) {
+    if (!error.contexts?.length) throw error;
+    return error.contexts.flatMap((context) => {
+      try {
+        return [readConfig(text, { vendor, context })];
+      } catch (inner) {
+        // The root beside logical systems, or a virtual router with no interface, holds nothing to read.
+        // A rule only it had would still show as a count that differs.
+        if (/^No (security zone|layer 3 interface)/.test(inner.message)) return [];
+        throw inner;
+      }
+    });
+  }
+}
+
+/**
+ * Differences that are understood, by sample, with the exact result they explain.
+ * Anything else, including another number or message for the same sample, still fails.
+ */
+const KNOWN = new Map([
+  ['converter fortigate_basic', ['not read: The config is cut off: a "config" or "edit" block is never closed with "end".',
+    'the sample closes two "config redistribute" blocks with "next", which FortiOS does not']],
+  ['converter fortigate_multivdom', ['not read: Line 67 is outside any "config" block. The config is cut or is not a FortiGate config.',
+    'the sample closes "config vdom" after its first VDOM and does not open it again']],
+  ['converter cisco_basic', ['not read: This is the system configuration of a firewall in multiple-context mode. Paste the running config of one context (admin, DMZ-CTX).',
+    'samewall reads one context, not a system configuration (docs/limits/asa.md)']],
+  ['converter srx_tenants', ['not read: This config uses tenant systems, which samewall does not read.',
+    'tenant systems are out of scope (docs/limits/srx.md)']],
+  ['office.asa.cfg', ['rules 17 / 17, NAT 4 / 6',
+    'the converter skips the two object NAT rules with "service", and warns that it does']],
+  ['packets: converter srx_logicalsystems', ['not read by samewall: No security zone with an interface was found. Paste the whole output of "show configuration".',
+    'the first context is the empty root, and packetwalk does not read logical systems']],
+  ['packets: converter srx_tenants', ['not read by samewall: This config uses tenant systems, which samewall does not read.',
+    'tenant systems are out of scope (docs/limits/srx.md)']],
+]);
+
+/** Print a result that is not agreement. It fails the run unless it is exactly the known one. */
+function differs(key, label, result) {
+  const [expected, why] = KNOWN.get(key) ?? [];
+  if (result !== expected) disagreements++;
+  console.log(`  ${result === expected ? '~' : '≠'} ${label}: ${result}${result === expected ? ` (known: ${why})` : ''}`);
+}
+
 /** How many config statements a list of model rules came from: one rule may be read as several. */
 const distinct = (rules) => new Set(rules.filter((rule) => rule.lines.length).map((rule) => rule.lines[0])).size;
 
@@ -63,19 +123,22 @@ for (const sample of [...theirSamples, ...ourSamples]) {
   try {
     theirs = (await load(converter, `src/parsers/${file}`))[name](sample.text);
     theirs = theirs.intermediateConfig ?? theirs.config ?? theirs;
-    ours = readAny(sample.text, vendor);
+    ours = readAll(vendor === 'panos' ? withInterfaces(sample.text) : sample.text, vendor);
   } catch (error) {
-    console.log(`  ${sample.name}: not read: ${error.message.split('\n')[0]}`);
-    disagreements++;
+    differs(sample.name, sample.name, `not read: ${error.message.split('\n')[0]}`);
     continue;
   }
   // Theirs lists the implicit default as rules; our later stages are reverse-path and outbound checks, not config rules.
-  const rules = [theirs.security_policies.filter((rule) => !rule.name.startsWith('Implicit:')).length, distinct(ours.stages[0].rules)];
-  const nat = [theirs.nat_rules.length, distinct([...ours.dnat, ...ours.snat, ...ours.stages.flatMap((stage) => stage.rules).filter((rule) => rule.snat && rule.snat.kind !== 'none')])];
-  const unknown = ours.notUnderstood.length + ours.stages.flatMap((stage) => stage.rules).filter((rule) => rule.unread.length).length;
-  const same = rules[0] === rules[1] && nat[0] === nat[1];
-  if (!same) disagreements++;
-  console.log(`  ${same ? '=' : '≠'} ${sample.name}: rules ${rules.join(' / ')}, NAT ${nat.join(' / ')}${unknown ? `, ${unknown} statements or rules we did not understand` : ''}`);
+  const every = ours.flatMap((firewall) => firewall.stages.flatMap((stage) => stage.rules));
+  // Ours holds no disabled rule: it decides nothing. Only PAN-OS theirs sets the flag from the config alone; their
+  // FortiGate parser also sets it on a rule it cannot convert.
+  const rules = [theirs.security_policies.filter((rule) => !rule.name.startsWith('Implicit:') && !(vendor === 'panos' && rule.disabled)).length, distinct(ours.flatMap((firewall) => firewall.stages[0].rules))];
+  const nat = [theirs.nat_rules.length, distinct([...ours.flatMap((firewall) => [...firewall.dnat, ...firewall.snat]), ...every.filter((rule) => rule.snat && rule.snat.kind !== 'none')])];
+  const unknown = ours.flatMap((firewall) => firewall.notUnderstood).length + every.filter((rule) => rule.unread.length).length;
+  const counts = `rules ${rules.join(' / ')}, NAT ${nat.join(' / ')}`;
+  const note = unknown ? `, ${unknown} statements or rules we did not understand` : '';
+  if (rules[0] === rules[1] && nat[0] === nat[1]) console.log(`  = ${sample.name}: ${counts}${note}`);
+  else differs(sample.name, sample.name, counts);
 }
 
 // ---- Single SRX packets, against packetwalk ----
@@ -105,8 +168,7 @@ for (const sample of srxSamples) {
   try {
     firewall = readAny(sample.text, 'srx');
   } catch (error) {
-    console.log(`  ${sample.name}: not read by samewall: ${error.message}`);
-    disagreements++;
+    differs(`packets: ${sample.name}`, sample.name, `not read by samewall: ${error.message}`);
     continue;
   }
   const theirs = parse(sample.text);
