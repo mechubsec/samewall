@@ -2,6 +2,11 @@
 
 Checked on a vSRX running Junos 23.4R2-S5.5: 309 policy queries, all agree. Forwarding was not checked there.
 
+NAT reading was compared with `show security nat … rule all` on three lab vSRXs (Junos 23.4R2-S5.5, 24.4R1.9 and
+26.2R1.7): five rules, three of them source NAT to the interface address, one destination NAT with a port change and one
+static NAT. Zones, match addresses and ports, and translations agree. No traffic was sent, so which packets a device
+translates was not checked, nor the order of overlapping rules, source pools or anything the five rules do not use.
+
 What the reader does not judge, or judges on weaker evidence. Unless said above, none of it has been checked on a device.
 
 ## Read as "can't tell"

@@ -135,6 +135,7 @@ The report names addresses, interfaces and rules, but never quotes config lines,
 
 - Policy matching of the SRX reader was compared with one real device, a vSRX running Junos 23.4R2-S5.5: 309 `show security match-policies` queries, all agree.
   Forwarding and NAT were not checked there.
+- How the SRX reader reads NAT rules was compared with the rule listing of three lab vSRXs, five rules in all: they agree. No traffic was sent, so translation itself was not checked.
 - Rule matching of the PAN-OS reader was compared with one real device, a PA-VM running PAN-OS 12.1 with ten simple rules: 119 `test security-policy-match` queries.
   In 97 the device named the same rule and action. In 22 no rule matched, as predicted; the device does not say what its default rules then do.
   Asked again on a later 12.1 release, all 119 got the same answers.
