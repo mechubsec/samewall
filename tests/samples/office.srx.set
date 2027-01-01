@@ -62,6 +62,7 @@ set security policies from-zone trust to-zone vpn policy block-kiosk match sourc
 set security policies from-zone trust to-zone vpn policy block-kiosk then deny
 set security policies from-zone trust to-zone untrust policy users-web match source-address users destination-address any-ipv4 application [ junos-http junos-https udp-443 ]
 set security policies from-zone trust to-zone untrust policy users-web then permit
+set security policies from-zone trust to-zone untrust policy users-web match example-unknown-condition x
 set security policies from-zone trust to-zone untrust policy users-dns-ntp match source-address users destination-address any-ipv4 application [ junos-dns-tcp junos-dns-udp junos-ntp ]
 set security policies from-zone trust to-zone untrust policy users-dns-ntp then permit
 set security policies from-zone trust to-zone untrust policy users-ping match source-address users destination-address any-ipv4 application junos-icmp-ping
