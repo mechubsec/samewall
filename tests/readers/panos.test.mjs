@@ -340,6 +340,13 @@ test('any covers both families; security profiles are listed as not compared', (
   assert.deepEqual(firewall.notCompared.map((each) => each.what), ['security profiles on rule r']);
 });
 
+test('a management profile on an interface is listed as traffic to the firewall itself', () => {
+  const eth = '<entry name="ethernet1/3"><layer3><interface-management-profile>mgmt</interface-management-profile></layer3></entry>';
+  const zones = `<entry name="c"><network><layer3>${m('ethernet1/3')}</layer3></network></entry>`;
+  assert.deepEqual(read(config({ eth, zones })).notCompared.map((each) => [each.what, each.lines.length]),
+    [['traffic to the firewall itself (interface-management-profile)', 1]]);
+});
+
 // ---------------------------------------------------------------- review round 1
 
 const zoned = (settings, extra, more = {}) => read(config({ rules: rule('r', {}, extra), ...more }).replace('<entry name="b"><network>', `<entry name="b">${settings}<network>`)).stages[0].rules[0];

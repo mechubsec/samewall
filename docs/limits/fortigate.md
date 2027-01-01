@@ -40,6 +40,7 @@
 
 ## Not compared, or only listed
 
+- Management access: an interface with `allowaccess` or `ip6-allowaccess` is listed. What it allows is not compared.
 - Which port and VLAN each link uses is compared between two FortiGate configs: a difference becomes an assumption to
   confirm, not a difference in outcomes. Against another vendor only VLAN IDs are compared, where both sides have one.
 - Equal routes: a change of ECMP mode, path count or weights, where routes tie, is "can't tell".
