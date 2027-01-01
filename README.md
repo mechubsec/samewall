@@ -155,6 +155,10 @@ npm run build   # writes index.html
 
 The [design](docs/superpowers/specs/2026-12-24-samewall-design.md) explains the rules in full.
 
+## Security
+
+Report vulnerabilities [privately](https://github.com/mechubsec/samewall/security/advisories/new), not in a public issue. See the [security policy](https://github.com/mechubsec/.github/blob/main/SECURITY.md).
+
 Unofficial community project, not affiliated with Cisco, Fortinet, HPE, Juniper or Palo Alto Networks.
 
 Licensed under [MIT](LICENSE).
