@@ -1,6 +1,6 @@
 # samewall design
 
-Date: 24 December 2026. Status: waiting for approval.
+Date: 24 December 2026. Status: built and released as v0.1.0.
 
 ## What it is
 
@@ -232,7 +232,7 @@ A PAN-OS vsys that has virtual wires and no layer 3 link is read as wires: each 
 
 FortiGate's `match-vip` behavior changed between FortiOS releases. The reader follows the version in the config header. If the version is missing or not covered by its table, it uses a condition.
 
-If a builder is not sure how a vendor behaves, the case becomes a condition and is listed in `docs/limits.md`. It is not settled by a guess.
+If a builder is not sure how a vendor behaves, the case becomes a condition and is listed in `docs/limits/`. It is not settled by a guess.
 
 ### Link map (`src/links.js`)
 
@@ -317,13 +317,13 @@ From top to bottom:
 2. Two panes, old and new. Paste or drop a file. Each shows the detected vendor and the number of rules.
 3. The link map as a table of pairs, filled in, with a picker for each.
 4. The verdict in one large line.
-5. The wall: one brick per rule in the old config. Same bricks are teal with `=`, different are red with `≠`, can't tell are amber with `?`. Rules that exist only in the new config and cause a difference form a second, shorter row.
+5. The wall: one brick per rule in the old config. Same bricks are green with `=`, different are red with `≠`, can't tell are yellow with `?`. Rules that exist only in the new config and cause a difference form a second, shorter row.
 6. The selected brick's differences in plain words, with the config lines from both sides.
 7. What could not be judged, and what was not compared.
 
 It opens with a synthetic FortiGate to SRX example already compared, with the lost DNS over TCP in it.
 Controls: Compare, Swap sides, Load the example, Copy report. The page stays responsive while it works and can be stopped.
-It works at 360 px wide, by keyboard, and in light and dark themes. Colors and type come from the mechub brand page. Red, amber and teal are always paired with a sign.
+It works at 360 px wide, by keyboard, and in light and dark themes. Colors and type come from the mechub brand page. Red, yellow and green are always paired with a sign.
 
 ### Command line
 
@@ -376,7 +376,7 @@ README.md  LICENSE  action.yml  build.mjs  package.json  index.html (built, comm
 bin/samewall.js
 src/  sets.js model.js links.js evaluate.js compare.js oracle.js report.js app-names.js
       readers/{index,srx,fortigate,panos,asa}.js   page.html ui.js sample.js
-tests/  docs/limits.md
+tests/  docs/limits/
 ```
 
 - Plain JavaScript modules with JSDoc. No dependencies and no bundler. Tests use `node --test`.
