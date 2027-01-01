@@ -94,7 +94,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - uses: mechubsec/samewall@main # better: a commit you have read
+      - uses: mechubsec/samewall@125178a99e0496ba0f076fa799a38cd5783b68c1 # v0.1.0
         with:
           path: firewalls/office.conf
           comment: 'true'
@@ -142,7 +142,9 @@ The report names addresses, interfaces and rules, but never quotes config lines,
 - The FortiGate and ASA readers follow the vendor documentation. They have not been checked on a device.
 - The comparison was tested with thousands of random pairs of firewalls against a separate, simpler engine that works packet by packet. No pair was called "same" when a packet differed.
 - The GitHub check was tried on one real pull request: a changed config failed it with a comment, and undoing the change turned it green.
-- The page was tested in Chromium only.
+- The page was tested in Chromium and in headless Firefox 162. In Firefox: the example, the five sample configs opened from files, brick and button clicks,
+  arrow keys in the wall, swapping, link pairing and Stop, and the layout at 360, 768 and 1440 pixels, light and dark.
+  Not checked: Safari, a screen reader, a real clipboard, a real file drag, and Enter or Space on a button in Firefox.
 
 Confirm on the device before you rely on a result.
 
