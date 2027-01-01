@@ -72,6 +72,7 @@ not the forwarding, multicast or IPv6 behaviour below.
   settings and GlobalProtect.
 - Other children of `deviceconfig` `system`, `setting` and `high-availability` are named in one not-compared entry,
   "system settings: …" (not `hostname`, `timezone` or `panorama`).
+- Management access: an interface with an `interface-management-profile` is listed. What the profile allows is not compared.
 - Path monitoring, zone protection, security profiles, QoS, decryption, DoS rules
   (each listed, including those that deny), NAT pool fallback, DNS rewrite
   and IPsec selectors are listed as not compared.

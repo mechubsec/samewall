@@ -932,6 +932,14 @@ test('minor: names with quotes, several ports, gateways from DHCP, proxy ARP, VL
   assert.equal(timed.notCompared[0].what, 'the clock and time zone, which decide when schedules apply');
 });
 
+test('allowaccess on an interface is listed as traffic to the firewall itself', () => {
+  const found = (text) => read(text).notCompared.map((each) => [each.what, each.lines.length]);
+  const open = (statement) => config().replace('edit "wan1"', `edit "wan1"\n${statement}`);
+  assert.deepEqual(found(open('set allowaccess ping https ssh')), [['traffic to the firewall itself (allowaccess)', 1]]);
+  assert.deepEqual(found(open('config ipv6\nset ip6-allowaccess https\nend')), [['traffic to the firewall itself (allowaccess)', 1]]);
+  assert.deepEqual(found(open("set allowaccess ''")), []);
+});
+
 // ---- packets through the sample office ----
 
 const office = read(sample);

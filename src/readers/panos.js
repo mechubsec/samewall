@@ -420,6 +420,7 @@ export function readPanos(text, { context } = {}) {
     firewall.notCompared.push({ what: `${what} on ${name}`, lines: [node.line] });
   }
 
+  const managementLines = []; // lines that put a management profile on an interface
   function addLink(node, layer3, kind, down, port = null) {
     const name = node.entry;
     // An interface of another virtual router is read when that router is compared.
@@ -443,6 +444,7 @@ export function readPanos(text, { context } = {}) {
     };
     for (const each of kids(layer3)) {
       noteInterface(each, name);
+      if (each.name === 'interface-management-profile' && each.text) managementLines.push(each.line);
       if (NO_EFFECT_INTERFACE.has(each.name)) whole(each);
       else if (each.name === 'ip') entries(each).forEach(address);
       else if (each.name === 'ipv6') {
@@ -512,6 +514,7 @@ export function readPanos(text, { context } = {}) {
       else whole(unit);
     }
   }
+  if (managementLines.length) firewall.notCompared.push({ what: 'traffic to the firewall itself (interface-management-profile)', lines: managementLines });
   if (!firewall.links.length) throw new ReaderError('No layer 3 interface and no virtual wire was found for this vsys, so there is nothing to compare.');
   const linkNames = new Set(firewall.links.map((link) => link.name));
   for (const name of zoneOf.keys()) if (!linkNames.has(name) && !elsewhere.has(name)) lost('links', zoneNodes.get(zoneOf.get(name)), 'zone', `interface ${name} of a zone was not read`);

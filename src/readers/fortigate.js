@@ -599,6 +599,7 @@ export function readFortigate(text, { context } = {}) {
     dhcp6-relay-ip dhcp6-relay-type dhcp6-information-request autoconf unique-autoconf-addr ip6-dns-server-override`);
   const addLink = (name, node, kind) => links.set(name, { name, zone: null, kind, addresses: [], dynamicAddress: false, enabled: true, lines: span(node) });
 
+  const managementLines = []; // lines that open an interface to management traffic
   for (const [name, node] of entries('system interface')) {
     if (vdoms.size && value(node, 'vdom', 'root') !== vdomName) continue;
     addLink(name, node, value(node, 'type') === 'tunnel' ? 'tunnel' : 'port');
@@ -619,6 +620,9 @@ export function readFortigate(text, { context } = {}) {
       }
     }
     const ipv6 = node.children.get('ipv6');
+    for (const [block, key] of [[node, 'allowaccess'], [ipv6, 'ip6-allowaccess']]) {
+      if (block && values(block, key).some((each) => each !== '')) managementLines.push(block.props.get(key).line);
+    }
     let dynamic6 = false;
     if (ipv6) {
       if (ipv6.props.has('ip6-address')) address(values(ipv6, 'ip6-address'), ipv6.props.get('ip6-address'));
@@ -640,6 +644,7 @@ export function readFortigate(text, { context } = {}) {
       if (prefix && prefix.value !== 0n) firewall.routes.push({ family: prefix.family, prefix, out: name, nextHop: null, preference: 0, lines: [node.props.get('remote-ip').line] });
     }
   }
+  if (managementLines.length) firewall.notCompared.push({ what: 'traffic to the firewall itself (allowaccess)', lines: managementLines });
   for (const [name, node] of entries('vpn ipsec phase1-interface')) {
     if (!links.has(name)) addLink(name, node, 'tunnel');
     links.get(name).kind = 'tunnel';
